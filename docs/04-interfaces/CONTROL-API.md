@@ -44,3 +44,16 @@ Include schema version, target device, monotonic revision, issue/expiry, policy 
 
 ## 8. Safety
 Mutating substrate integration remains disabled until contract tests prove idempotency and rollback. Host firewall tooling uses independent timed rollback. Agent telemetry cannot approve devices or grant roles.
+
+
+## 9. Enrollment domain implementation
+The `internal/enrollment` package implements the MRSN-side request lifecycle:
+- Issue a short-lived one-time token (1 minute–24 hours).
+- Bind request to a SHA-256 fingerprint of the device public key.
+- Require mandatory PEER role; RELAY/EGRESS/ROUTING_PEER are additional requested roles.
+- Require owner approval with exact fingerprint comparison.
+- Consume token once and bind MRSN device UUID plus substrate peer reference.
+- Reject/revoke transitions.
+- Require atomic Store.CompareAndSwap semantics.
+
+The raw token is returned once and is not persisted. The token hash is excluded from JSON serialization. MemoryStore is test-only. A durable transactional Store and NetBird adapter remain to be implemented. Substrate provisioning must never occur before approval.
