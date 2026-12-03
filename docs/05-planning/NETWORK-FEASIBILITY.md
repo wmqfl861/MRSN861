@@ -3,38 +3,46 @@
 ## Status
 Official documentation review is complete. Real-host tests have NOT RUN. G0 is PENDING, not passed.
 
-## 1. Safety
-Do not blanket-lock firewalls. Preserve existing SSH/RDP and provider console until replacement is verified. Do not test unauthorized destinations. Do not treat official docs as evidence of actual cross-region connectivity.
+## 1. Confirmed environment
+- Regions: mainland China, Hong Kong, Malaysia and United States; future regions must be addable.
+- OS: Windows 11 Pro, Ubuntu 24 LTS, Ubuntu 26 LTS.
+- Dynamic IP: currently known on mainland China server(s).
+- Provider console: owner confirms cloud servers have a console.
+- Provider: small/varied providers; MRSN must be vendor-agnostic and must not require provider APIs.
+- Server count: initially 10–30.
 
-## 2. Host inventory
-For each intended host record region/country, provider/ISP/ASN, OS/build, CPU/RAM, IPv4 static/dynamic, IPv6/prefix, LAN routes, NAT/CGNAT, outbound TCP/UDP, inbound firewall, bandwidth/transfer limits and out-of-band console availability. Never store passwords/private keys.
+## 2. Safety
+Do not blanket-lock firewalls. Preserve current SSH/RDP until replacement is verified. Test the provider console recovery procedure on each canary; console availability alone is not proof that credentials and recovery work. Do not test unauthorized destinations.
 
-## 3. Region pairs
-Test mainland-HK, mainland-US, mainland-MY, HK-US, HK-MY, US-MY and relevant reverse directions. Record carrier/ISP and access line. Test IPv4/IPv6 TCP, UDP, WireGuard direct, Relay over TCP 443 and UDP 443/QUIC, DNS, MTU, RTT/loss/jitter and authorized destination reachability.
+## 3. Host inventory
+Record only operational properties: stable host label, region, OS/build, CPU/RAM, IPv4/IPv6, static/dynamic, NAT/CGNAT, outbound TCP/UDP, inbound firewall, bandwidth/transfer limits, and console recovery tested yes/no. Provider brand is optional metadata and must not drive product architecture. Never store passwords/private keys.
 
-## 4. Pinned substrate trial
-Pin NetBird CE v0.84.1 for initial reproducible trial. Verify Community Edition deployment/licensing; API/CLI operations; setup-key lifecycle and external approval gate; group/policy/Networks/domain resource/routing peer operations; IPv6 overlay; TCP 443 WebSocket and UDP 443 QUIC relay; controller outage/recovery; Windows 11 sleep/resume/firewall; cloud DNS/address range collision; peer revocation.
+## 4. Region pairs
+Test mainland-HK, mainland-US, mainland-MY, HK-US, HK-MY, US-MY and relevant reverse directions. Test IPv4/IPv6 TCP, UDP, direct WireGuard, Relay TCP 443 WebSocket and UDP 443 QUIC, DNS, MTU, RTT/loss/jitter and authorized destination reachability.
+
+## 5. Pinned substrate trial
+Pin NetBird CE v0.84.1 for initial reproducible trial. Verify Community API/CLI operations, setup-key lifecycle and external approval gate, groups/policies/Networks/domain resources/routing peers, IPv6 overlay, TCP/UDP 443 relay, controller outage/recovery, Windows 11 Pro sleep/resume/firewall, dynamic mainland endpoint change, peer revocation, and DNS/address range collisions.
 
 Re-check security advisories before deployment; pin changes require an ADR.
 
-## 5. Suggested measurement protocol (not results)
-For cross-region UDP and TCP 443, test continuously for 72 hours including peak periods. Suggested initial thresholds: no outage longer than 5 minutes; peak packet loss <=5%; control TLS reconnect success >=99%; relay reconnect <=30 seconds. For each candidate egress, test approved destination DNS/TCP/TLS every five minutes over 24 hours with >=99% success. These are proposed gates requiring owner approval and measurement, not verified facts.
+## 6. Measurement protocol (proposed, not results)
+For cross-region UDP/TCP 443, run continuously for 72 hours including peak periods. Proposed thresholds for owner review: no outage >5 minutes; peak loss <=5%; control TLS reconnect success >=99%; relay reconnect <=30 seconds. For each approved destination egress, test DNS/TCP/TLS every five minutes over 24 hours with >=99% success. These are proposed acceptance gates, not verified facts.
 
-If direct UDP fails, test TCP 443 Relay. If TCP 443 also fails, use only a permitted provider/carrier path or mark region pair unsupported. Do not create an unapproved cross-border bypass.
+If direct UDP fails, test TCP 443 Relay. If TCP 443 also fails, mark the path unsupported unless an authorized reachable alternative exists. No provider-specific API is assumed.
 
-## 6. IPv6 and DNS
-Verify controller/relay IPv4 and IPv6 reachability; test IPv6-only peer to IPv4-only peer through dual-stack relay. Inspect VPC, Docker, Kubernetes and provider-reserved address ranges before choosing overlay CIDRs. Specifically check cloud DNS and 100.64.0.0/10 collisions. Verify IPv4/IPv6 fail-closed egress with packet capture.
+## 7. IPv6 and DNS
+Verify controller/relay v4/v6 reachability; IPv6-only to IPv4-only through dual-stack relay; check LAN/VPC/Docker/reserved ranges and 100.64.0.0/10 collisions. Verify IPv4/IPv6 fail-closed egress with packet capture.
 
-## 7. Recovery
-Each host must have tested out-of-band console or be marked NO-FIREWALL-LOCKDOWN. Test recovery login, independent timer rollback and emergency overlay path. Emergency path must not be modified by firewall migration.
+## 8. Recovery
+For each canary, log into provider console, prove recovery access, and test the independent rollback mechanism. Do not change public management firewall until this succeeds. Emergency path must not be modified by the firewall migration.
 
-## 8. Compliance and destination allowlist
-Owner documents permitted cross-region transport/carrier and obtains appropriate legal/provider review. Each destination in egress allowlist must be checked against applicable law, provider policy and destination service terms. Routing must not be used to evade geographic eligibility restrictions.
+## 9. Compliance and destination allowlist
+Core MRSN design remains provider-agnostic. Cross-region transport and destination routing must be configurable rather than hard-coded. Deployment and use still remain subject to applicable laws, provider terms and destination service terms; the software will not attempt to bypass access controls or geographic eligibility restrictions. Owner is responsible for selecting permitted networks and destinations.
 
-## 9. Results template
-| Test | Source/ISP | Destination/ISP | Family | Transport | Result | RTT p50/p95 | Loss | Reconnect | Notes |
+## 10. Results template
+| Test | Source region/OS | Destination region/OS | Family | Transport | Result | RTT p50/p95 | Loss | Reconnect | Notes |
 |---|---|---|---|---|---|---|---|---|---|
 | TBD | TBD | TBD | IPv4/IPv6 | UDP/TCP443 | NOT RUN | — | — | — | — |
 
-## 10. G0 exit
-Host inventory complete; region tests run or blocked; control reachability known; CE adapter capability verified; license reviewed; IPv6/DNS collisions understood; recovery proven per host; destination/transport compliance documented; topology selected from evidence.
+## 11. G0 exit
+Host inventory complete; region tests run/blocked; control reachability known; CE capability verified; licensing reviewed; IPv6/DNS collisions understood; console recovery tested per canary; topology selected from measured evidence.

@@ -2,54 +2,41 @@
 
 **Selected route: A — self-hosted NetBird Community Edition + MRSN-owned policy/safety layer.**
 
-MRSN is a zero-trust policy and management layer for a multi-region private network. It targets 10–30 initial servers across mainland China, Hong Kong and overseas regions, with Windows 11, Ubuntu 24.04/26.04 and Windows/Linux/mobile administrator clients.
+MRSN is a provider-agnostic zero-trust policy and management layer for 10–30 initial servers in mainland China, Hong Kong, Malaysia and the United States, with future regions configurable. Server OS: Windows 11 Pro, Ubuntu 24 LTS and Ubuntu 26 LTS. Current known dynamic-IP nodes are in mainland China. Administrator clients: Windows, Linux and mobile.
 
-**Status:** Route A selected; official documentation review completed; actual-host Phase 0 network feasibility remains PENDING. Initial non-privileged policy compiler code is present; CI passed on commit 1b23bf2. Internal second-pass review is recorded; independent third-party review and actual-host G0 tests remain pending. No production deployment or firewall lockdown is claimed.
+**Status:** Route A selected; official documentation review completed; real-host Phase 0 remains PENDING. The non-privileged policy compiler is implemented and CI-verified. No production deployment or firewall lockdown is claimed.
 
 ## Responsibility split
+- NetBird CE: WireGuard overlay, peers, NAT traversal, Relay, client, core groups/policies and supported routing/DNS.
+- MRSN: enrollment approval, extensible region policy, deterministic policy compiler, egress authorization/selection, fail-closed domain proxy, firewall safety/rollback, audit and service registry.
 
-| Capability | Owner |
-|---|---|
-| WireGuard overlay, peer connectivity, NAT traversal, relay, client | NetBird Community Edition |
-| Core groups, policies, Networks/resources, routing primitives | NetBird Community Edition via supported interfaces |
-| MRSN enrollment approval and fingerprint confirmation | MRSN thin layer |
-| Three-region policy model | MRSN |
-| Deterministic route policy validation/compiler | MRSN |
-| Egress selection, health checks and fail-closed proxy | MRSN |
-| Safe firewall migration, timed rollback and emergency runbook | MRSN |
-| MRSN audit aggregation | MRSN |
-| Private service registry and service ACL | MRSN, reusing substrate capabilities where suitable |
-
-Relay and Internet egress are separate roles. Do not assume a Relay is an Internet gateway.
+MRSN core must not depend on a particular cloud vendor or proprietary provider API. Provider console is only an out-of-band recovery channel. Relay and Internet egress are separate roles.
 
 ## Documentation
 - [Requirements](docs/01-requirements/PRD.md)
-- [Route A architecture](docs/02-architecture/ARCHITECTURE.md)
+- [Architecture](docs/02-architecture/ARCHITECTURE.md)
 - [Routing and egress](docs/02-architecture/ROUTING-AND-EGRESS.md)
 - [IPv4/IPv6 and dynamic access](docs/02-architecture/IPV6-DYNAMIC-ACCESS.md)
 - [Threat model](docs/03-security/THREAT-MODEL.md)
 - [Data model](docs/04-interfaces/DATA-MODEL.md)
-- [Adapter/API contract](docs/04-interfaces/CONTROL-API.md)
+- [Adapter contract](docs/04-interfaces/CONTROL-API.md)
 - [Development plan](docs/05-planning/DEVELOPMENT-PLAN.md)
-- [Network feasibility / G0](docs/05-planning/NETWORK-FEASIBILITY.md)
+- [Network feasibility](docs/05-planning/NETWORK-FEASIBILITY.md)
 - [Architecture decisions](docs/06-decisions/DECISIONS.md)
 - [External review](docs/07-review/PLAN-REVIEW-2026-12-03.md)
 - [Policy compiler contract](docs/08-implementation/POLICY-COMPILER.md)
 - [Implementation review](docs/09-review/IMPLEMENTATION-REVIEW-2026-12-03.md)
 
-## First implementation
-
-The initial MRSN executable validates and evaluates routing policy without changing host networking:
-
+## Initial policy compiler
     go test ./...
     go run ./cmd/mrsn-policy-check validate examples/policy.json
     go run ./cmd/mrsn-policy-check eval examples/policy.json examples/context.json examples/destination.json
 
-It does not modify routes/firewalls, call NetBird APIs, or proxy traffic.
+This component validates/evaluates policy only. It does not modify routes/firewalls, call NetBird or proxy traffic.
 
-## Critical constraints
-- Pin the NetBird version for proof of concept; do not track main/latest.
-- Community Edition covers core networking/access/routing. Peer approval, traffic-flow event logging/streaming, audit event streaming and active-active HA are commercial features; MRSN must not silently depend on them.
-- NetBird has mixed licensing: BSD-3-Clause for most code and AGPLv3 for key server directories. Review before modifying, redistributing or offering a service based on it.
-- Cross-region reachability, destination terms and legal/provider constraints are G0 gates.
+## Constraints
+- Pin NetBird; do not use floating latest.
+- Do not depend on commercial-only NetBird features.
+- Review mixed BSD/AGPL licensing before modification or redistribution.
+- Actual region reachability, IPv4/IPv6, TCP/UDP relay, dynamic endpoint and console recovery tests are G0 gates.
 - Do not close existing SSH/RDP or apply blanket firewall rules until alternate path and out-of-band recovery are proven.

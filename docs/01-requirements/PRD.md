@@ -1,19 +1,22 @@
 # MRSN V1.0 — Product Requirements (Route A)
 
 ## 1. Status and selected route
-Route A is selected: self-hosted NetBird Community Edition is the initial overlay substrate; MRSN builds a thin policy, safety, egress and audit layer. The first proof-of-concept baseline is NetBird v0.84.1, pinned for repeatability, not a commitment to deploy that version without compatibility/security review. Official documentation review is complete; actual-host Phase 0 is not passed.
+Route A is selected: self-hosted NetBird Community Edition is the initial overlay substrate; MRSN builds a thin policy, safety, egress and audit layer. NetBird v0.84.1 is the pinned proof-of-concept baseline, subject to security/compatibility review. Official documentation review is complete; actual-host Phase 0 is pending.
 
-## 2. Confirmed environment
-- Initially 10–30 servers.
-- Windows 11, Ubuntu 24.04 and Ubuntu 26.04.
-- Admin clients: Windows, Linux and mobile.
-- Regions: MAINLAND_CHINA, HONG_KONG, OVERSEAS.
+## 2. Owner-confirmed environment
+- Initial fleet: 10–30 servers.
+- Regions currently deployed: mainland China, Hong Kong, Malaysia and United States. Future regions must be addable without code changes.
+- Server OS: Windows 11 Pro, Ubuntu 24 LTS and Ubuntu 26 LTS.
+- Administrator devices: Windows, Linux and mobile.
+- All managed cloud servers have a provider console for out-of-band recovery. Console login and recovery procedure still need a safe canary test before firewall changes.
+- Mainland China has the dynamic-IP server(s). Dynamic endpoint support remains generic and may be used by future devices elsewhere.
+- Cloud provider is intentionally vendor-agnostic: do not depend on a specific vendor API, metadata service, firewall API, DNS API or proprietary agent. Use portable OS/network interfaces and documented NetBird interfaces. Provider-specific integrations are optional adapters only.
 - IPv4 and IPv6; static/dynamic endpoints; private LAN/NAT/CGNAT.
-- Mainland nodes can reach some external destinations but not others.
-- Hong Kong nodes may require approved overseas egress for destinations unavailable directly.
+- Mainland nodes can access some external destinations but not others.
+- Hong Kong nodes may require an approved overseas egress for destinations unavailable directly.
 - Each eligible node can select multiple relay candidates and egress candidates.
-- Fast suitable path preferred; manual pinning, primary/backup and exclusions required.
-- Destination-specific routing by domain/IP/CIDR; strict domain routing uses explicit proxy where substrate routing is insufficient.
+- Prefer a suitable fast path; allow manual pinning, primary/backup and exclusions.
+- Destination-specific routing by domain/IP/CIDR; strict domain routing uses an explicit proxy where substrate routing is insufficient.
 - Stable private device/service names and explicit service publishing required.
 
 ## 3. Route A responsibility boundary
@@ -21,9 +24,9 @@ NetBird Community Edition provides the initial encrypted overlay, peer connectiv
 
 MRSN owns:
 - administrator-approved enrollment gate and device fingerprint confirmation;
-- region/device/group policy model and deterministic compiler;
+- extensible region/device/group policy model and deterministic compiler;
 - egress candidate authorization and selection;
-- strict fail-closed domain proxy (initially limited scope);
+- strict fail-closed domain proxy (limited V1 scope);
 - host firewall migration/rollback and emergency access procedure;
 - audit aggregation and operational runbooks;
 - private service registry conventions and additional validation.
@@ -42,29 +45,30 @@ Reuse NetBird WireGuard-based peer connectivity, endpoint negotiation and relay.
 Default deny. Use NetBird groups/policies/Networks where supported. MRSN compiler validates intended policy before publishing. Device/service discovery never grants access. MRSN approval gate is separate from substrate group membership.
 
 ### FR-04 Management
-Use NetBird Community dashboard for substrate administration during V1. MRSN provides CLI/policy-as-code and a small read-only/approval view first. Admin access via Passkey/MFA where available in chosen identity setup. SSH uses short-lived SSH CA certificates if operationally feasible; otherwise per-admin public keys. RDP uses native client over overlay. V1 audit is connection-level, not command recording or screen recording.
+Use NetBird Community dashboard for substrate administration during V1. MRSN provides CLI/policy-as-code and a small read-only/approval view first. Admin access via Passkey/MFA where available. SSH uses short-lived SSH CA certificates if feasible; otherwise per-admin public keys. RDP uses native client over overlay. V1 audit is connection-level, not command/screen recording.
 
 ### FR-05 Relay/path
 Use NetBird Relay and STUN implementation; verify UDP/QUIC and TCP/WebSocket on port 443. Relay transport and egress gateway remain separate. MRSN initially uses primary/backup, health checks and latency; no active bandwidth probing.
 
 ### FR-06 Multi-egress
-Each source node can have multiple approved egress candidates. Modes: direct, fixed, automatic, policy. Region defaults for mainland/HK/overseas. Rule precedence and conflict behavior are defined in ROUTING-AND-EGRESS.md. Strict fail-closed domain routing uses an explicit CONNECT/SOCKS proxy bound only to overlay interfaces. IP-layer routing is CIDR-focused; OS-specific protocol/port steering is deferred.
+Each source node can have multiple approved egress candidates. Modes: direct, fixed, automatic, policy. Region defaults for mainland/HK/overseas; region registry must support future regions. Rule precedence and conflict behavior are in ROUTING-AND-EGRESS.md. Strict fail-closed domain routing uses explicit CONNECT/SOCKS proxy bound only to overlay interfaces. IP-layer routing is CIDR-focused; OS-wide protocol/port steering is deferred.
 
 ### FR-07 IPv4/IPv6
-Reuse substrate dual-stack overlay support, validate selected pinned client/server version. Ensure host firewall and egress behavior cover both families. If egress cannot safely carry IPv6, default block IPv6 for that rule; never silently bypass the selected egress.
+Reuse substrate dual-stack overlay support, validate pinned version. Ensure host firewall and egress behavior cover both families. If egress cannot safely carry IPv6, default block IPv6 for that rule; never silently bypass selected egress.
 
 ### FR-08 Dynamic endpoints/NAT
-Use substrate endpoint discovery and NAT traversal. Public IP changes do not change device identity. CGNAT/private nodes require a permitted outbound control/relay path; direct P2P is not guaranteed.
+Use substrate endpoint discovery and NAT traversal. Current known dynamic-IP devices are in mainland China. Public IP changes do not change device identity. CGNAT/private nodes require a permitted outbound control/relay path; direct P2P is not guaranteed.
 
 ### FR-09 Private DNS/services
 Reuse substrate DNS/resource capabilities where appropriate. MRSN adds explicit service registry and naming/ACL conventions. V1 service publication is PRIVATE_DIRECT only; reverse-proxy gateway and public publishing are deferred. DNS is discovery, not authorization.
 
 ### FR-10 Safe operations
-MRSN signs its own policy release artifacts; validates and stages firewall changes; uses an independent OS timer/Task Scheduler rollback; preserves emergency management tunnel; audits actions. Do not modify substrate internal state or host firewall globally.
+MRSN signs policy release artifacts; validates and stages firewall changes; uses independent OS timer/Task Scheduler rollback; preserves emergency management path; audits actions. Do not modify substrate internal state or host firewall globally.
 
 ## 5. Non-functional requirements
 - Lightweight MRSN thin layer; no mandatory Kubernetes/Redis/Kafka.
-- Go for MRSN CLI/agent/adapter unless later evidence says otherwise.
+- Go for MRSN CLI/adapter unless later evidence says otherwise.
+- Provider-agnostic: no mandatory cloud-vendor SDK or control-plane API.
 - No custom cryptography or custom overlay protocol.
 - Controller is not in the data path.
 - Explain route decisions.
@@ -73,10 +77,10 @@ MRSN signs its own policy release artifacts; validates and stages firewall chang
 - Performance targets remain provisional until actual-host measurement.
 
 ## 6. V1 exclusions
-No NetBird fork; no custom WireGuard client/data plane; no custom NAT traversal/Relay; no custom dashboard replacement; no unrestricted public proxy; no TLS MITM; no unlimited multi-hop egress; no active bandwidth probing; no OS kernel driver; no Agent self-update; no command recording/screen recording; no commercial NetBird-only features assumed.
+No NetBird fork; no custom WireGuard client/data plane; no custom NAT traversal/Relay; no custom dashboard replacement; no unrestricted public proxy; no TLS MITM; no unlimited multi-hop egress; no active bandwidth probing; no OS kernel driver; no Agent self-update; no command/screen recording; no commercial NetBird-only features assumed.
 
 ## 7. Acceptance
-- Pinned NetBird CE version installs in test environment on selected server/client OS.
+- Pinned NetBird CE version installs in test environment on Windows 11 Pro and Ubuntu 24/26 LTS.
 - MRSN enrollment approval precedes granting MRSN groups/egress.
 - Revocation removes new access within agreed measured threshold.
 - Default-deny policies validated with negative tests.
@@ -88,7 +92,7 @@ No NetBird fork; no custom WireGuard client/data plane; no custom NAT traversal/
 - Dynamic endpoint changes preserve device identity and private names.
 - SSH/RDP migration has external scan and timed rollback evidence.
 - Controller outage and recovery behavior documented.
-- No dependency on Enterprise-only features in CE deployment.
+- No dependency on Enterprise-only features or a specific cloud vendor.
 
 ## 8. Owner decisions still required
-Cross-border network carrier/route and legal assessment; whether admin phones can install overlay client; destination/domain allowlist and fail-closed classification; per-host out-of-band console availability; Windows 11 edition/domain status; mobile-native vs browser; final controller/relay locations. Until confirmed, affected deployment tasks remain blocked or limited to lab work.
+Destination/domain allowlist and fail-closed classification; whether admin phones can install overlay client; exact controller/relay placement; whether native mobile app is needed. Cloud provider brand is not a requirement. The owner reports provider consoles exist; safe recovery test remains a G0 task.
