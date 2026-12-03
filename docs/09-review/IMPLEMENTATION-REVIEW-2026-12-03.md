@@ -238,3 +238,7 @@ Country codes are now restricted to two uppercase ASCII letters (ISO alpha-2 sha
 
 ## G-03 — Region registry immutability
 **PASS after hardening.** Add now copies the caller-provided alias slice, preventing post-registration mutation. Add validates country-code syntax consistently with initial registry loading.
+
+
+## CI finding and correction — region Add validation
+The first CI run for firewall planner commit `78d594253c16a43c8ff3879c8c0074f86d470e51` failed because `Registry.Add` checked only country-code length while `Registry.New` checked the full alpha-2 syntax. The failing negative test exposed the inconsistency. The Add path is now changed to call the same `validCountryCode` validator and stores a defensive copy of alias slices. The failing CI run is retained as evidence; a new CI run on the correction commit is required before claiming green.

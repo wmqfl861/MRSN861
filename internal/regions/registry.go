@@ -60,7 +60,7 @@ func (r *Registry) List()[]Region{
 func (r *Registry) Add(v Region)error{
 	if r==nil{return fmt.Errorf("nil region registry")}
 	v.Code=strings.ToUpper(strings.TrimSpace(v.Code));v.Name=strings.TrimSpace(v.Name);v.CountryCode=strings.ToUpper(strings.TrimSpace(v.CountryCode))
-	if !validCode(v.Code)||v.Name==""||len(v.CountryCode)!=2{return fmt.Errorf("invalid region identity")}
+	if !validCode(v.Code)||v.Name==""||!validCountryCode(v.CountryCode){return fmt.Errorf("invalid region identity")}
 	if v.PolicyClass!=ClassMainlandChina&&v.PolicyClass!=ClassHongKong&&v.PolicyClass!=ClassOverseas{return fmt.Errorf("invalid policy class")}
 	if _,ok:=r.byCode[v.Code];ok{return fmt.Errorf("duplicate region code %s",v.Code)}
 	for _,alias:=range append([]string{v.Code,v.Name},v.Aliases...){key:=normalize(alias);if key==""{return fmt.Errorf("empty alias")};if prior,ok:=r.aliases[key];ok{return fmt.Errorf("region alias %q already maps to %s",alias,prior)}}
