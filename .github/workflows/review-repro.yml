@@ -1,0 +1,42 @@
+name: Baseline independent review reproduction
+on:
+  push:
+    branches: ["review-repro/3430f07"]
+permissions:
+  contents: read
+jobs:
+  reproduce:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.7'
+          cache: false
+      - name: Copy independent reproduction tests without changing production sources
+        run: cp -r docs/09-review/evidence-2026-12-03/_repro/internal .
+      - name: Run and count expected baseline failures
+        shell: bash
+        run: |
+          set +e
+          go test -race -count=1 -run TestReview -json ./... > /tmp/review-repro.json
+          rc=$?
+          set -e
+          python3 - <<'PY'
+          import json
+          events=[]
+          with open('/tmp/review-repro.json', encoding='utf-8') as f:
+              for line in f:
+                  try: events.append(json.loads(line))
+                  except json.JSONDecodeError: pass
+          tests=[e for e in events if e.get('Test','').startswith('TestReview_') and e.get('Action') in ('pass','fail')]
+          passed=sum(e['Action']=='pass' for e in tests)
+          failed=sum(e['Action']=='fail' for e in tests)
+          print(f'BASELINE_REPRO: PASS={passed} FAIL={failed} TOTAL={len(tests)}')
+          for e in tests:
+              if e['Action']=='fail':
+                  print('EXPECTED_FAIL:',e['Test'])
+          if passed != 6 or failed != 22:
+              raise SystemExit(f'expected 6 PASS / 22 FAIL, got {passed} PASS / {failed} FAIL')
+          PY
+          echo "go test exit code (expected non-zero due to intentionally failing assertions): $rc"
