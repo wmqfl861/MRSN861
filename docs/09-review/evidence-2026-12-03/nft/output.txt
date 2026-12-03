@@ -1,0 +1,11 @@
+1 no firewall: CONNECTED
+2 existing table allows the port; mrsn_guard (earlier priority) drops non-overlay input: BLOCKED (TimeoutError)
+3 rollback = delete table inet mrsn_guard: CONNECTED
+  existing_fw allow rule still present, count = 1
+4 mrsn_guard accepts the port; another table has policy drop and no allow rule: BLOCKED (TimeoutError)
+5 same as 2, with the loopback named as the overlay interface: CONNECTED
+  syntax check proposed.nft: OK
+  syntax check forward-syntax-check.nft: OK
+6 proposed table; source inside the overlay set, arriving on the overlay interface: CONNECTED
+7 proposed table; source outside the overlay set: BLOCKED (TimeoutError)
+8 after deleting the proposed table: CONNECTED
