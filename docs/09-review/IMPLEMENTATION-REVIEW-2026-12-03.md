@@ -220,3 +220,7 @@ CI for the commit containing this change is pending at the time this review note
 
 ## Verification
 CI for role-approval commit `8a4fe9aeea7d793343891e16baf0da1bc8f00efc` passed gofmt, go vet, race-enabled tests and sample policy validation. Region registry CI will be recorded after its commit completes.
+
+
+### G-02 — Region identity validation hardening
+Country codes are now restricted to two uppercase ASCII letters (ISO alpha-2 shape), not merely two arbitrary characters. A negative test covers malformed country codes. This validates syntax only; it does not attempt to maintain a geopolitical country catalogue.

@@ -32,3 +32,8 @@ func TestRejectInvalidPolicyClass(t *testing.T){
  _,err:=New(File{Version:1,Regions:[]Region{{Code:"XX",Name:"Example",CountryCode:"XX",PolicyClass:"DIRECT"}}})
  if err==nil{t.Fatal("expected invalid class rejected")}
 }
+
+func TestRejectInvalidCountryCode(t *testing.T) {
+ _,err:=New(File{Version:1,Regions:[]Region{{Code:"XX",Name:"Example",CountryCode:"1!",PolicyClass:ClassOverseas}}})
+ if err==nil{t.Fatal("expected malformed ISO country code rejected")}
+}

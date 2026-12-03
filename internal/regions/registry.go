@@ -38,7 +38,7 @@ func New(f File)(*Registry,error){
 	r:=&Registry{byCode:map[string]Region{},aliases:map[string]string{}}
 	for _,v:=range f.Regions{
 		v.Code=strings.ToUpper(strings.TrimSpace(v.Code));v.Name=strings.TrimSpace(v.Name);v.CountryCode=strings.ToUpper(strings.TrimSpace(v.CountryCode))
-		if !validCode(v.Code)||v.Name==""||len(v.CountryCode)!=2{return nil,fmt.Errorf("invalid region identity: %+v",v)}
+		if !validCode(v.Code)||v.Name==""||!validCountryCode(v.CountryCode){return nil,fmt.Errorf("invalid region identity: %+v",v)}
 		if v.PolicyClass!=ClassMainlandChina&&v.PolicyClass!=ClassHongKong&&v.PolicyClass!=ClassOverseas{return nil,fmt.Errorf("region %s has invalid policy class %q",v.Code,v.PolicyClass)}
 		if _,ok:=r.byCode[v.Code];ok{return nil,fmt.Errorf("duplicate region code %s",v.Code)}
 		r.byCode[v.Code]=v
@@ -66,6 +66,7 @@ func (r *Registry) Add(v Region)error{
 	for _,alias:=range append([]string{v.Code,v.Name},v.Aliases...){key:=normalize(alias);if key==""{return fmt.Errorf("empty alias")};if prior,ok:=r.aliases[key];ok{return fmt.Errorf("region alias %q already maps to %s",alias,prior)}}
 	r.byCode[v.Code]=v;for _,alias:=range append([]string{v.Code,v.Name},v.Aliases...){r.aliases[normalize(alias)]=v.Code};return nil
 }
+func validCountryCode(v string)bool{if len(v)!=2{return false};for _,c:=range v{if c<'A'||c>'Z'{return false}};return true}
 func validCode(v string)bool{
 	if len(v)<2||len(v)>32{return false}
 	for _,c:=range v{if !(c>='A'&&c<='Z')&&!(c>='0'&&c<='9')&&c!='-'{return false}}
