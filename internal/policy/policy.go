@@ -65,7 +65,7 @@ func Compile(p Policy) (*Compiled, error) {
 		if r.Effect!="allow" && r.Effect!="deny" { return nil,fmt.Errorf("rule %s: effect must be allow or deny",r.ID) }
 		rank,err:=scopeRank(r.Scope); if err!=nil{return nil,fmt.Errorf("rule %s: %w",r.ID,err)}
 		if r.Effect=="deny" {
-			if r.Action.Kind!="" && r.Action.Kind!="deny" { return nil,fmt.Errorf("rule %s: deny effect cannot have routing action",r.ID) }
+			if r.Action.Kind!="" && (r.Action.Kind!="deny" || r.Action.Gateway!="") { return nil,fmt.Errorf("rule %s: deny effect cannot have routing action",r.ID) }
 			r.Action=Action{Kind:"deny"}
 		} else {
 			if r.Action.Kind=="deny" { return nil,fmt.Errorf("rule %s: allow effect cannot use deny action",r.ID) }
@@ -160,9 +160,9 @@ func matches(r compiledRule,d Destination)(bool,error) {
 	switch r.Match.Kind {
 	case "any":return true,nil
 	case "domain_exact":
-		v,e:=normalizeDomain(d.Domain);if e!=nil||v==""{return false,nil};return v==r.Match.Value,nil
+		if d.Domain=="" { return false,nil };v,e:=normalizeDomain(d.Domain);if e!=nil{return false,e};return v==r.Match.Value,nil
 	case "domain_suffix":
-		v,e:=normalizeDomain(d.Domain);if e!=nil||v==""{return false,nil}
+		if d.Domain=="" { return false,nil };v,e:=normalizeDomain(d.Domain);if e!=nil{return false,e}
 		suffix:=strings.TrimPrefix(r.Match.Value,"*.");return v!=suffix && strings.HasSuffix(v,"."+suffix),nil
 	case "cidr":
 		if d.IP==""{return false,nil};ip,e:=netip.ParseAddr(d.IP);if e!=nil{return false,fmt.Errorf("invalid destination IP %q",d.IP)};return r.prefix.Contains(ip),nil
