@@ -57,3 +57,6 @@ The `internal/enrollment` package implements the MRSN-side request lifecycle:
 - Require atomic Store.CompareAndSwap semantics.
 
 The raw token is returned once and is not persisted. The token hash is excluded from JSON serialization. MemoryStore is test-only. A durable transactional Store and NetBird adapter remain to be implemented. Substrate provisioning must never occur before approval.
+
+## 10. Enrollment persistence
+The enrollment domain has a Store interface with atomic compare-and-swap semantics. MemoryStore is test-only. SQLiteStore uses an injected database/sql connection and conditional UPDATE by expected status. The application must register a maintained SQLite driver, pin its version, run the explicit schema Init/migration and test persistence/restart/concurrent operations before production. No SQLite driver is selected or bundled by the domain package.

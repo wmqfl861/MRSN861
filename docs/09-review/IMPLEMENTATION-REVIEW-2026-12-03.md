@@ -121,3 +121,7 @@ The enrollment package is suitable as a domain-logic foundation only. It is not 
 
 ## Environment update
 The owner confirmed current regions (mainland China, Hong Kong, Malaysia, US), Windows 11 Pro, Ubuntu 24 LTS/26 LTS, mainland China dynamic-IP nodes, provider-console availability and a provider-agnostic requirement. Console recovery still requires a per-canary login/rollback drill. Actual network G0 remains pending.
+
+
+### E-08 — SQLite Store implementation
+**Status: CODE PRESENT; DRIVER-BACKED INTEGRATION PENDING.** SQLiteStore uses a caller-supplied database/sql connection, stores the token hash in a separate 32-byte BLOB, excludes it from request JSON, and uses conditional UPDATE on expected status for atomic state transitions. The application must select/pin a maintained SQLite driver and run integration tests for schema migration, restart persistence, CAS races and backup/restore. No driver is bundled at this stage.

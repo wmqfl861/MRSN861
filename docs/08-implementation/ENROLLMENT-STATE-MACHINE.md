@@ -6,6 +6,6 @@ Lifecycle: PENDING -> APPROVED -> CONSUMED; PENDING -> REJECTED; APPROVED/CONSUM
 
 The `internal/enrollment` domain package validates requests, generates UUID/token, computes SHA-256 fingerprint/hash, uses constant-time comparisons, approves only matching fingerprints, consumes tokens once, validates roles/expiry and supports reject/revoke.
 
-The Store interface requires atomic compare-and-swap across processes. MemoryStore is test/prototype only; production needs durable transactional storage (e.g. SQLite conditional update). TokenHash is exported to storage adapters but excluded from JSON serialization.
+The Store interface requires atomic compare-and-swap across processes. MemoryStore is test/prototype only. SQLiteStore is implemented using an injected database/sql SQLite connection, a token-hash BLOB column and conditional UPDATE by expected status. The application must register and pin a maintained SQLite driver, call Init through an explicit migration step, and add driver-backed integration tests before production. TokenHash is available to storage adapters but excluded from JSON serialization. Token consumption re-checks the public key presented by the joining device, so a stolen one-time token cannot bind a different key.
 
 This package does not call NetBird, create setup keys, add peers or revoke substrate peers. Adapter orchestration must occur only after approval and must be idempotent.
