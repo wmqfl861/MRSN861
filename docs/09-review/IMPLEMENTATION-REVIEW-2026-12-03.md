@@ -194,3 +194,9 @@ Implementation package: `internal/egress`.
 - **NOT IMPLEMENTED:** Measurement collection, destination probes, OS route application, gateway ACL enforcement, loop detection and connection migration. This package is a pure selector and is not an operational routing engine.
 
 Independent third-party review remains pending.
+
+
+Latest CI verification for the egress selector and NetBird client commit `f54dc2ab720997e595efc93f15aafa0593c390bf` passed:
+https://github.com/wmqfl861/MRSN861/actions/runs/47114210530
+
+The CI workflow formats all Go files, runs `go vet ./...`, `go test -race ./...` and validates the sample policy. This is automated CI evidence, not an independent third-party review or live-host integration evidence.
