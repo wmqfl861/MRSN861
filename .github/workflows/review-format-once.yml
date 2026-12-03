@@ -17,30 +17,16 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - name: Format Go files and switch CI to check-only
+      - name: Format Go files and export a formatting-only commit
         shell: bash
         run: |
           find . -name '*.go' -not -path './vendor/*' -print0 | xargs -0 gofmt -w
-          python3 - <<'PY'
-          from pathlib import Path
-          p=Path('.github/workflows/go.yml')
-          s=p.read_text()
-          old="      - run: find . -name '*.go' -not -path './vendor/*' -print0 | xargs -0 gofmt -w"
-          new='''      - name: gofmt
-                run: |
-                  out="$(gofmt -l .)"
-                  if [ -n "$out" ]; then echo "$out"; exit 1; fi'''
-          if old not in s:
-              raise SystemExit('expected original gofmt command not found; refusing to rewrite CI')
-          p.write_text(s.replace(old,new))
-          PY
-          git rm .github/workflows/review-format-once.yml
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A -- '*.go' .github/workflows/go.yml
+          git add -A -- '*.go'
           if git diff --cached --quiet; then
             echo "No formatting changes detected"
             exit 0
           fi
-          git commit -m "style: gofmt all Go sources and make CI formatting check-only (CR-15)"
-          git push origin HEAD:feature/route-a-foundation
+          git commit -m "style: gofmt all Go sources (CR-15)"
+          git push origin HEAD:format-output/cr15
