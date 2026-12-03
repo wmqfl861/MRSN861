@@ -242,3 +242,10 @@ Country codes are now restricted to two uppercase ASCII letters (ISO alpha-2 sha
 
 ## CI finding and correction — region Add validation
 The first CI run for firewall planner commit `78d594253c16a43c8ff3879c8c0074f86d470e51` failed because `Registry.Add` checked only country-code length while `Registry.New` checked the full alpha-2 syntax. The failing negative test exposed the inconsistency. The Add path is now changed to call the same `validCountryCode` validator and stores a defensive copy of alias slices. The failing CI run is retained as evidence; a new CI run on the correction commit is required before claiming green.
+
+
+## Corrected build verification
+Commit `54308ede6d0fa1d71163b33d40bf73cc33373ba5` passed GitHub Actions run:
+https://github.com/wmqfl861/MRSN861/actions/runs/47121758165
+
+Passed steps: gofmt all Go files, go vet ./..., go test -race ./..., and sample policy validation. The prior failing run remains in history and the correction is documented above.
