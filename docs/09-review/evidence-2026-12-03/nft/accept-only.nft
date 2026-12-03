@@ -1,0 +1,12 @@
+table inet existing_fw {
+  chain input {
+    type filter hook input priority 0; policy drop;
+    ct state established,related accept
+  }
+}
+table inet mrsn_guard {
+  chain input {
+    type filter hook input priority -10; policy accept;
+    tcp dport 2222 accept
+  }
+}

@@ -1,0 +1,16 @@
+# What a pre-existing host firewall might look like: it allows the management port publicly.
+table inet existing_fw {
+  chain input {
+    type filter hook input priority 0; policy drop;
+    ct state established,related accept
+    tcp dport 2222 accept
+  }
+}
+# MRSN-owned table: additive, earlier priority, touches nothing in existing_fw.
+table inet mrsn_guard {
+  chain input {
+    type filter hook input priority -10; policy accept;
+    iifname "wt0" tcp dport 2222 accept
+    tcp dport 2222 drop
+  }
+}
