@@ -224,3 +224,17 @@ CI for role-approval commit `8a4fe9aeea7d793343891e16baf0da1bc8f00efc` passed go
 
 ### G-02 — Region identity validation hardening
 Country codes are now restricted to two uppercase ASCII letters (ISO alpha-2 shape), not merely two arbitrary characters. A negative test covers malformed country codes. This validates syntax only; it does not attempt to maintain a geopolitical country catalogue.
+
+
+---
+
+# Addendum — Firewall planner and region registry hardening
+
+## F-01 — Firewall migration safety
+**PASS for non-mutating plan generation.** Planner requires verified overlay connectivity, tested console recovery, explicit dual-stack overlay CIDRs, management ports and exact existing public firewall rule IDs. It proposes adding MRSN-owned overlay allow rules and disabling only inventoried public management rules. Rollback removes only MRSN-owned rules and re-enables exact pre-existing rules. No commands are generated or executed; ApplyEnabled remains false.
+
+## F-02 — No global firewall mutation
+**PASS by design.** The planner does not flush firewall state, change default policies or call provider APIs. Real nftables/Windows executor, systemd/Task Scheduler rollback and UFW/Docker coexistence are not implemented.
+
+## G-03 — Region registry immutability
+**PASS after hardening.** Add now copies the caller-provided alias slice, preventing post-registration mutation. Add validates country-code syntax consistently with initial registry loading.

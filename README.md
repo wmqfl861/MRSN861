@@ -36,6 +36,7 @@ These are foundations, not a complete network product. The NetBird REST client h
 - [Enrollment state machine](docs/08-implementation/ENROLLMENT-STATE-MACHINE.md)
 - [Egress selector contract](docs/08-implementation/EGRESS-SELECTOR.md)
 - [Data-driven region registry](docs/08-implementation/REGION-REGISTRY.md)
+- [Firewall migration planner](docs/08-implementation/FIREWALL-PLANNER.md)
 - [Implementation review](docs/09-review/IMPLEMENTATION-REVIEW-2026-12-03.md)
 
 ## Local checks

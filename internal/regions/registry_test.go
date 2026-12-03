@@ -37,3 +37,15 @@ func TestRejectInvalidCountryCode(t *testing.T) {
  _,err:=New(File{Version:1,Regions:[]Region{{Code:"XX",Name:"Example",CountryCode:"1!",PolicyClass:ClassOverseas}}})
  if err==nil{t.Fatal("expected malformed ISO country code rejected")}
 }
+
+func TestAddCopiesAliasSlice(t *testing.T) {
+ r,err:=New(File{Version:1,Regions:[]Region{{Code:"US",Name:"United States",CountryCode:"US",PolicyClass:ClassOverseas}}});if err!=nil{t.Fatal(err)}
+ aliases:=[]string{"USA"}
+ if err=r.Add(Region{Code:"JP",Name:"Japan",CountryCode:"JP",PolicyClass:ClassOverseas,Aliases:aliases});err!=nil{t.Fatal(err)}
+ aliases[0]="changed"
+ if _,ok:=r.Resolve("USA");!ok{t.Fatal("registry must not retain caller-owned alias slice")}
+}
+func TestAddRejectsMalformedCountryCode(t *testing.T) {
+ r,err:=New(File{Version:1,Regions:[]Region{{Code:"US",Name:"United States",CountryCode:"US",PolicyClass:ClassOverseas}}});if err!=nil{t.Fatal(err)}
+ if err=r.Add(Region{Code:"JP",Name:"Japan",CountryCode:"1!",PolicyClass:ClassOverseas});err==nil{t.Fatal("malformed country code accepted")}
+}
