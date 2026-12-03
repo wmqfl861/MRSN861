@@ -1,48 +1,40 @@
-# MRSN Phase 0 — Network Feasibility Test Plan
+# MRSN Phase 0 — Network Feasibility and G0
 
-## 1. Purpose and status
-Determine whether actual servers/providers support control connectivity, direct peer paths, relay fallback, IPv4/IPv6, dynamic endpoints, NAT/CGNAT and egress. This is a plan; no test results are claimed yet.
+## Status
+Official documentation review is complete. Real-host tests have NOT RUN. G0 is PENDING, not passed.
 
-## 2. Safety
-Do not apply blanket firewall lockdown during feasibility tests. Preserve existing SSH/RDP and provider-console recovery until replacement is verified. Use test ports and temporary peer configs. Test only authorized destinations. Redact credentials and keys.
+## 1. Safety
+Do not blanket-lock firewalls. Preserve existing SSH/RDP and provider console until replacement is verified. Do not test unauthorized destinations. Do not treat official docs as evidence of actual cross-region connectivity.
 
-## 3. Host inventory
-For each host record a non-secret label, region/country, provider/ISP/ASN if known, OS/build, CPU/RAM, public IPv4 static/dynamic, public IPv6/prefix, LAN addresses, NAT/CGNAT indicators, outbound protocols, inbound rules, bandwidth/transfer limits and recovery console availability. Never put passwords or private keys in inventory.
+## 2. Host inventory
+For each intended host record region/country, provider/ISP/ASN, OS/build, CPU/RAM, IPv4 static/dynamic, IPv6/prefix, LAN routes, NAT/CGNAT, outbound TCP/UDP, inbound firewall, bandwidth/transfer limits and out-of-band console availability. Never store passwords/private keys.
 
-## 4. Region-pair matrix
-Test:
-- Mainland ↔ Hong Kong
-- Mainland ↔ US
-- Mainland ↔ Malaysia
-- Hong Kong ↔ US
-- Hong Kong ↔ Malaysia
-- US ↔ Malaysia
+## 3. Region pairs
+Test mainland-HK, mainland-US, mainland-MY, HK-US, HK-MY, US-MY and relevant reverse directions. Record carrier/ISP and access line. Test IPv4/IPv6 TCP, UDP, WireGuard direct, Relay over TCP 443 and UDP 443/QUIC, DNS, MTU, RTT/loss/jitter and authorized destination reachability.
 
-For each pair test IPv4 TCP/UDP, IPv6 TCP/UDP where available, direct WireGuard feasibility, NAT traversal, relay fallback, RTT/jitter/loss/throughput, MTU/fragmentation and destination reachability from each egress.
+## 4. Pinned substrate trial
+Pin NetBird CE v0.84.1 for initial reproducible trial. Verify Community Edition deployment/licensing; API/CLI operations; setup-key lifecycle and external approval gate; group/policy/Networks/domain resource/routing peer operations; IPv6 overlay; TCP 443 WebSocket and UDP 443 QUIC relay; controller outage/recovery; Windows 11 sleep/resume/firewall; cloud DNS/address range collision; peer revocation.
 
-A failed ping alone does not prove transport failure; test the actual protocol/port.
+Re-check security advisories before deployment; pin changes require an ADR.
 
-## 5. Dynamic/NAT matrix
-Test static public IPv4, dynamic IPv4 change, dynamic IPv6/prefix change, IPv4 NAT, restrictive/symmetric NAT where identifiable, CGNAT, dual NAT and private-only hosts with outbound access. Confirm authenticated endpoint update and stable device UUID/overlay address.
+## 5. Suggested measurement protocol (not results)
+For cross-region UDP and TCP 443, test continuously for 72 hours including peak periods. Suggested initial thresholds: no outage longer than 5 minutes; peak packet loss <=5%; control TLS reconnect success >=99%; relay reconnect <=30 seconds. For each candidate egress, test approved destination DNS/TCP/TLS every five minutes over 24 hours with >=99% success. These are proposed gates requiring owner approval and measurement, not verified facts.
 
-## 6. Platform matrix
-Windows 11 ↔ Windows 11; Windows 11 ↔ Ubuntu 24.04; Windows 11 ↔ Ubuntu 26.04; Ubuntu 24.04 ↔ Ubuntu 26.04; Ubuntu ↔ Ubuntu; mobile browser management. Record service lifecycle, driver/kernel compatibility, firewall/routes, suspend/resume and reboot recovery.
+If direct UDP fails, test TCP 443 Relay. If TCP 443 also fails, use only a permitted provider/carrier path or mark region pair unsupported. Do not create an unapproved cross-border bypass.
 
-## 7. Metrics
-Record median/p95 RTT, jitter, loss, sustained throughput, CPU/memory, connection establishment time, recovery after IP change, relay overhead, MTU and concurrent connection capacity. Separate baseline public path from overlay overhead.
+## 6. IPv6 and DNS
+Verify controller/relay IPv4 and IPv6 reachability; test IPv6-only peer to IPv4-only peer through dual-stack relay. Inspect VPC, Docker, Kubernetes and provider-reserved address ranges before choosing overlay CIDRs. Specifically check cloud DNS and 100.64.0.0/10 collisions. Verify IPv4/IPv6 fail-closed egress with packet capture.
 
-## 8. Resilience
-Test controller outage during existing and new peer sessions, relay outage, egress outage, DNS outage, Agent restart, host reboot, stale endpoint, invalid signed config and firewall apply failure. Verify cached policy does not grant privilege.
+## 7. Recovery
+Each host must have tested out-of-band console or be marked NO-FIREWALL-LOCKDOWN. Test recovery login, independent timer rollback and emergency overlay path. Emergency path must not be modified by firewall migration.
 
-## 9. Egress destination checks
-For each approved destination and candidate egress test DNS, TCP/UDP, TLS handshake, application health where authorized, public egress IP, ACL and IPv4/IPv6 leaks. Do not assume destination availability by geography.
+## 8. Compliance and destination allowlist
+Owner documents permitted cross-region transport/carrier and obtains appropriate legal/provider review. Each destination in egress allowlist must be checked against applicable law, provider policy and destination service terms. Routing must not be used to evade geographic eligibility restrictions.
 
-## 10. Results template
-| Test ID | Source | Destination | Family | Protocol | Result | RTT p50/p95 | Loss | Throughput | Notes |
+## 9. Results template
+| Test | Source/ISP | Destination/ISP | Family | Transport | Result | RTT p50/p95 | Loss | Reconnect | Notes |
 |---|---|---|---|---|---|---|---|---|---|
-| TBD | TBD | TBD | IPv4/IPv6 | TCP/UDP | NOT RUN | — | — | — | — |
+| TBD | TBD | TBD | IPv4/IPv6 | UDP/TCP443 | NOT RUN | — | — | — | — |
 
-Statuses: NOT RUN, PASS, FAIL, BLOCKED, NEEDS REVIEW.
-
-## 11. Exit criteria
-All hosts inventoried; required region tests run or marked blocked; control reachability known; direct/relay behavior documented; IPv6/firewall parity understood; dynamic update demonstrated; recovery documented; egress reachability measured; topology selected from evidence.
+## 10. G0 exit
+Host inventory complete; region tests run or blocked; control reachability known; CE adapter capability verified; license reviewed; IPv6/DNS collisions understood; recovery proven per host; destination/transport compliance documented; topology selected from evidence.

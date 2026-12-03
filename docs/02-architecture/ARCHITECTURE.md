@@ -1,89 +1,49 @@
-# MRSN V1.0 — System Architecture
+# MRSN V1.0 — Route A Architecture
 
-## 1. Architecture
-Use a centralized control plane and distributed data plane. The controller manages identity, authorization, configuration and coordination. Agents enforce signed policy locally. Ordinary peer traffic must not hairpin through the controller.
+## 1. Decision
+MRSN uses self-hosted NetBird Community Edition as the initial overlay substrate. MRSN is a thin layer, not a NetBird fork. Pin v0.84.1 for the first proof-of-concept matrix; re-evaluate the pin after security and compatibility review. Never deploy an unpinned latest image.
 
-Components:
-- Responsive Admin UI and REST API
-- Go modular-monolith controller
-- Identity/certificate authority functions
-- Policy compiler and configuration signer
-- PostgreSQL metadata store
-- Cross-platform server Agent
-- WireGuard data plane
-- Endpoint discovery and NAT traversal
-- Regional Relay service
-- Egress Gateway service
-- Private DNS and Service Registry
+## 2. Responsibility split
+NetBird CE: encrypted WireGuard overlay, peer connection negotiation, NAT traversal, relay, client software, core groups/policies, Networks/resources, supported routing and DNS primitives.
 
-## 2. Trust boundaries
-**Administrator to controller:** HTTPS, WebAuthn/passkey, MFA, CSRF protection, session expiry and audit.
+MRSN: enrollment approval/fingerprint verification, three-region model, policy-as-code/compiler, egress candidate authorization and selection, strict fail-closed domain proxy, host firewall safety/rollback, emergency access runbook, MRSN audit aggregation, service registry conventions.
 
-**Agent to controller:** per-device mTLS. Enrollment is separate from routine authentication. Configuration is signed and versioned.
-
-**Peer to peer:** WireGuard peer identity; never trust source IP as device identity.
-
-**Agent to Relay:** authenticated allocation; relay forwards opaque encrypted packets and has no peer private keys.
-
-**Source to Egress:** separate egress authorization. Enforce source identity, destination, protocol, port, region, rate and volume limits.
-
-**Client to Service:** discovery is not authorization. Destination Agent or service gateway validates ACL.
+Use supported NetBird Management APIs, CLI and configuration. Never write directly to its internal database. A versioned adapter isolates MRSN from substrate API changes.
 
 ## 3. Control plane
-Responsibilities: admin sessions, enrollment, device approval/revocation, certificate lifecycle, overlay allocation, peer/relay coordination, access policies, egress and route policies, private DNS/service registry, telemetry, signed config and audit.
+NetBird Management/Signal/Relay remain substrate control services. MRSN controller/CLI stores desired MRSN policy, compiles and validates it, then invokes the adapter. NetBird dashboard is used for substrate functions in V1. MRSN UI is initially read-only plus approval/policy workflow.
 
-On controller outage, Agents retain last valid signed configuration and existing approved tunnel state. New enrollment, privilege elevation and sensitive policy changes fail closed. Expiry semantics must be explicit.
+Community Edition is sufficient for documented core connectivity/access/routing, but commercial-only features must not be dependencies: peer approval, traffic-flow event logging/streaming, audit event streaming/notifications and active-active HA. MRSN implements its own enrollment approval and audit. Controller is a single instance plus backup/restore in V1; no HA promise.
 
 ## 4. Data plane
-WireGuard provides encrypted overlay. Linux kernel implementation is preferred where supported. Windows implementation must be validated on Windows 11.
+NetBird peers use WireGuard. ICE/STUN/path discovery and Relay are provided by the substrate. Current self-hosted docs describe Relay on TCP 443 (WebSocket) and UDP 443 (QUIC); validate both in Phase 0. STUN may require UDP 3478 in the selected deployment. Keep port exposure minimal and provider-specific.
 
-Peer connectivity gathers IPv4/IPv6 candidates, attempts direct paths and re-discovers after interface/address changes. NAT traversal is not guaranteed for symmetric/restrictive NAT.
+Relay forwards encrypted tunnel data and does not equal Internet Egress. Egress gateways are explicitly approved routing peers with source/destination restrictions. A host can hold both roles only with separate approvals and firewall policy.
 
-Relay is a regional fallback, transports opaque encrypted packets, and has bandwidth/session quotas. Relay role is independent from egress role.
+## 5. MRSN components
+- mrsn-policy-check: validate/evaluate JSON policy; no privileged networking.
+- MRSN policy repository: reviewed, versioned desired state.
+- NetBird adapter: supported API/CLI boundary; capability/version detection.
+- Enrollment gate: one-time approval, fingerprint check and provisioning orchestration.
+- Egress selector/proxy: approved candidate selection and fail-closed destination proxy.
+- Host hardening tool: additive firewall rules, independent rollback timer and emergency route checks.
+- Audit collector: enrollment, policy changes, route decisions, revocation and connection metadata.
+- Optional read-only dashboard: substrate state plus MRSN policy status.
 
-Egress Gateway forwards only authorized overlay traffic to the Internet. It applies source-specific ACL, anti-spoofing, destination/port policy, rate limits and audit. It must not become an open proxy.
+## 6. Admin access
+Management console defaults to overlay-only reachability. If mobile administrators cannot join overlay, public exposure is a separate owner decision and must use a separate listener, strong re-authentication and restricted access. SSH uses short-lived SSH certificates if feasible, otherwise individual keys; RDP uses native client over overlay. Do not store plaintext server passwords.
 
-## 5. Agent modules
-1. Identity and credential manager
-2. Control-plane client
-3. Interface/endpoint discovery
-4. WireGuard manager
-5. Peer/path manager
-6. Relay client
-7. Optional Egress Gateway
-8. Routing policy executor
-9. DNS policy client
-10. Explicit service registration/proxy
-11. Firewall manager
-12. Health/telemetry
-13. Configuration transaction and rollback
-14. Signed update manager
-15. Local audit logger
-
-Use one authoritative configuration manager; modules must not independently mutate routes/firewall.
-
-## 6. Controller deployment
-Start with Go modular monolith, PostgreSQL, TLS reverse proxy and background workers in the same deployment. Relay and egress processes are independently deployable. Avoid Kubernetes, Redis and Kafka for 10–30 initial nodes unless measurements justify them.
-
-Hong Kong is a candidate controller location, not a fixed assumption. Validate mainland reachability, provider reliability, recovery and redundancy. Avoid a single host being the only controller, relay, egress and recovery path.
-
-## 7. Management access
-Responsive web console first, usable from Windows, Linux and mobile browsers. SSH uses per-admin/device keys or short-lived certificates. RDP is private-overlay-only. Management gateway must not be an unrestricted TCP proxy or store plaintext fleet credentials.
+## 7. Host firewall
+MRSN must not flush or rewrite global firewall state. Linux: additive dedicated nftables table/chains, account for input and forward paths, coexist with UFW/Docker and preserve existing rules. Windows: named firewall rule group; WFP only if supported user-mode filtering suffices, no custom kernel driver in V1. Every change uses an independent systemd timer/Windows Scheduled Task rollback and out-of-band recovery.
 
 ## 8. IPv4/IPv6 and dynamic endpoint
-Device UUID and overlay address are stable. Public IPv4/IPv6 endpoints are mutable locators with scope, interface, freshness and reachability metadata. Authenticated endpoint changes update candidates but never change identity or grant access. Apply IPv6 firewall parity and leak prevention.
+Use substrate dual-stack overlay. Keep public endpoints mutable and device identity stable. Dynamic endpoint discovery belongs to NetBird. MRSN consumes peer identity and health through supported interfaces. Validate IPv6 leak behavior separately for every egress policy.
 
 ## 9. Private DNS and services
-Private DNS maps stable names to overlay identities/service gateway, not ephemeral public IP. Services are explicitly registered with protocol, port, health and ACL. DNS is discovery only. Public publishing is not a default V1 feature.
+Reuse NetBird DNS/resource functions where they satisfy requirements. MRSN owns a constrained service registry and stable naming conventions. V1 services are explicit PRIVATE_DIRECT records with ACL; no automatic port discovery. Use an owned domain subdomain and DNS-01 public certificates for HTTPS where needed; private-only names need not pretend to have publicly trusted certificates.
 
-## 10. Failure behavior
-- Controller outage: retain valid cached policy; prohibit privilege escalation.
-- Relay outage: try another approved relay; retain direct paths.
-- Egress outage: obey explicit fail-closed or approved fail-open.
-- Dynamic endpoint change: stale old locator, discover new one and reconnect.
-- DNS stale record: expire safely; never resolve to an untrusted public endpoint.
-- Firewall apply failure: rollback and report.
-- Management path risk: require out-of-band recovery before commit.
+## 10. Outage behavior
+NetBird CE peer/control behavior must be measured; do not assume commercial HA. MRSN retains last committed policy snapshot, blocks privilege escalation while control is unavailable and provides a tested backup/restore procedure. Egress and firewall fail-closed behavior remains local.
 
-## 11. Proposed technology
-Go, WireGuard, established ICE/STUN-style mechanisms, Relay, PostgreSQL, React/TypeScript, gRPC/Protobuf, HTTPS REST, nftables, Windows Defender Firewall and potentially WFP. Final component choice is subject to Phase 0 compatibility, licensing and security review.
+## 11. Deployment hypothesis
+One HK candidate controller plus independent relay candidates in HK/US/MY is a hypothesis, not a fixed topology. Phase 0 must validate actual mainland reachability, TCP/UDP behavior, provider restrictions, controller availability and recovery before selecting locations.

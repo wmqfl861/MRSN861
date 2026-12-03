@@ -1,97 +1,94 @@
-# MRSN V1.0 — Product Requirements Document
+# MRSN V1.0 — Product Requirements (Route A)
 
-## 1. Purpose and status
-MRSN (Multi-Region Secure Network) is a planned self-hosted zero-trust private network and intelligent service-access platform for 10–30 initial servers distributed across mainland China, Hong Kong, the United States, Malaysia and other regions. This repository currently records requirements and design only. No production implementation or network test is claimed.
+## 1. Status and selected route
+Route A is selected: self-hosted NetBird Community Edition is the initial overlay substrate; MRSN builds a thin policy, safety, egress and audit layer. The first proof-of-concept baseline is NetBird v0.84.1, pinned for repeatability, not a commitment to deploy that version without compatibility/security review. Official documentation review is complete; actual-host Phase 0 is not passed.
 
-## 2. Confirmed user environment
-- Servers: initially 10–30.
-- Server OS: Windows 11, Ubuntu 24.04 and Ubuntu 26.04.
-- Administrator clients: Windows, Linux and mobile (Android/iOS).
-- Regions: mainland China, Hong Kong and overseas; country/city/provider are additional metadata.
-- Independent public IPv4 addresses exist, but some may be dynamic. IPv6 is required.
-- Mainland servers can access some external destinations but not others.
-- Hong Kong servers may need an approved overseas egress for specific unavailable services, including AI services.
-- Each eligible server can have one or more relay candidates and one or more Internet-egress candidates.
-- Prefer the fastest suitable path; allow manual pinning, primary/backup and exclusions.
-- Allow per-website/domain/IP/protocol/port routing to a selected egress.
-- Provide independent defaults for mainland China, Hong Kong and overseas.
-- Dynamic-IP, private-LAN and CGNAT devices should join without manual reconfiguration after address changes and expose approved services under stable private names.
+## 2. Confirmed environment
+- Initially 10–30 servers.
+- Windows 11, Ubuntu 24.04 and Ubuntu 26.04.
+- Admin clients: Windows, Linux and mobile.
+- Regions: MAINLAND_CHINA, HONG_KONG, OVERSEAS.
+- IPv4 and IPv6; static/dynamic endpoints; private LAN/NAT/CGNAT.
+- Mainland nodes can reach some external destinations but not others.
+- Hong Kong nodes may require approved overseas egress for destinations unavailable directly.
+- Each eligible node can select multiple relay candidates and egress candidates.
+- Fast suitable path preferred; manual pinning, primary/backup and exclusions required.
+- Destination-specific routing by domain/IP/CIDR; strict domain routing uses explicit proxy where substrate routing is insufficient.
+- Stable private device/service names and explicit service publishing required.
 
-## 3. Product outcomes
-1. Stable cryptographic device identity independent of public IP.
-2. Encrypted server-to-server overlay.
-3. Public SSH, RDP, database and management ports closed by default.
-4. One authenticated management console for inventory, policy, remote access and audit.
-5. Direct peer path preferred; encrypted relay is fallback.
-6. Per-device multi-egress and automatic path selection.
-7. Region, device and destination-specific routing.
-8. IPv4/IPv6, dynamic endpoints, NAT/CGNAT and private DNS.
-9. Explicit private service publishing with per-service ACL.
-10. Safe configuration rollout, rollback and emergency recovery.
+## 3. Route A responsibility boundary
+NetBird Community Edition provides the initial encrypted overlay, peer connectivity, NAT traversal, relay, clients, core groups/policies, Networks/resources and supported routing primitives. MRSN must not fork NetBird for the first implementation.
+
+MRSN owns:
+- administrator-approved enrollment gate and device fingerprint confirmation;
+- region/device/group policy model and deterministic compiler;
+- egress candidate authorization and selection;
+- strict fail-closed domain proxy (initially limited scope);
+- host firewall migration/rollback and emergency access procedure;
+- audit aggregation and operational runbooks;
+- private service registry conventions and additional validation.
+
+All integration must use supported NetBird APIs/CLI/configuration. No direct writes to NetBird internal database.
 
 ## 4. Functional requirements
 
-### FR-01 Enrollment and identity
-Support Windows 11, Ubuntu 24.04 and Ubuntu 26.04. Use short-lived one-time enrollment tokens and administrator approval. Generate device private keys locally. Assign stable UUID and overlay address. Support certificate renewal and revocation. Public IP changes must not change identity.
+### FR-01 Enrollment
+NetBird setup keys/registration are not treated as MRSN approval by themselves. MRSN issues short-lived enrollment authorization, displays device public-key fingerprint, requires owner approval, then provisions the substrate using supported interfaces. Revocation removes MRSN authorization and triggers substrate peer/policy revocation. Do not rely on commercial Peer Approval.
 
 ### FR-02 Encrypted overlay
-Use WireGuard-compatible implementations. Prefer direct peer connectivity; use authenticated relay fallback. Discover IPv4 and IPv6 endpoints. Avoid unnecessary tunnel recreation. Existing approved data-plane connections should continue during temporary controller outages where safe.
+Reuse NetBird WireGuard-based peer connectivity, endpoint negotiation and relay. Prefer direct paths. Validate TCP 443 relay fallback in actual networks. No custom VPN protocol.
 
-### FR-03 Zero-trust access
-Default deny. Authorize source device/group to destination device/service/protocol/port. Support one-way initiation, temporary grants and revocation. Enforce policy locally. DNS resolution never grants access.
+### FR-03 Access control
+Default deny. Use NetBird groups/policies/Networks where supported. MRSN compiler validates intended policy before publishing. Device/service discovery never grants access. MRSN approval gate is separate from substrate group membership.
 
 ### FR-04 Management
-Responsive web console for Windows, Linux and mobile browsers. Passkey/WebAuthn and MFA. Inventory, region, roles, online/path/security status. Audited SSH/RDP access. No shared fleet password or unrestricted TCP proxy.
+Use NetBird Community dashboard for substrate administration during V1. MRSN provides CLI/policy-as-code and a small read-only/approval view first. Admin access via Passkey/MFA where available in chosen identity setup. SSH uses short-lived SSH CA certificates if operationally feasible; otherwise per-admin public keys. RDP uses native client over overlay. V1 audit is connection-level, not command recording or screen recording.
 
-### FR-05 Relay and path selection
-Relay and Internet egress are separate roles. Support multiple regional relays. Measure RTT, loss, jitter, throughput, node load, availability and destination reachability. Automatic selection, manual pinning, primary/backup and exclusions. Use hysteresis and hold-down to prevent flapping.
+### FR-05 Relay/path
+Use NetBird Relay and STUN implementation; verify UDP/QUIC and TCP/WebSocket on port 443. Relay transport and egress gateway remain separate. MRSN initially uses primary/backup, health checks and latency; no active bandwidth probing.
 
-### FR-06 Multi-egress routing
-Each source node can select multiple approved egress candidates. Modes: direct, fixed, automatic and policy-based. Support three region defaults: MAINLAND_CHINA, HONG_KONG and OVERSEAS. Support device and destination overrides. Match exact domains, subdomains/wildcards, IP/CIDR, protocol and port. Security deny rules override routing. Conflicting rules at equal precedence must fail validation. Fail-closed is default for sensitive destinations; fail-open requires explicit approval. Never silently bypass policy.
+### FR-06 Multi-egress
+Each source node can have multiple approved egress candidates. Modes: direct, fixed, automatic, policy. Region defaults for mainland/HK/overseas. Rule precedence and conflict behavior are defined in ROUTING-AND-EGRESS.md. Strict fail-closed domain routing uses an explicit CONNECT/SOCKS proxy bound only to overlay interfaces. IP-layer routing is CIDR-focused; OS-specific protocol/port steering is deferred.
 
-### FR-07 IPv4 and IPv6
-Support IPv4-only, IPv6-only and dual-stack nodes. Track public/private addresses, IPv6 addresses/prefixes, interface and reachability. Stable overlay addressing is independent of public endpoint. Apply equivalent firewall and leak prevention to both families. Support ULA for private overlay addressing where appropriate.
+### FR-07 IPv4/IPv6
+Reuse substrate dual-stack overlay support, validate selected pinned client/server version. Ensure host firewall and egress behavior cover both families. If egress cannot safely carry IPv6, default block IPv6 for that rule; never silently bypass the selected egress.
 
-### FR-08 Dynamic endpoints and NAT
-Detect and authenticate endpoint changes. Maintain endpoint history and freshness. Support NAT discovery and hole-punch attempts where feasible. Private-LAN and CGNAT nodes can connect outbound to controller/relay. Direct P2P is best-effort; restrictive NAT may require relay.
+### FR-08 Dynamic endpoints/NAT
+Use substrate endpoint discovery and NAT traversal. Public IP changes do not change device identity. CGNAT/private nodes require a permitted outbound control/relay path; direct P2P is not guaranteed.
 
-### FR-09 Private DNS and service publishing
-Provide stable private device/service names. Explicitly register services; never publish every listening port automatically. Support TCP/UDP and private HTTP(S) gateway modes. Apply service ACL independent of DNS. Public service publishing is deferred. Domain routing must account for DNS TTL, CNAME, CDN shared IPs and encrypted DNS limitations.
+### FR-09 Private DNS/services
+Reuse substrate DNS/resource capabilities where appropriate. MRSN adds explicit service registry and naming/ACL conventions. V1 service publication is PRIVATE_DIRECT only; reverse-proxy gateway and public publishing are deferred. DNS is discovery, not authorization.
 
 ### FR-10 Safe operations
-Stage, validate and transactionally apply firewall/route changes. Keep known-good configuration and rollback. Require out-of-band recovery before hardening production firewall. Sign Agent updates. Audit enrollment, revocation, policy changes and route decisions.
+MRSN signs its own policy release artifacts; validates and stages firewall changes; uses an independent OS timer/Task Scheduler rollback; preserves emergency management tunnel; audits actions. Do not modify substrate internal state or host firewall globally.
 
 ## 5. Non-functional requirements
-- Lightweight Agent; avoid heavy orchestration for the initial fleet.
-- Go is preferred for controller and Agent, subject to validation.
-- Linux kernel WireGuard preferred; Windows uses supported native implementation.
-- Controller is not in the normal data path.
-- Relay cannot decrypt end-to-end tunnel payload.
-- Versioned APIs and Protobuf schemas.
-- Explain why each route was selected.
-- Security and recovery take precedence over convenience.
-- Performance targets are provisional until measured.
+- Lightweight MRSN thin layer; no mandatory Kubernetes/Redis/Kafka.
+- Go for MRSN CLI/agent/adapter unless later evidence says otherwise.
+- No custom cryptography or custom overlay protocol.
+- Controller is not in the data path.
+- Explain route decisions.
+- Stable, versioned adapter interface.
+- Security and recoverability override convenience.
+- Performance targets remain provisional until actual-host measurement.
 
-## 6. Out of scope for V1
-Custom VPN/cryptography, unrestricted public proxy, HTTPS MITM, unlimited multi-hop egress, full SIEM/SOC, AI autonomous remediation, Kubernetes requirement, SaaS billing and large distributed control plane.
+## 6. V1 exclusions
+No NetBird fork; no custom WireGuard client/data plane; no custom NAT traversal/Relay; no custom dashboard replacement; no unrestricted public proxy; no TLS MITM; no unlimited multi-hop egress; no active bandwidth probing; no OS kernel driver; no Agent self-update; no command recording/screen recording; no commercial NetBird-only features assumed.
 
-## 7. Acceptance criteria
-- Supported OS agents enroll and revoke.
-- Device identity remains stable across public endpoint changes.
-- IPv4-only, IPv6-only and dual-stack cases are tested.
-- Direct path is preferred when verified; relay fallback works when required.
-- Relay cannot decrypt application payload.
-- Default-deny device/service ACLs are enforced.
-- SSH/RDP are not publicly exposed after safe migration.
-- Region/device/destination rules have deterministic precedence.
-- Multiple egress candidates are measured and selectable.
-- Dynamic/CGNAT nodes work through approved relay when outbound reachability exists.
-- Private names survive endpoint changes.
-- Unregistered services remain inaccessible.
-- IPv4/IPv6 leak tests pass for fail-closed policies.
-- Invalid network changes roll back without losing verified management access.
-- Controller outage does not grant privileges.
-- Audit explains enrollment, policy, route and revocation events.
+## 7. Acceptance
+- Pinned NetBird CE version installs in test environment on selected server/client OS.
+- MRSN enrollment approval precedes granting MRSN groups/egress.
+- Revocation removes new access within agreed measured threshold.
+- Default-deny policies validated with negative tests.
+- IPv4/IPv6 behavior tested; no leak for fail-closed routes.
+- Relay fallback works over TCP 443 in tested restrictive paths.
+- Multi-egress candidates require explicit approval.
+- Policy precedence test vectors pass and conflicting rules fail closed.
+- Strict domain proxy cannot reach arbitrary destinations/ports.
+- Dynamic endpoint changes preserve device identity and private names.
+- SSH/RDP migration has external scan and timed rollback evidence.
+- Controller outage and recovery behavior documented.
+- No dependency on Enterprise-only features in CE deployment.
 
-## 8. Assumptions and open questions
-A CGNAT node needs a permitted outbound path to a controller or relay; software cannot create reachability without a network path. Mainland-to-overseas reachability varies by provider, protocol and destination. Hong Kong is only a candidate controller location pending tests. Private DNS is required; public DNS integration is undecided. Mobile native app versus responsive web is undecided. Cross-border deployment and use must comply with applicable law, provider rules and destination terms.
+## 8. Owner decisions still required
+Cross-border network carrier/route and legal assessment; whether admin phones can install overlay client; destination/domain allowlist and fail-closed classification; per-host out-of-band console availability; Windows 11 edition/domain status; mobile-native vs browser; final controller/relay locations. Until confirmed, affected deployment tasks remain blocked or limited to lab work.

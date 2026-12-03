@@ -1,52 +1,66 @@
-# MRSN Architecture Decision Records
+# MRSN Architecture Decision Records — Route A
 
-## ADR-001 — Separate control and data planes
-**Status: Baseline.** Controller manages identity, policy and coordination. Ordinary peer traffic does not traverse it.
+## ADR-000 — Select Route A: NetBird Community Edition + MRSN thin layer
+**Status: ACCEPTED BY OWNER (2026-12-03).**
 
-## ADR-002 — Reuse WireGuard
-**Status: Baseline.** Use mature implementations and standard TLS/mTLS. Do not invent VPN or cryptographic protocols.
+Use self-hosted NetBird Community Edition as initial overlay substrate. MRSN owns enrollment approval, region policy, deterministic routing compiler, egress authorization/selection, strict fail-closed proxy, firewall safety/rollback and MRSN audit aggregation. Do not fork NetBird in V1. Use supported APIs/CLI/configuration only.
 
-## ADR-003 — Stable identity independent of IP
-**Status: Accepted requirement.** Device UUID and key identify the node. Public IPv4/IPv6 endpoints are mutable locators.
+Proof-of-concept pin: NetBird v0.84.1, subject to security/licensing/compatibility review. Do not use floating latest tags.
+
+Community feature boundary: core networking/access/routing is available; peer approval, traffic-flow event logging/streaming, audit event streaming/notifications and active-active HA require commercial license. MRSN must not depend on those features.
+
+License boundary: mixed licensing; BSD-3-Clause applies to most source, AGPLv3 applies to management/signal/relay/combined server areas. Legal review required before modifications, redistribution or service offering.
+
+Exit strategy: keep a substrate adapter and MRSN-owned policy model so another substrate can be evaluated without rewriting policy semantics.
+
+## ADR-001 — Separate control/data planes
+**Status: Baseline.** Controller manages identity/policy; peer traffic does not traverse it.
+
+## ADR-002 — Reuse WireGuard through substrate
+**Status: Baseline.** No custom VPN/crypto or custom NAT traversal in V1.
+
+## ADR-003 — Stable identity independent of public IP
+**Status: Accepted requirement.**
 
 ## ADR-004 — Relay and Egress are separate roles
-**Status: Accepted requirement.** Relay forwards opaque encrypted tunnel packets. Egress forwards authorized Internet traffic. One host may run both only with independent authorization.
+**Status: Accepted requirement.**
 
 ## ADR-005 — Three region groups
-**Status: Accepted requirement.** MAINLAND_CHINA, HONG_KONG and OVERSEAS. Country/city/provider are metadata. Region assignment is explicit.
+**Status: Accepted requirement.** MAINLAND_CHINA, HONG_KONG, OVERSEAS.
 
 ## ADR-006 — Per-device multiple egress candidates
-**Status: Accepted requirement.** Automatic/manual choice, primary/backup and exclusions.
+**Status: Accepted requirement.**
 
-## ADR-007 — Destination-specific routing
-**Status: Accepted requirement.** Domain, IP/CIDR, protocol, port and service selectors. Security deny has priority. Shared CDN and application-managed DNS limitations must be documented.
+## ADR-007 — Deterministic policy precedence
+**Status: Baseline.** Global safety deny; then DEVICE > GROUP > REGION > GLOBAL; within scope exact domain > longest suffix > longest CIDR > any; equal-precedence conflicting actions fail.
 
 ## ADR-008 — IPv4 and IPv6 in V1
-**Status: Accepted requirement.** IPv4-only, IPv6-only and dual-stack; firewall/leak prevention parity.
+**Status: Accepted requirement.**
 
 ## ADR-009 — Dynamic endpoints and CGNAT
-**Status: Accepted requirement.** IP changes do not change identity. Outbound control/relay allows private/CGNAT access when a permitted path exists. Direct P2P is not guaranteed.
+**Status: Accepted requirement.** Requires permitted outbound controller/relay path.
 
 ## ADR-010 — Private DNS and explicit service registry
-**Status: Accepted requirement.** Stable private names map to overlay identity/service. Explicit service registration and ACL. Public publishing is not a V1 default.
+**Status: Accepted requirement.** V1 PRIVATE_DIRECT only.
 
 ## ADR-011 — One logical egress hop
-**Status: Proposed.** V1 uses source -> approved egress -> Internet. Relay transport underneath does not add logical egress hop. No arbitrary multi-hop chain.
+**Status: Baseline.** Relay transport does not count as another egress hop.
 
-## ADR-012 — Modular monolith controller
-**Status: Proposed.** Go modular monolith and PostgreSQL; no Kubernetes/Redis/Kafka for initial 10–30 nodes unless evidence requires them.
+## ADR-012 — MRSN thin-layer storage
+**Status: Proposed.** SQLite for MRSN metadata at 10–30 nodes; NetBird manages its own store. Review migration/backup.
 
 ## ADR-013 — Safe configuration transaction
-**Status: Accepted security requirement.** Validate, stage, confirm and rollback route/firewall changes. No production lockdown before recovery validation.
+**Status: Accepted security requirement.** Independent timed rollback and out-of-band recovery.
 
-## Open decisions
-1. Controller location and HA strategy.
-2. Private DNS suffix and resolver model.
-3. Public DNS provider integration in V1 or later.
-4. Exact ICE/STUN/relay implementation and license review.
-5. Windows Agent packaging/driver distribution.
-6. Mobile responsive web vs native app.
-7. CA/signing-key protection and recovery.
-8. Overlay IPv4/IPv6 range and LAN collision handling.
-9. Egress log retention and privacy.
-10. Cross-region deployment, provider and legal constraints.
+## ADR-014 — No commercial-only NetBird dependency
+**Status: Accepted.** Implement MRSN peer approval and audit independently.
+
+## Open owner decisions
+1. Cross-border carrier/transport and compliance conclusion.
+2. Admin phone can install overlay client?
+3. Destination allowlist and which destinations require fail-closed?
+4. Out-of-band console available per host?
+5. Windows 11 edition and domain status?
+6. Mobile native app vs responsive web?
+7. Final controller/relay placement and backup recovery objective?
+8. Accept reduced V1: no system-wide protocol/port steering, no active bandwidth probes, PRIVATE_DIRECT only, no Agent self-update or native mobile app?

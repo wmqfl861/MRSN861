@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "default": { "kind": "direct" },
+  "approved_gateways": ["hk-egress-01", "us-egress-01"],
+  "rules": [
+    {
+      "id": "global-deny-sensitive",
+      "effect": "deny",
+      "scope": { "kind": "global" },
+      "match": { "kind": "domain_suffix", "value": "*.blocked.example" }
+    },
+    {
+      "id": "mainland-ai-via-us",
+      "effect": "allow",
+      "scope": { "kind": "region", "id": "MAINLAND_CHINA" },
+      "match": { "kind": "domain_suffix", "value": "*.ai.example" },
+      "action": { "kind": "egress", "gateway": "us-egress-01" }
+    },
+    {
+      "id": "hk-device-pinned",
+      "effect": "allow",
+      "scope": { "kind": "device", "id": "hk-server-02" },
+      "match": { "kind": "cidr", "value": "203.0.113.0/24", "protocol": "tcp", "port": 443 },
+      "action": { "kind": "egress", "gateway": "hk-egress-01" }
+    }
+  ]
+}
