@@ -52,7 +52,7 @@ The `internal/enrollment` package implements the MRSN-side request lifecycle:
 - Bind request to a SHA-256 fingerprint of the device public key.
 - Require mandatory PEER role; RELAY/EGRESS/ROUTING_PEER are additional requested roles.
 - Require owner approval with exact fingerprint comparison.
-- Consume token once and bind MRSN device UUID plus substrate peer reference.
+- Consume token once, re-check the presented device public-key fingerprint, and bind MRSN device UUID plus substrate peer reference.
 - Reject/revoke transitions.
 - Require atomic Store.CompareAndSwap semantics.
 

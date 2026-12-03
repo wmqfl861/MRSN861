@@ -55,10 +55,10 @@ func(s *Service)Reject(id string,now time.Time)(Request,error){
  r,e:=s.store.Get(id);if e!=nil{return Request{},e};if r.Status!=StatusPending{return Request{},ErrConflict};t:=now.UTC();r.Status=StatusRejected;r.RejectedAt=&t
  if e=s.store.CompareAndSwap(id,StatusPending,r);e!=nil{return Request{},e};return clone(r),nil
 }
-func(s *Service)Consume(id,token,deviceID,peerID string,now time.Time)(Request,error){
- if strings.TrimSpace(token)==""||strings.TrimSpace(deviceID)==""||strings.TrimSpace(peerID)==""{return Request{},ErrInvalidInput}
+func(s *Service)Consume(id,token,deviceID,peerID string,devicePublicKey []byte,now time.Time)(Request,error){
+ if strings.TrimSpace(token)==""||strings.TrimSpace(deviceID)==""||strings.TrimSpace(peerID)==""||len(devicePublicKey)<32{return Request{},ErrInvalidInput}
  r,e:=s.store.Get(id);if e!=nil{return Request{},e};if r.Status!=StatusApproved{return Request{},ErrConflict};if !now.Before(r.ExpiresAt){return Request{},ErrExpired}
- got:=sha256.Sum256([]byte(token));if subtle.ConstantTimeCompare(got[:],r.TokenHash[:])!=1{return Request{},ErrInvalidToken}
+ got:=sha256.Sum256([]byte(token));if subtle.ConstantTimeCompare(got[:],r.TokenHash[:])!=1{return Request{},ErrInvalidToken};keyHash:=sha256.Sum256(devicePublicKey);fingerprint:=[]byte(hex.EncodeToString(keyHash[:]));if subtle.ConstantTimeCompare(fingerprint,[]byte(r.DeviceKeyFingerprint))!=1{return Request{},ErrFingerprintMismatch}
  t:=now.UTC();r.Status=StatusConsumed;r.ConsumedAt=&t;r.DeviceID=strings.TrimSpace(deviceID);r.SubstratePeerID=strings.TrimSpace(peerID)
  if e=s.store.CompareAndSwap(id,StatusApproved,r);e!=nil{return Request{},e};return clone(r),nil
 }
