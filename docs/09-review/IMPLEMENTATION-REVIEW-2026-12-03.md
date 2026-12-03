@@ -125,3 +125,18 @@ The owner confirmed current regions (mainland China, Hong Kong, Malaysia, US), W
 
 ### E-08 — SQLite Store implementation
 **Status: CODE PRESENT; DRIVER-BACKED INTEGRATION PENDING.** SQLiteStore uses a caller-supplied database/sql connection, stores the token hash in a separate 32-byte BLOB, excludes it from request JSON, and uses conditional UPDATE on expected status for atomic state transitions. The application must select/pin a maintained SQLite driver and run integration tests for schema migration, restart persistence, CAS races and backup/restore. No driver is bundled at this stage.
+
+
+### E-09 — SQLiteStore code review
+**Status: PASS WITH PRODUCTION GAPS.** A single conditional UPDATE compares the expected state and changes payload/status/token hash atomically. Token hash is stored separately as a 32-byte BLOB and is not exposed in request JSON. The database connection and driver are injected, preserving provider independence.
+
+Remaining work:
+- select and pin a maintained SQLite driver in the application;
+- add driver-backed integration tests for Init, restart persistence, CAS races and backup/restore;
+- add schema versioning/migration rather than relying only on CREATE TABLE IF NOT EXISTS;
+- define SQLite journal, synchronous and backup settings for the target deployment;
+- add context-aware Store methods and bounded query timeouts before service/API integration.
+
+CI for commit `0138f732e8a2ba8386a8be8778a998379e27b1a7` passed gofmt across all Go files, go vet, race-enabled tests and sample policy validation.
+
+The enrollment implementation remains a domain/storage foundation. It is not yet connected to a running MRSN API or NetBird.
