@@ -27,6 +27,7 @@ MRSN core must not depend on a particular cloud vendor or proprietary provider A
 - [Policy compiler contract](docs/08-implementation/POLICY-COMPILER.md)
 - [Enrollment approval state machine](docs/08-implementation/ENROLLMENT-STATE-MACHINE.md)
 - [NetBird REST adapter](docs/04-interfaces/CONTROL-API.md)
+- [Egress selector contract](docs/08-implementation/EGRESS-SELECTOR.md)
 - [Implementation review](docs/09-review/IMPLEMENTATION-REVIEW-2026-12-03.md)
 
 ## Initial policy compiler

@@ -176,3 +176,21 @@ Implementation package: `internal/netbird`.
 
 ## Verification
 CI for the latest code commit is expected to run gofmt, go vet, race-enabled tests and sample policy validation. This review does not claim a live NetBird integration test or independent third-party audit.
+
+
+---
+
+# Addendum — Egress selector review
+
+Implementation package: `internal/egress`.
+
+## Findings
+- **PASS:** Candidate eligibility requires approved, enabled, healthy, reachable gateway and explicit destination allowlist.
+- **PASS:** Fixed mode honors configured primary then ordered backups.
+- **PASS:** Automatic/policy mode uses deterministic ranking by latency, loss, load and stable ID.
+- **PASS:** Fail-open only selects direct when explicitly permitted.
+- **PASS:** IPv6 requires explicit BLOCK/TUNNEL/DIRECT policy; BLOCK cannot be bypassed by fail-open; TUNNEL requires gateway IPv6 capability.
+- **PASS:** Invalid telemetry (NaN, infinity, negative values and invalid percentages) is excluded.
+- **NOT IMPLEMENTED:** Measurement collection, destination probes, OS route application, gateway ACL enforcement, loop detection and connection migration. This package is a pure selector and is not an operational routing engine.
+
+Independent third-party review remains pending.
