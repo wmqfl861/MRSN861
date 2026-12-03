@@ -60,3 +60,21 @@ The raw token is returned once and is not persisted. The token hash is excluded 
 
 ## 10. Enrollment persistence
 The enrollment domain has a Store interface with atomic compare-and-swap semantics. MemoryStore is test-only. SQLiteStore uses an injected database/sql connection and conditional UPDATE by expected status. The application must register a maintained SQLite driver, pin its version, run the explicit schema Init/migration and test persistence/restart/concurrent operations before production. No SQLite driver is selected or bundled by the domain package.
+
+
+## 11. NetBird Community REST adapter (initial implementation)
+Package: `internal/netbird`.
+
+Implemented operations:
+- GET `/api/peers`
+- GET `/api/groups`
+- POST `/api/groups`
+- POST `/api/setup-keys` using one-off type, usage_limit=1 and explicit auto_groups
+- DELETE `/api/setup-keys/{id}`
+- DELETE `/api/peers/{id}`
+
+Authentication follows the documented Personal Access Token form `Authorization: Token <token>`. The client requires an HTTPS base origin, applies request timeouts via the injected HTTP client, limits response size and rejects cross-origin redirects to avoid credential forwarding.
+
+Setup-key creation is a privileged operation and must only be invoked by the enrollment orchestrator after MRSN approval and fingerprint verification. The adapter returns the one-time setup key once; callers must not log or persist the raw key. Group IDs must be pre-existing and approved.
+
+This is an initial REST client, not yet a complete substrate adapter. API compatibility must be verified against the pinned self-hosted NetBird CE v0.84.1 instance. No live NetBird instance was available in this development step. No internal NetBird database is accessed.

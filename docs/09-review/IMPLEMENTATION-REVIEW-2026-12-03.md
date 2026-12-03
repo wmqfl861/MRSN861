@@ -140,3 +140,39 @@ Remaining work:
 CI for commit `0138f732e8a2ba8386a8be8778a998379e27b1a7` passed gofmt across all Go files, go vet, race-enabled tests and sample policy validation.
 
 The enrollment implementation remains a domain/storage foundation. It is not yet connected to a running MRSN API or NetBird.
+
+
+---
+
+# Addendum — NetBird REST client review
+
+Implementation package: `internal/netbird`.
+
+## Scope
+- HTTPS origin validation
+- Personal Access Token authentication header
+- peer/group listing
+- group creation
+- one-off setup key creation
+- setup key and peer deletion
+- response size limits and redirect handling
+
+## Findings
+
+### N-01 — Authentication and transport
+**PASS for client-side safeguards.** Uses documented `Authorization: Token` authentication, requires HTTPS, limits response body size and rejects cross-origin redirects to avoid forwarding credentials.
+
+### N-02 — One-off setup key
+**PASS for request construction.** Creates one-off keys with usage limit 1 and explicit auto-assigned groups. Expiry is bounded to the documented API range. Callers must only invoke after MRSN owner approval; the adapter itself does not implement that orchestration.
+
+### N-03 — Supported API boundary
+**PASS by design.** Uses documented REST resources and does not access NetBird internal database tables.
+
+### N-04 — Live compatibility
+**NOT VERIFIED.** Tests use httptest TLS fixtures. No live pinned NetBird CE v0.84.1 instance was available. API compatibility, setup-key response shape, permissions and peer deletion behavior require a real self-hosted integration test.
+
+### N-05 — Incomplete adapter
+**PARTIAL.** No update peer/group membership, policies, networks/resources, route management, capability detection or idempotent reconciliation yet. No MRSN orchestration service invokes the client.
+
+## Verification
+CI for the latest code commit is expected to run gofmt, go vet, race-enabled tests and sample policy validation. This review does not claim a live NetBird integration test or independent third-party audit.
