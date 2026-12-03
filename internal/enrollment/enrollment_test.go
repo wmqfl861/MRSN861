@@ -63,3 +63,25 @@ func TestConcurrentConsumeOnlyOneWins(t *testing.T) {
  wg.Wait();if success!=1{t.Fatalf("success=%d",success)}
 }
 func contains(s,sub string)bool{for i:=0;i+len(sub)<=len(s);i++{if s[i:i+len(sub)]==sub{return true}};return false}
+
+func TestApprovalDoesNotGrantUnapprovedPrivilegedRoles(t *testing.T) {
+ s,_:=NewService(NewMemoryStore()); now:=time.Now()
+ in:=testInput();in.RequestedRoles=[]string{"PEER","EGRESS","RELAY"}
+ ticket,err:=s.Issue(in,now);if err!=nil{t.Fatal(err)}
+ approved,err:=s.Approve(ticket.Request.ID,ticket.Request.DeviceKeyFingerprint,now);if err!=nil{t.Fatal(err)}
+ if len(approved.ApprovedRoles)!=1||approved.ApprovedRoles[0]!="PEER"{t.Fatalf("unexpected default grants: %v",approved.ApprovedRoles)}
+}
+func TestAdditionalRoleRequiresExplicitApprovalAndRequest(t *testing.T) {
+ s,_:=NewService(NewMemoryStore());now:=time.Now()
+ in:=testInput();in.RequestedRoles=[]string{"PEER","EGRESS"}
+ ticket,err:=s.Issue(in,now);if err!=nil{t.Fatal(err)}
+ if _,err=s.ApproveWithRoles(ticket.Request.ID,ticket.Request.DeviceKeyFingerprint,[]string{"PEER","RELAY"},now);!errors.Is(err,ErrInvalidInput){t.Fatalf("unrequested role should fail: %v",err)}
+ approved,err:=s.ApproveWithRoles(ticket.Request.ID,ticket.Request.DeviceKeyFingerprint,[]string{"PEER","EGRESS"},now);if err!=nil{t.Fatal(err)}
+ if len(approved.ApprovedRoles)!=2{t.Fatalf("expected explicit PEER+EGRESS grants, got %v",approved.ApprovedRoles)}
+}
+func TestApprovalRequiresPeerRole(t *testing.T) {
+ s,_:=NewService(NewMemoryStore());now:=time.Now()
+ in:=testInput();in.RequestedRoles=[]string{"PEER","EGRESS"}
+ ticket,err:=s.Issue(in,now);if err!=nil{t.Fatal(err)}
+ if _,err=s.ApproveWithRoles(ticket.Request.ID,ticket.Request.DeviceKeyFingerprint,[]string{"EGRESS"},now);!errors.Is(err,ErrInvalidInput){t.Fatalf("PEER approval required: %v",err)}
+}

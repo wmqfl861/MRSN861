@@ -200,3 +200,9 @@ Latest CI verification for the egress selector and NetBird client commit `f54dc2
 https://github.com/wmqfl861/MRSN861/actions/runs/47114210530
 
 The CI workflow formats all Go files, runs `go vet ./...`, `go test -race ./...` and validates the sample policy. This is automated CI evidence, not an independent third-party review or live-host integration evidence.
+
+
+### E-10 — Requested roles versus granted roles
+**PASS AFTER HARDENING.** Enrollment requests now distinguish `RequestedRoles` from `ApprovedRoles`. The default approval path grants PEER only. Additional privileged roles require explicit `ApproveWithRoles`, must be present in the original request, and PEER remains mandatory. A future NetBird provisioner must map only `ApprovedRoles` to substrate groups. This prevents a device from self-granting EGRESS/RELAY by merely requesting those roles.
+
+CI for the commit containing this change is pending at the time this review note is authored; do not treat this addendum as a passed test until the workflow completes.

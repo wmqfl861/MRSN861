@@ -24,7 +24,7 @@ type Status string
 const (StatusPending Status="PENDING"; StatusApproved Status="APPROVED"; StatusConsumed Status="CONSUMED"; StatusRejected Status="REJECTED"; StatusRevoked Status="REVOKED")
 type Request struct {
  ID string `json:"id"`; Label string `json:"label"`; Region string `json:"region"`; OS string `json:"os"`
- DeviceKeyFingerprint string `json:"device_key_fingerprint"`; RequestedRoles []string `json:"requested_roles"`
+ DeviceKeyFingerprint string `json:"device_key_fingerprint"`; RequestedRoles []string `json:"requested_roles"`; ApprovedRoles []string `json:"approved_roles,omitempty"`
  Status Status `json:"status"`; CreatedAt time.Time `json:"created_at"`; ExpiresAt time.Time `json:"expires_at"`
  ApprovedAt *time.Time `json:"approved_at,omitempty"`; ConsumedAt *time.Time `json:"consumed_at,omitempty"`
  RejectedAt *time.Time `json:"rejected_at,omitempty"`; RevokedAt *time.Time `json:"revoked_at,omitempty"`
@@ -46,10 +46,20 @@ func(s *Service)Issue(in Input,now time.Time)(Ticket,error){
  req:=Request{ID:id,Label:strings.TrimSpace(in.Label),Region:strings.TrimSpace(in.Region),OS:strings.TrimSpace(in.OS),DeviceKeyFingerprint:hex.EncodeToString(kh[:]),RequestedRoles:roles,Status:StatusPending,CreatedAt:now.UTC(),ExpiresAt:now.Add(in.TTL).UTC(),TokenHash:th}
  if err=s.store.Create(req);err!=nil{return Ticket{},err};return Ticket{Request:clone(req),Token:token},nil
 }
+// Approve grants only the mandatory PEER role by default. Additional privileged roles
+// require an explicit ApproveWithRoles call by an authorized owner.
 func(s *Service)Approve(id,fingerprint string,now time.Time)(Request,error){
+ return s.ApproveWithRoles(id,fingerprint,[]string{"PEER"},now)
+}
+func(s *Service)ApproveWithRoles(id,fingerprint string,approvedRoles []string,now time.Time)(Request,error){
  r,e:=s.store.Get(id);if e!=nil{return Request{},e};if r.Status!=StatusPending{return Request{},ErrConflict};if !now.Before(r.ExpiresAt){return Request{},ErrExpired}
  got:=strings.ToLower(strings.TrimSpace(fingerprint));if len(got)!=len(r.DeviceKeyFingerprint)||subtle.ConstantTimeCompare([]byte(got),[]byte(r.DeviceKeyFingerprint))!=1{return Request{},ErrFingerprintMismatch}
- t:=now.UTC();r.Status=StatusApproved;r.ApprovedAt=&t;if e=s.store.CompareAndSwap(id,StatusPending,r);e!=nil{return Request{},e};return clone(r),nil
+ roles,e:=normalizeRoles(approvedRoles);if e!=nil{return Request{},e}
+ requested:=map[string]bool{};for _,role:=range r.RequestedRoles{requested[role]=true}
+ hasPeer:=false;for _,role:=range roles{if !requested[role]{return Request{},fmt.Errorf("%w: role %s was not requested",ErrInvalidInput,role)};if role=="PEER"{hasPeer=true}}
+ if !hasPeer{return Request{},fmt.Errorf("%w: PEER role approval is mandatory",ErrInvalidInput)}
+ t:=now.UTC();r.Status=StatusApproved;r.ApprovedAt=&t;r.ApprovedRoles=roles
+ if e=s.store.CompareAndSwap(id,StatusPending,r);e!=nil{return Request{},e};return clone(r),nil
 }
 func(s *Service)Reject(id string,now time.Time)(Request,error){
  r,e:=s.store.Get(id);if e!=nil{return Request{},e};if r.Status!=StatusPending{return Request{},ErrConflict};t:=now.UTC();r.Status=StatusRejected;r.RejectedAt=&t
@@ -71,7 +81,7 @@ func normalizeRoles(roles []string)([]string,error){
  for _,r:=range roles{r=strings.ToUpper(strings.TrimSpace(r));if !allowed[r]||seen[r]{return nil,fmt.Errorf("%w: invalid or duplicate role %q",ErrInvalidInput,r)};seen[r]=true;out=append(out,r)};return out,nil
 }
 func newID()(string,error){b:=make([]byte,16);if _,e:=rand.Read(b);e!=nil{return "",e};b[6]=(b[6]&15)|64;b[8]=(b[8]&63)|128;return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",b[:4],b[4:6],b[6:8],b[8:10],b[10:]),nil}
-func clone(r Request)Request{r.RequestedRoles=append([]string(nil),r.RequestedRoles...);if r.ApprovedAt!=nil{v:=*r.ApprovedAt;r.ApprovedAt=&v};if r.ConsumedAt!=nil{v:=*r.ConsumedAt;r.ConsumedAt=&v};if r.RejectedAt!=nil{v:=*r.RejectedAt;r.RejectedAt=&v};if r.RevokedAt!=nil{v:=*r.RevokedAt;r.RevokedAt=&v};return r}
+func clone(r Request)Request{r.RequestedRoles=append([]string(nil),r.RequestedRoles...);r.ApprovedRoles=append([]string(nil),r.ApprovedRoles...);if r.ApprovedAt!=nil{v:=*r.ApprovedAt;r.ApprovedAt=&v};if r.ConsumedAt!=nil{v:=*r.ConsumedAt;r.ConsumedAt=&v};if r.RejectedAt!=nil{v:=*r.RejectedAt;r.RejectedAt=&v};if r.RevokedAt!=nil{v:=*r.RevokedAt;r.RevokedAt=&v};return r}
 
 // MemoryStore is test/prototype only. Production needs durable transactional CAS.
 type MemoryStore struct{mu sync.Mutex;rows map[string]Request}
