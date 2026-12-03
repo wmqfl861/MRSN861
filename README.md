@@ -4,7 +4,7 @@
 
 MRSN is a zero-trust policy and management layer for a multi-region private network. It targets 10–30 initial servers across mainland China, Hong Kong and overseas regions, with Windows 11, Ubuntu 24.04/26.04 and Windows/Linux/mobile administrator clients.
 
-**Status:** Route A selected; official documentation review completed; actual-host Phase 0 network feasibility remains PENDING. Initial non-privileged policy compiler code is present. No production deployment or firewall lockdown is claimed.
+**Status:** Route A selected; official documentation review completed; actual-host Phase 0 network feasibility remains PENDING. Initial non-privileged policy compiler code is present; CI passed on commit 1b23bf2. Internal second-pass review is recorded; independent third-party review and actual-host G0 tests remain pending. No production deployment or firewall lockdown is claimed.
 
 ## Responsibility split
 
@@ -35,6 +35,7 @@ Relay and Internet egress are separate roles. Do not assume a Relay is an Intern
 - [Architecture decisions](docs/06-decisions/DECISIONS.md)
 - [External review](docs/07-review/PLAN-REVIEW-2026-12-03.md)
 - [Policy compiler contract](docs/08-implementation/POLICY-COMPILER.md)
+- [Implementation review](docs/09-review/IMPLEMENTATION-REVIEW-2026-12-03.md)
 
 ## First implementation
 
