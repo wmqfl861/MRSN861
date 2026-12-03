@@ -1,0 +1,8 @@
+table inet mrsn_guard_fwd_check {
+  chain forward {
+    type filter hook forward priority -10; policy accept;
+    ct state established,related accept
+    iifname "wt0" accept
+    ct original proto-dst { 5432, 3306 } drop
+  }
+}
