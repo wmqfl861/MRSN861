@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "regions": [
+    {
+      "code": "CN-MAINLAND",
+      "name": "Mainland China",
+      "country_code": "CN",
+      "policy_class": "MAINLAND_CHINA",
+      "aliases": ["中国内地", "中国大陆"]
+    },
+    {
+      "code": "HK",
+      "name": "Hong Kong",
+      "country_code": "HK",
+      "policy_class": "HONG_KONG",
+      "aliases": ["香港"]
+    },
+    {
+      "code": "MY",
+      "name": "Malaysia",
+      "country_code": "MY",
+      "policy_class": "OVERSEAS",
+      "aliases": ["马来西亚"]
+    },
+    {
+      "code": "US",
+      "name": "United States",
+      "country_code": "US",
+      "policy_class": "OVERSEAS",
+      "aliases": ["USA", "美国"]
+    }
+  ]
+}

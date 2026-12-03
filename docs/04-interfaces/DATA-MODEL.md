@@ -33,3 +33,7 @@ The substrate owns peer identity, peer connectivity, network map and its interna
 
 ## Storage
 For 10–30 nodes, use SQLite for MRSN thin-layer state initially, with encrypted backups and migration path. NetBird CE uses its own datastore. Do not force PostgreSQL into the thin layer until concurrency/HA requirements justify it.
+
+
+## 2.1 Concrete region registry
+Concrete deployment regions are data-driven and separate from the policy classes MAINLAND_CHINA, HONG_KONG and OVERSEAS. Initial codes are CN-MAINLAND, HK, MY and US. Future regions are added through registry configuration, not source changes. Region membership is metadata and never grants access or proves reachability.

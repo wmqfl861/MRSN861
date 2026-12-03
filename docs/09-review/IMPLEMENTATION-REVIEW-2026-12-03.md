@@ -206,3 +206,17 @@ The CI workflow formats all Go files, runs `go vet ./...`, `go test -race ./...`
 **PASS AFTER HARDENING.** Enrollment requests now distinguish `RequestedRoles` from `ApprovedRoles`. The default approval path grants PEER only. Additional privileged roles require explicit `ApproveWithRoles`, must be present in the original request, and PEER remains mandatory. A future NetBird provisioner must map only `ApprovedRoles` to substrate groups. This prevents a device from self-granting EGRESS/RELAY by merely requesting those roles.
 
 CI for the commit containing this change is pending at the time this review note is authored; do not treat this addendum as a passed test until the workflow completes.
+
+
+---
+
+# Addendum — Privileged role approval and region registry review
+
+## E-10 — Requested roles versus granted roles
+**PASS AFTER HARDENING.** Enrollment requests distinguish `RequestedRoles` from `ApprovedRoles`. Default approval grants PEER only. Additional privileged roles require explicit `ApproveWithRoles`, must have been requested, and PEER remains mandatory. A future provisioner must map only `ApprovedRoles` to substrate groups.
+
+## G-01 — Data-driven region registry
+**PASS for registry validation and lookup tests.** The `internal/regions` package separates concrete region codes from policy classes. Seed data includes mainland China, Hong Kong, Malaysia and US; future region additions are configuration-driven. Duplicate codes, ambiguous aliases, unknown JSON fields and invalid policy classes are rejected. The registry does not assert connectivity or grant access.
+
+## Verification
+CI for role-approval commit `8a4fe9aeea7d793343891e16baf0da1bc8f00efc` passed gofmt, go vet, race-enabled tests and sample policy validation. Region registry CI will be recorded after its commit completes.
