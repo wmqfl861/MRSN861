@@ -69,3 +69,55 @@ The policy compiler foundation is suitable for continued non-privileged developm
 
 ## Phase 0 status
 **G0 remains PENDING.** Official NetBird documentation review is not a substitute for actual host testing. Cross-region connectivity, legal/provider approval, host inventory and per-host recovery evidence have not been supplied or tested in this work session. No production firewall lockdown or cross-border route deployment has been performed.
+
+
+---
+
+# Addendum — Enrollment state machine review
+
+Reviewed implementation commit: `881d7e46d0beb4a472ad04a59fd8ad4ee473a501`
+
+## Scope
+- `internal/enrollment` request lifecycle
+- one-time token handling
+- public-key fingerprint binding
+- Store compare-and-swap contract
+- race and negative tests
+
+## Findings
+
+### E-01 — One-time token storage
+**PASS.** A 256-bit random token is returned to the issuer once. Only its SHA-256 hash is retained in the request. The hash field is excluded from JSON serialization.
+
+### E-02 — Device key binding
+**PASS after hardening.** Approval requires exact fingerprint confirmation. Token consumption also re-hashes the public key presented by the joining device and compares it to the approved fingerprint. A stolen token alone cannot bind a different public key through this service API.
+
+### E-03 — Role escalation
+**PASS for request validation.** PEER is mandatory. Only PEER, RELAY, EGRESS and ROUTING_PEER are accepted. Additional roles are requests only; this package does not grant substrate privileges. Production approval UI must show and explicitly approve each privileged role.
+
+### E-04 — Single-use race
+**PASS for the Store contract and MemoryStore.** Consumption uses compare-and-swap from APPROVED to CONSUMED. Concurrent test verifies only one caller succeeds. Production storage must implement this operation transactionally across processes.
+
+### E-05 — Durable persistence
+**NOT IMPLEMENTED.** MemoryStore is test/prototype only. A production SQLite-backed Store, migrations, encrypted backup and restart recovery are still required before real enrollment.
+
+### E-06 — NetBird orchestration
+**NOT IMPLEMENTED.** No setup-key creation, peer provisioning, group assignment or substrate revocation is performed. Adapter integration must be idempotent and only occur after owner approval. Rejected/expired requests must never provision a peer.
+
+### E-07 — Expiration and cleanup
+**PARTIAL.** Expired requests cannot be approved or consumed, but no background cleanup/EXPIRED state transition exists yet. Add bounded retention and cleanup before production.
+
+## Verification
+GitHub Actions for commit `881d7e46d0beb4a472ad04a59fd8ad4ee473a501` passed:
+- gofmt (existing workflow scope at that commit)
+- go vet ./...
+- go test -race ./...
+- sample policy validation
+
+A later CI workflow update expands gofmt to all Go files; verify that run before treating the newest branch head as green.
+
+## Release recommendation
+The enrollment package is suitable as a domain-logic foundation only. It is not production enrollment until a durable Store, API/CLI integration, NetBird adapter, provisioning rollback, audit events and end-to-end enrollment tests are complete.
+
+## Environment update
+The owner confirmed current regions (mainland China, Hong Kong, Malaysia, US), Windows 11 Pro, Ubuntu 24 LTS/26 LTS, mainland China dynamic-IP nodes, provider-console availability and a provider-agnostic requirement. Console recovery still requires a per-canary login/rollback drill. Actual network G0 remains pending.
