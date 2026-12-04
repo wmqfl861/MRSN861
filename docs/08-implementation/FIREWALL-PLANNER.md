@@ -30,7 +30,7 @@ Prospective rollback lists the rules to re-enable first, then the exact new over
 | Input | Rule |
 | --- | --- |
 | `id`, `platform` | Required. The platform is `LINUX_NFTABLES` or `WINDOWS_DEFENDER_FIREWALL`. |
-| `overlay_interface` | Linux: 1 to 15 ASCII characters, beginning with a letter or digit and followed by letters, digits, `.`, `_` or `-`. Windows: exact alias, up to 255 characters, without leading/trailing whitespace or control characters. |
+| `overlay_interface` | Linux: 1 to 15 ASCII characters, beginning with a letter or digit and followed by letters, digits, `.`, `_` or `-`. Windows: literal alias, up to 255 characters; letters, digits, combining marks, interior spaces and `-_.()#` are allowed. Wildcards, escaping and unsupported punctuation are refused. The executor would still need to resolve one exact adapter on the live host. |
 | `overlay_cidrs` | At least one IPv4 and one IPv6 prefix. Identical networks are deduplicated after masking and the output is sorted. Distinct overlapping prefixes, including containment, and IPv4-mapped IPv6 prefixes are rejected before rendering either platform's plan. |
 | `management_ports` | At least one entry with a `tcp` or `udp` protocol, a nonzero `port`, and explicit `path: INPUT`. No duplicate protocol/port pairs. |
 | `managed_object` | Required observation with the precise platform `target` (`inet mrsn_guard` or `MRSN Managed Rules`), `state: ABSENT`, and `verified_at`, `operator`, and `evidence`. Observe the relevant firewall namespace or policy stores; an unavailable or inconclusive lookup is not evidence of absence. `PRESENT` and unknown or omitted states are refused, even if the object appears to belong to MRSN. |
@@ -49,7 +49,7 @@ Prospective rollback lists the rules to re-enable first, then the exact new over
 | `linux` | One `table`, declarative `ruleset`, `hooks: ["input"]`, one prospective `LOAD_TABLE`, and one prospective `DELETE_TABLE`. |
 | `windows` | `rule_group`, `allow_rules`, the `existing_public_management_rules` snapshot, and `disable_rule_ids` for only the previously enabled rule Names. Prospective steps are `ADD_RULES` and `DISABLE_RULE`; rollback is `RE_ENABLE_RULE` for changed rules followed by per-rule `REMOVE_RULE` entries for newly created rules. |
 | `rollback_after` | Required duration string, such as `"5m0s"`, with the same bounds and precision as `Options.RollbackAfter`. Missing, null, numeric, zero, or out-of-range values do not default when reading a serialized plan. |
-| `requires_manual_approval`, `apply_enabled` | `true` and `false` on generated plans. Reading JSON does not approve the plan or revalidate the inventory. |
+| `requires_manual_approval`, `apply_enabled` | `true` and `false` on generated plans. Reading JSON rejects unknown or duplicate fields, including case variants. It does not approve the plan or revalidate the inventory. |
 | `warnings` | Limits and prerequisites for future application. |
 
 ## Execution-time requirements and limits

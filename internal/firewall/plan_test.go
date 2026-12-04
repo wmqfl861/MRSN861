@@ -427,6 +427,71 @@ func TestPlanJSONDoesNotEnableApply(t *testing.T) {
 	}
 }
 
+func TestPlanJSONRejectsAmbiguousFields(t *testing.T) {
+	for _, tc := range []struct {
+		name, data, want string
+	}{
+		{"duplicate rollback window", `{"rollback_after":"2m0s","rollback_after":"5m0s"}`, `duplicate key "rollback_after"`},
+		{"duplicate apply flag", `{"rollback_after":"5m0s","apply_enabled":true,"apply_enabled":false}`, `duplicate key "apply_enabled"`},
+		{"case variant apply flag", `{"rollback_after":"5m0s","apply_enabled":true,"Apply_Enabled":false}`, `differs only by case`},
+		{"case variant nested in rule", `{"rollback_after":"5m0s","windows":{"allow_rules":[{"interface":"Overlay 1","Interface":"Overlay 2"}]}}`, `$.windows.allow_rules[0]`},
+		{"unknown field", `{"rollback_after":"5m0s","extra":false}`, `unknown field "extra"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := mustPlan(t, windowsHost())
+			err := json.Unmarshal([]byte(tc.data), &p)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("got %v, want an error containing %q", err, tc.want)
+			}
+			if !reflect.DeepEqual(p, mustPlan(t, windowsHost())) {
+				t.Error("decoding changed the existing plan")
+			}
+		})
+	}
+}
+
+func TestWindowsPlanRequiresLiteralInterfaceAlias(t *testing.T) {
+	for _, alias := range []string{"Overlay [sample]", "Overlay?", "Overlay*", "Overlay`1", "Overlay\u200e"} {
+		h := windowsHost()
+		h.OverlayInterface = alias
+		if p, err := BuildMigrationPlan(h, Options{Now: now}); err == nil || p.Windows != nil {
+			t.Errorf("interface %q: expected no plan for a nonliteral alias, got %v", alias, err)
+		}
+	}
+}
+
+func TestPlanJSONRoundTrip(t *testing.T) {
+	for _, h := range bothPlatforms() {
+		t.Run(string(h.Platform), func(t *testing.T) {
+			if h.Platform == WindowsFirewall {
+				h.OverlayInterface = "vEthernet (NetBird_2.1) #3"
+			}
+			p := mustPlan(t, h)
+			b, err := json.Marshal(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var back Plan
+			if err := json.Unmarshal(b, &back); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(back, p) {
+				t.Fatal("generated plan changed during JSON round trip")
+			}
+			if back.OverlayInterface != h.OverlayInterface {
+				t.Fatalf("interface %q, want %q verbatim", back.OverlayInterface, h.OverlayInterface)
+			}
+			if back.Windows != nil {
+				for _, r := range back.Windows.AllowRules {
+					if r.Interface != h.OverlayInterface {
+						t.Errorf("rule %q: interface %q, want %q verbatim", r.Name, r.Interface, h.OverlayInterface)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestHostJSONRejectsConflictingInventoryKeys(t *testing.T) {
 	for _, data := range []string{
 		`{"management_ports":[{"protocol":"tcp","port":22,"path":"FORWARD","PATH":"INPUT"}]}`,

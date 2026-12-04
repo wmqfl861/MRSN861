@@ -177,12 +177,12 @@ type Plan struct {
 	Warnings               []string                 `json:"warnings"`
 }
 
-// UnmarshalJSON requires a rollback window and refuses an apply-enabled plan.
-// Reading a plan is not a substitute for constructing and revalidating it.
+// UnmarshalJSON rejects ambiguous fields, requires a rollback window and refuses
+// apply-enabled plans. Reading a plan does not revalidate the live inventory.
 func (p *Plan) UnmarshalJSON(data []byte) error {
 	type wirePlan Plan
 	var next wirePlan
-	if err := json.Unmarshal(data, &next); err != nil {
+	if err := strictjson.Decode(data, &next); err != nil {
 		return err
 	}
 	if next.RollbackAfter == 0 {
@@ -484,10 +484,8 @@ func validateRollbackWindow(d time.Duration) error {
 	return nil
 }
 
-// The interface name is interpolated into the nftables ruleset, so on Linux it is
-// limited to characters that cannot end the quoted string or act as a wildcard.
-// Windows aliases legitimately contain spaces and parentheses and are never put into
-// text by this package, so they only need to be a sane single-line name.
+// Linux names enter the nftables ruleset. Windows names must also be literal
+// because the interfaces in a Defender rule are matched as patterns.
 func validOverlayInterface(p Platform, name string) bool {
 	if name == "" || strings.TrimSpace(name) != name || !utf8.ValidString(name) {
 		return false
@@ -503,7 +501,12 @@ func validOverlayInterface(p Platform, name string) bool {
 		}
 		return true
 	}
-	return p == WindowsFirewall && utf8.RuneCountInString(name) <= 255 && !strings.ContainsFunc(name, unicode.IsControl)
+	if p != WindowsFirewall || utf8.RuneCountInString(name) > 255 {
+		return false
+	}
+	return !strings.ContainsFunc(name, func(c rune) bool {
+		return !unicode.IsLetter(c) && !unicode.IsDigit(c) && !unicode.IsMark(c) && !strings.ContainsRune(" -_.()#", c)
+	})
 }
 
 func linuxPlan(iface string, cidrs OverlayCIDRs, ports []PortProtocol) *LinuxPlan {
