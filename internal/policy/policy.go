@@ -2,6 +2,7 @@ package policy
 
 import (
 	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 	"strings"
@@ -75,6 +76,15 @@ type Inventory struct {
 	// DestinationSets maps the ID of every destination set to its matchers and to the owner's
 	// confirmation of its destinations. A rule matches a set by its ID.
 	DestinationSets map[string]DestinationSet
+
+	// EgressAuthorizations[source][gateway] is true when the owner authorized source to use
+	// gateway. The EGRESS role of the gateway and this grant are two separate approvals. An
+	// absent or nil map authorizes nobody.
+	EgressAuthorizations map[string]map[string]bool
+
+	// GatewayDestinationSets[gateway] lists the destination sets the gateway forwards to. The
+	// gateway forwards nothing else.
+	GatewayDestinationSets map[string][]string
 }
 
 // Membership is where a device is: its region code and the groups it belongs to.
@@ -102,6 +112,14 @@ func (inv *Inventory) Clone() *Inventory {
 	for id, set := range inv.DestinationSets {
 		set.Matchers = slices.Clone(set.Matchers)
 		out.DestinationSets[id] = set
+	}
+	out.EgressAuthorizations = make(map[string]map[string]bool, len(inv.EgressAuthorizations))
+	for source, gateways := range inv.EgressAuthorizations {
+		out.EgressAuthorizations[source] = maps.Clone(gateways)
+	}
+	out.GatewayDestinationSets = make(map[string][]string, len(inv.GatewayDestinationSets))
+	for gateway, sets := range inv.GatewayDestinationSets {
+		out.GatewayDestinationSets[gateway] = slices.Clone(sets)
 	}
 	return &out
 }
@@ -166,6 +184,7 @@ func compile(p Policy, inv *Inventory) (*Compiled, error) {
 	}
 	out := &Compiled{policy: p}
 	seen := map[string]bool{}
+	var uses []egressUse
 	for _, r := range p.Rules {
 		if strings.TrimSpace(r.ID) == "" || seen[r.ID] {
 			return nil, fmt.Errorf("empty or duplicate rule ID %q", r.ID)
@@ -198,6 +217,14 @@ func compile(p Policy, inv *Inventory) (*Compiled, error) {
 			// A rule that matches by destination set refers to that confirmation through the set.
 			if r.Action.Kind == "egress" && r.Match.Kind != "set" && strings.TrimSpace(r.ComplianceRef) == "" {
 				return nil, fmt.Errorf("rule %s: an egress rule needs compliance_ref, the owner's confirmation of the destination", r.ID)
+			}
+			if r.Action.Kind == "egress" {
+				// Checked against the inventory once every rule has compiled.
+				u := egressUse{id: r.ID, scope: r.Scope, gateway: r.Action.Gateway, backup: r.Action.BackupGateway}
+				if r.Match.Kind == "set" {
+					u.set = r.Match.Value
+				}
+				uses = append(uses, u)
 			}
 		}
 		// A rule that matches by destination set becomes one compiled rule per matcher of the
@@ -233,6 +260,11 @@ func compile(p Policy, inv *Inventory) (*Compiled, error) {
 	}
 	if err := checkStaticConflicts(out.rules, inv); err != nil {
 		return nil, err
+	}
+	if inv != nil {
+		if err := checkEgressUses(uses, inv); err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }
@@ -511,7 +543,10 @@ func (inv *Inventory) validate() error {
 			return fmt.Errorf("inventory has a membership for the unknown device %q", id)
 		}
 	}
-	return inv.validateDestinationSets()
+	if err := inv.validateDestinationSets(); err != nil {
+		return err
+	}
+	return inv.validateEgressGraph()
 }
 
 // knows reports whether a scope names an entry of the inventory, judged as scopeMatches judges it.

@@ -9,7 +9,8 @@ import (
 // Destination sets: a named, approved list of destinations that rules and gateways refer to by
 // name, instead of copying the same domains into the policy of every region.
 
-// setInventory is testInventory plus one approved set of two matchers.
+// setInventory is testInventory plus one approved set of two matchers, which hk-egress-01
+// forwards to.
 func setInventory() *Inventory {
 	inv := testInventory()
 	inv.DestinationSets = map[string]DestinationSet{
@@ -18,6 +19,7 @@ func setInventory() *Inventory {
 			{Kind: "cidr", Value: "203.0.113.0/24"},
 		}},
 	}
+	inv.GatewayDestinationSets["hk-egress-01"] = []string{"corp"}
 	return inv
 }
 

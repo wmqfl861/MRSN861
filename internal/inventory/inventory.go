@@ -9,6 +9,7 @@ package inventory
 
 import (
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -269,13 +270,23 @@ func New(f File, reg *regions.Registry) (*Inventory, error) {
 	for id, set := range inv.sets {
 		sets[id] = policy.DestinationSet{ComplianceRef: set.ComplianceRef, Matchers: slices.Clone(set.Matchers)}
 	}
+	grants := make(map[string]map[string]bool, len(inv.auth))
+	for source, gateways := range inv.auth {
+		grants[source] = maps.Clone(gateways)
+	}
+	gatewaySets := make(map[string][]string, len(inv.gateways))
+	for _, id := range inv.gateways {
+		gatewaySets[id] = slices.Clone(inv.devices[id].Egress.DestinationSets)
+	}
 	inv.view = policy.Inventory{
-		Regions:         slices.Clone(inv.regions),
-		Groups:          slices.Clone(inv.groups),
-		Devices:         slices.Clone(inv.ids),
-		EgressGateways:  slices.Clone(inv.gateways),
-		Memberships:     memberships,
-		DestinationSets: sets,
+		Regions:                slices.Clone(inv.regions),
+		Groups:                 slices.Clone(inv.groups),
+		Devices:                slices.Clone(inv.ids),
+		EgressGateways:         slices.Clone(inv.gateways),
+		Memberships:            memberships,
+		DestinationSets:        sets,
+		EgressAuthorizations:   grants,
+		GatewayDestinationSets: gatewaySets,
 	}
 	return inv, nil
 }

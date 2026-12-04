@@ -23,6 +23,12 @@ func testInventory() *Inventory {
 			"hk-egress-02": {Region: "HK"},
 			"hk-server-02": {Region: "HK", Groups: []string{"builders", "servers"}},
 		},
+		// Both servers may use both gateways; neither gateway forwards to any destination set.
+		EgressAuthorizations: map[string]map[string]bool{
+			"cn-server-01": {"hk-egress-01": true, "hk-egress-02": true},
+			"hk-server-02": {"hk-egress-01": true, "hk-egress-02": true},
+		},
+		GatewayDestinationSets: map[string][]string{"hk-egress-01": {}, "hk-egress-02": {}},
 	}
 }
 
@@ -314,7 +320,12 @@ func TestCompileWithInventoryRejectsConflictsBetweenGroupsOfADevice(t *testing.T
 	}
 
 	inv := testInventory()
-	inv.Memberships["hk-server-02"] = Membership{Region: "HK", Groups: []string{"servers"}} // no device in both groups any more
+	// No device is in both groups any more: hk-server-02 leaves builders, and another device
+	// that is granted the gateway of rule b takes its place there.
+	inv.Memberships["hk-server-02"] = Membership{Region: "HK", Groups: []string{"servers"}}
+	inv.Devices = append(inv.Devices, "my-builder-01")
+	inv.Memberships["my-builder-01"] = Membership{Region: "MY", Groups: []string{"builders"}}
+	inv.EgressAuthorizations["my-builder-01"] = map[string]bool{"hk-egress-02": true}
 	if _, err := CompileWithInventory(p, inv); err != nil {
 		t.Errorf("rules of two groups conflict only for a device that is in both: %v", err)
 	}

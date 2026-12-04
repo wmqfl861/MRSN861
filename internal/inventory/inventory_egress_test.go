@@ -302,3 +302,48 @@ func TestParseRejectsUnknownFieldsOfEgress(t *testing.T) {
 		}
 	}
 }
+
+// The compiler's view carries the grants and the destination sets of each gateway. That is what
+// the compiler checks the egress rules of a policy against.
+func TestPolicyInventoryCarriesTheEgressGraph(t *testing.T) {
+	inv := egressInventory(t)
+	view := inv.PolicyInventory()
+	wantAuth := map[string]map[string]bool{
+		"hk-egress-01": {"hk-egress-02": true},
+		"hk-server-02": {"hk-egress-01": true, "hk-egress-02": true},
+	}
+	wantSets := map[string][]string{"hk-egress-01": {"corp", "docs"}, "hk-egress-02": {"corp"}}
+	if !reflect.DeepEqual(view.EgressAuthorizations, wantAuth) || !reflect.DeepEqual(view.GatewayDestinationSets, wantSets) {
+		t.Errorf("the view's egress graph:\n got %+v, %+v\nwant %+v, %+v", view.EgressAuthorizations, view.GatewayDestinationSets, wantAuth, wantSets)
+	}
+	view.EgressAuthorizations["hk-server-02"]["hk-egress-01"] = false
+	view.GatewayDestinationSets["hk-egress-01"][0] = "changed"
+	if again := inv.PolicyInventory(); !again.EgressAuthorizations["hk-server-02"]["hk-egress-01"] || again.GatewayDestinationSets["hk-egress-01"][0] != "corp" {
+		t.Errorf("changing one view must not change the inventory: %+v, %+v", again.EgressAuthorizations, again.GatewayDestinationSets)
+	}
+
+	// Through the real inventory, the compiler refuses an egress rule that no device can use,
+	// and one whose gateway does not accept the set the rule matches by.
+	rule := func(match policy.Matcher, action policy.Action) policy.Policy {
+		return policy.Policy{Version: 1, Default: policy.Action{Kind: "deny"}, Rules: []policy.Rule{{
+			ID: "r", Effect: "allow", ComplianceRef: "approval/1", Scope: policy.Scope{Kind: "device", ID: "hk-server-02"}, Match: match, Action: action,
+		}}}
+	}
+	suffix := policy.Matcher{Kind: "domain_suffix", Value: "*.example.com"}
+	// hk-server-02 is granted hk-egress-02, so the rule compiles.
+	if _, err := policy.CompileWithInventory(rule(suffix, policy.Action{Kind: "egress", Gateway: "hk-egress-02"}), inv.PolicyInventory()); err != nil {
+		t.Errorf("a granted device must compile: %v", err)
+	}
+	ungranted := policy.Policy{Version: 1, Default: policy.Action{Kind: "deny"}, Rules: []policy.Rule{{
+		ID: "r", Effect: "allow", ComplianceRef: "approval/1", Scope: policy.Scope{Kind: "device", ID: "hk-egress-01"},
+		Match: suffix, Action: policy.Action{Kind: "egress", Gateway: "hk-egress-01"},
+	}}}
+	_, err := policy.CompileWithInventory(ungranted, inv.PolicyInventory())
+	if err == nil || !strings.Contains(err.Error(), `rule r: device "hk-egress-01" is not authorized to use egress gateway "hk-egress-01"`) {
+		t.Errorf("want the authorization error, got %v", err)
+	}
+	_, err = policy.CompileWithInventory(rule(policy.Matcher{Kind: "set", Value: "docs"}, policy.Action{Kind: "egress", Gateway: "hk-egress-02"}), inv.PolicyInventory())
+	if err == nil || !strings.Contains(err.Error(), `rule r: egress gateway "hk-egress-02" does not accept destination set "docs"`) {
+		t.Errorf("want the destination set error, got %v", err)
+	}
+}

@@ -466,6 +466,40 @@ func TestValidateReportsAnInvalidInventory(t *testing.T) {
 	}
 }
 
+// The strict mode also checks that an egress rule can be used at all: a device of its scope must
+// be granted the gateway, primary and backup alike. Without an inventory there are no grants to
+// check against, and the permissive compile keeps accepting the rule.
+func TestValidateWithInventoryChecksEgressGrants(t *testing.T) {
+	// The gateway list is what the permissive compile approves; the strict compile takes the
+	// gateways from the inventory.
+	policyWith := func(device, action string) string {
+		return writeFile(t, "policy.json", `{"version":1,"default":{"kind":"deny"},"approved_gateways":["hk-egress-01","hk-egress-02"],"rules":[
+		 {"id":"r","effect":"allow","scope":{"kind":"device","id":"`+device+`"},"match":{"kind":"domain_suffix","value":"*.example.com"},
+		  "action":{"kind":"egress",`+action+`},"compliance_ref":"approval/1"}]}`)
+	}
+	cases := map[string]struct{ device, action, wantErr string }{
+		"an ungranted backup gateway": {"hk-server-02", `"gateway":"hk-egress-01","backup_gateway":"hk-egress-02"`,
+			`invalid policy: rule r: device "hk-server-02" is not authorized to use backup egress gateway "hk-egress-02"`},
+		"a device that is granted nothing": {"hk-egress-01", `"gateway":"hk-egress-02"`,
+			`invalid policy: rule r: device "hk-egress-01" is not authorized to use egress gateway "hk-egress-02"`},
+	}
+	for name, tc := range cases {
+		path := policyWith(tc.device, tc.action)
+		code, stdout, stderr := cli(t, "validate", "--inventory", filepath.Join(examples, "inventory.json"), "--regions", regionsFile, path)
+		if code != 2 || stdout != "" || !strings.Contains(stderr, tc.wantErr) {
+			t.Errorf("%s: want exit 2 and stderr containing %q, got exit %d, stdout %q, stderr %q", name, tc.wantErr, code, stdout, stderr)
+		}
+		if code, stdout, stderr := cli(t, "validate", path); code != 0 || stdout != "policy valid\n" {
+			t.Errorf("%s without inventory: want exit 0 and a valid policy, got exit %d, stdout %q, stderr %q", name, code, stdout, stderr)
+		}
+	}
+	// A granted pair compiles in the strict mode.
+	path := policyWith("hk-server-02", `"gateway":"hk-egress-01"`)
+	if code, stdout, stderr := cli(t, "validate", "--inventory", filepath.Join(examples, "inventory.json"), "--regions", regionsFile, path); code != 0 || stdout != "policy valid\n" || stderr != "" {
+		t.Errorf("a granted pair: want exit 0 and a valid policy, got exit %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+}
+
 // The shipped inventory drives the strict commands in CI. It has to name every scope the shipped
 // policy uses and every gateway the policy routes through.
 func TestShippedInventoryCoversTheShippedPolicy(t *testing.T) {
