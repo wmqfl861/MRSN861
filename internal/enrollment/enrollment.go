@@ -157,6 +157,10 @@ func validDevicePublicKey(key []byte) bool {
 		new(edwards25519.Point).ScalarMult(inverseCofactor, cleared).Equal(point) == 1
 }
 
+func validEnrollmentTTL(d time.Duration) bool {
+	return d >= time.Minute && d <= 24*time.Hour
+}
+
 func (s *Service) Issue(in Input, now time.Time) (Ticket, error) {
 	if !idPattern.MatchString(in.DeviceID) {
 		return Ticket{}, fmt.Errorf("%w: device ID must match %s", ErrInvalidInput, idPattern)
@@ -172,7 +176,7 @@ func (s *Service) Issue(in Input, now time.Time) (Ticket, error) {
 	if !validDevicePublicKey(key[:]) {
 		return Ticket{}, fmt.Errorf("%w: invalid Ed25519 device public key", ErrInvalidInput)
 	}
-	if in.TTL < time.Minute || in.TTL > 24*time.Hour {
+	if !validEnrollmentTTL(in.TTL) {
 		return Ticket{}, fmt.Errorf("%w: TTL must be 1 minute to 24 hours", ErrInvalidInput)
 	}
 	roles, err := normalizeRoles(in.RequestedRoles)

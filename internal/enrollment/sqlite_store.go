@@ -82,22 +82,27 @@ func formatStoredTime(t time.Time) string { return t.UTC().Format(storedTimeLayo
 
 const (
 	enrollmentTable    = "mrsn_enrollment_requests"
+	versionTable       = "mrsn_enrollment_schema_version"
 	enrollmentSchemaV1 = 1
 	enrollmentSchemaV2 = 2
-	migrationTable     = "mrsn_enrollment_requests_v2"
+	enrollmentSchemaV3 = 3
+	migrationTable     = "mrsn_enrollment_requests_v3"
 	auditTable         = "mrsn_enrollment_legacy_audit"
+	version2AuditTable = "mrsn_enrollment_v2_audit"
 	// A caller-supplied DB can be shared with other components. Do not claim its
 	// database-wide PRAGMA user_version. This table holds one enrollment-only version.
-	createVersionSQL = `CREATE TABLE main.mrsn_enrollment_schema_version (
+	createVersionSQL = `CREATE TABLE main.` + versionTable + ` (
 		version INTEGER PRIMARY KEY NOT NULL
 	)`
 	// Separate historical evidence from the live request and its mutable payload.
-	createAuditSQL = `CREATE TABLE main.` + auditTable + ` (
+	auditColumns = ` (
 		id TEXT PRIMARY KEY NOT NULL,
 		payload_json TEXT NOT NULL,
 		substrate_setup_key_id TEXT NOT NULL
 	)`
-	insertAuditSQL = `INSERT INTO main.` + auditTable + ` (id, payload_json, substrate_setup_key_id) VALUES (?, ?, ?)`
+	createAuditSQL    = `CREATE TABLE main.` + auditTable + auditColumns
+	auditInsertValues = ` (id, payload_json, substrate_setup_key_id) VALUES (?, ?, ?)`
+	insertAuditSQL    = `INSERT INTO main.` + auditTable + auditInsertValues
 
 	// SQLite permits NULL in a TEXT PRIMARY KEY. A BLOB declaration alone also does
 	// not prevent TEXT values. Check storage classes before relying on either column.
@@ -182,7 +187,7 @@ func initEnrollmentSchema(ctx context.Context, conn *sql.Conn) error {
 	if err != nil {
 		return err
 	}
-	marker, err := enrollmentTableDefinition(ctx, conn, "mrsn_enrollment_schema_version")
+	marker, err := enrollmentTableDefinition(ctx, conn, versionTable)
 	if err != nil {
 		return err
 	}
@@ -191,12 +196,15 @@ func initEnrollmentSchema(ctx context.Context, conn *sql.Conn) error {
 		if canonicalEnrollmentDDL(marker) != canonicalEnrollmentDDL(strings.Replace(createVersionSQL, "main.", "", 1)) {
 			return errors.New("unrecognized enrollment schema version table")
 		}
-		var count int
-		if err := conn.QueryRowContext(ctx, `SELECT count(*), coalesce(max(version),0) FROM main.mrsn_enrollment_schema_version`).Scan(&count, &version); err != nil {
-			return fmt.Errorf("read enrollment schema version: %w", err)
+		var err error
+		if version, err = readEnrollmentVersion(ctx, conn); err != nil {
+			return err
 		}
-		if count != 1 || (version != enrollmentSchemaV1 && version != enrollmentSchemaV2) {
-			return fmt.Errorf("unsupported enrollment schema version: %d (%d version rows)", version, count)
+		if version != enrollmentSchemaV1 && version != enrollmentSchemaV2 && version != enrollmentSchemaV3 {
+			return fmt.Errorf("unsupported enrollment schema version: %d", version)
+		}
+		if err := rejectEnrollmentTriggers(ctx, conn, versionTable); err != nil {
+			return err
 		}
 		switch canonicalEnrollmentDDL(ddl) {
 		case canonicalEnrollmentDDL(`CREATE TABLE ` + enrollmentTable + " " + requestColumns),
@@ -205,7 +213,7 @@ func initEnrollmentSchema(ctx context.Context, conn *sql.Conn) error {
 			return errors.New("versioned enrollment table is missing or has unexpected DDL")
 		}
 	}
-	if version == enrollmentSchemaV2 {
+	if version >= enrollmentSchemaV2 {
 		audit, err := enrollmentTableDefinition(ctx, conn, auditTable)
 		if err != nil {
 			return err
@@ -213,6 +221,8 @@ func initEnrollmentSchema(ctx context.Context, conn *sql.Conn) error {
 		if canonicalEnrollmentDDL(audit) != canonicalEnrollmentDDL(strings.Replace(createAuditSQL, "main.", "", 1)) {
 			return errors.New("enrollment audit table is missing or has unexpected DDL")
 		}
+	}
+	if version == enrollmentSchemaV3 {
 		indexPresent, err := inspectEnrollmentIndex(ctx, conn)
 		if err != nil || indexPresent {
 			return err
@@ -220,7 +230,13 @@ func initEnrollmentSchema(ctx context.Context, conn *sql.Conn) error {
 		return createEnrollmentIndex(ctx, conn)
 	}
 
-	if _, err := conn.ExecContext(ctx, createAuditSQL); err != nil {
+	// A v2 database may already contain original records from its previous
+	// upgrade. Keep those records intact and archive the v2 rows separately.
+	archiveTable := auditTable
+	if version == enrollmentSchemaV2 {
+		archiveTable = version2AuditTable
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE main.`+archiveTable+auditColumns); err != nil {
 		return fmt.Errorf("create enrollment migration audit table: %w", err)
 	}
 	if ddl == "" {
@@ -228,31 +244,63 @@ func initEnrollmentSchema(ctx context.Context, conn *sql.Conn) error {
 			return fmt.Errorf("create enrollment table: %w", err)
 		}
 	} else {
-		withKey := version == enrollmentSchemaV1
+		withKey := version != 0
 		if !withKey {
 			withKey, err = unversionedEnrollmentSchema(ddl)
 			if err != nil {
 				return err
 			}
 		}
-		if err := migrateEnrollmentRows(ctx, conn, withKey); err != nil {
+		if err := migrateEnrollmentRows(ctx, conn, withKey, archiveTable); err != nil {
 			return err
 		}
 	}
 	if err := createEnrollmentIndex(ctx, conn); err != nil {
 		return err
 	}
-	if version == enrollmentSchemaV1 {
-		if _, err := conn.ExecContext(ctx, `UPDATE main.mrsn_enrollment_schema_version SET version = ? WHERE version = ?`, enrollmentSchemaV2, enrollmentSchemaV1); err != nil {
+	if version != 0 {
+		if _, err := conn.ExecContext(ctx, `UPDATE main.`+versionTable+` SET version = ? WHERE version = ?`, enrollmentSchemaV3, version); err != nil {
 			return fmt.Errorf("update enrollment schema version: %w", err)
 		}
-		return nil
+	} else {
+		if _, err := conn.ExecContext(ctx, createVersionSQL); err != nil {
+			return fmt.Errorf("create enrollment schema version table: %w", err)
+		}
+		if _, err := conn.ExecContext(ctx, `INSERT INTO main.`+versionTable+` VALUES (?)`, enrollmentSchemaV3); err != nil {
+			return fmt.Errorf("record enrollment schema version: %w", err)
+		}
 	}
-	if _, err := conn.ExecContext(ctx, createVersionSQL); err != nil {
-		return fmt.Errorf("create enrollment schema version table: %w", err)
+	observedVersion, err := readEnrollmentVersion(ctx, conn)
+	if err != nil {
+		return err
 	}
-	if _, err := conn.ExecContext(ctx, `INSERT INTO main.mrsn_enrollment_schema_version VALUES (?)`, enrollmentSchemaV2); err != nil {
-		return fmt.Errorf("record enrollment schema version: %w", err)
+	if observedVersion != enrollmentSchemaV3 {
+		return fmt.Errorf("enrollment schema version did not advance to %d", enrollmentSchemaV3)
+	}
+	return nil
+}
+
+func readEnrollmentVersion(ctx context.Context, conn *sql.Conn) (int, error) {
+	var count, version int
+	if err := conn.QueryRowContext(ctx, `SELECT count(*), coalesce(max(version),0) FROM main.`+versionTable).Scan(&count, &version); err != nil {
+		return 0, fmt.Errorf("read enrollment schema version: %w", err)
+	}
+	if count != 1 {
+		return 0, fmt.Errorf("expected one enrollment schema version row, found %d", count)
+	}
+	return version, nil
+}
+
+func rejectEnrollmentTriggers(ctx context.Context, conn *sql.Conn, table string) error {
+	var count int
+	if err := conn.QueryRowContext(ctx, `SELECT count(*) FROM (
+		SELECT type, tbl_name FROM main.sqlite_schema
+		UNION ALL SELECT type, tbl_name FROM temp.sqlite_schema
+	) WHERE type = 'trigger' AND tbl_name = ? COLLATE NOCASE`, table).Scan(&count); err != nil {
+		return fmt.Errorf("inspect enrollment triggers: %w", err)
+	}
+	if count != 0 {
+		return fmt.Errorf("unexpected trigger on %s", table)
 	}
 	return nil
 }
@@ -346,7 +394,7 @@ func createEnrollmentIndex(ctx context.Context, conn *sql.Conn) error {
 	return nil
 }
 
-func migrateEnrollmentRows(ctx context.Context, conn *sql.Conn, withKey bool) error {
+func migrateEnrollmentRows(ctx context.Context, conn *sql.Conn, withKey bool, archiveTable string) error {
 	// A rebuild drops dependent indexes/triggers; even an injected DB with foreign
 	// keys enabled could otherwise cascade deletes into unrelated tables.
 	var unexpected int
@@ -373,7 +421,7 @@ func migrateEnrollmentRows(ctx context.Context, conn *sql.Conn, withKey bool) er
 	if _, err := conn.ExecContext(ctx, `CREATE TABLE main.`+migrationTable+` `+requestColumns); err != nil {
 		return fmt.Errorf("create replacement enrollment table: %w", err)
 	}
-	if err := copyEnrollmentRows(ctx, conn, withKey); err != nil {
+	if err := copyEnrollmentRows(ctx, conn, withKey, archiveTable); err != nil {
 		return err
 	}
 	if _, err := conn.ExecContext(ctx, `DROP TABLE main.`+enrollmentTable); err != nil {
@@ -385,7 +433,7 @@ func migrateEnrollmentRows(ctx context.Context, conn *sql.Conn, withKey bool) er
 	return nil
 }
 
-func copyEnrollmentRows(ctx context.Context, conn *sql.Conn, withKey bool) error {
+func copyEnrollmentRows(ctx context.Context, conn *sql.Conn, withKey bool, archiveTable string) error {
 	keyColumn := `''`
 	if withKey {
 		keyColumn = "substrate_setup_key_id"
@@ -401,7 +449,7 @@ func copyEnrollmentRows(ctx context.Context, conn *sql.Conn, withKey bool) error
 		return fmt.Errorf("prepare enrollment migration insert: %w", err)
 	}
 	defer insert.Close()
-	archive, err := conn.PrepareContext(ctx, insertAuditSQL)
+	archive, err := conn.PrepareContext(ctx, `INSERT INTO main.`+archiveTable+auditInsertValues)
 	if err != nil {
 		return fmt.Errorf("prepare enrollment audit insert: %w", err)
 	}
@@ -545,13 +593,15 @@ func migrateEnrollmentRequest(id string, status Status, data, setupKey string, c
 
 	deviceValid := withKey && idPattern.MatchString(r.DeviceID) && keyEncoded &&
 		validDevicePublicKey(r.DevicePublicKey[:]) && r.DeviceKeyFingerprint == fmt.Sprintf("%x", sha256.Sum256(r.DevicePublicKey[:])) &&
-		validStoredRoles(r.RequestedRoles)
+		validStoredRoles(r.RequestedRoles) && validEnrollmentTTL(r.ExpiresAt.Sub(r.CreatedAt))
 	approvalValid := deviceValid && validStoredApproval(r)
 	consumed := approvalValid && enrollmentTimeInRange(r.ConsumedAt, *r.ApprovedAt, r.ExpiresAt)
-	bindingValid := idPattern.MatchString(setupKey) && (payloadKey == "" || payloadKey == setupKey)
-	observedPeer := withKey && bindingValid && idPattern.MatchString(r.SubstratePeerID) && consumed &&
-		r.ActivatedAt != nil && !r.ActivatedAt.IsZero() && !r.ActivatedAt.Before(*r.ConsumedAt)
 
+	// No historical schema persisted independent proof that its key or peer
+	// belonged to this request. Even agreeing IDs are only audit evidence.
+	if hasReferences {
+		r.Status = StatusLegacyReconciliation
+	}
 	switch status {
 	case StatusPending:
 		if !deviceValid || hasReferences || r.ApprovedAt != nil || r.ApprovedBy != "" || len(r.ApprovedRoles) != 0 || r.ConsumedAt != nil || r.ActivatedAt != nil || r.RejectedAt != nil || r.RevokedAt != nil {
@@ -563,23 +613,14 @@ func migrateEnrollmentRequest(id string, status Status, data, setupKey string, c
 		}
 	case StatusProvisioning:
 		// A successful redemption can legitimately precede the first key binding.
-		if !consumed || (hasReferences && !bindingValid) || r.SubstratePeerID != "" || r.ActivatedAt != nil || r.RejectedAt != nil || r.RevokedAt != nil {
+		if !consumed || r.ActivatedAt != nil || r.RejectedAt != nil || r.RevokedAt != nil {
 			r.Status = unverified()
 		}
-	case StatusActive:
-		if !observedPeer || r.RejectedAt != nil || r.RevokedAt != nil {
-			r.Status = unverified()
-		}
-	case "CONSUMED":
-		// The baseline accepted a device-supplied peer ID. It is audit data only.
+	case StatusActive, "CONSUMED":
 		r.Status = unverified()
-	case StatusRejected, StatusExpired, StatusRevoked:
-		if hasReferences && (status != StatusRevoked || !consumed || !bindingValid ||
-			(r.SubstratePeerID != "" && !observedPeer) || (r.SubstratePeerID == "" && r.ActivatedAt != nil)) {
-			r.Status = StatusLegacyReconciliation
-		}
-	case StatusLegacyReconciliation:
-		// A previous quarantine is never promoted by another migration.
+	case StatusRejected, StatusExpired, StatusRevoked, StatusLegacyReconciliation:
+		// Keep terminal records and prior quarantines unless their references
+		// already require reconciliation above.
 	default:
 		return Request{}, fmt.Errorf("unknown historical enrollment status %q", status)
 	}
@@ -649,7 +690,7 @@ func (s *SQLiteStore) Get(id string) (Request, error) {
 	switch status {
 	case StatusPending, StatusApproved, StatusProvisioning, StatusActive:
 		if !keyEncoded || !validDevicePublicKey(r.DevicePublicKey[:]) {
-			return Request{}, errors.New("invalid stored Ed25519 device public key")
+			return Request{}, fmt.Errorf("%w: invalid stored Ed25519 device public key", ErrInvalidInput)
 		}
 	}
 	// These values come from columns that the swap never writes.

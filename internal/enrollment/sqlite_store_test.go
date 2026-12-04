@@ -521,6 +521,16 @@ func TestSQLiteStoreInitRequiresEvidenceForRetainedStates(t *testing.T) {
 			}{
 				{"pending", StatusPending, StatusPending, nil},
 				{"approved", StatusApproved, StatusApproved, nil},
+				{"minimum-ttl", StatusApproved, StatusApproved, func(r *Request, _ *string) {
+					r.ExpiresAt = r.CreatedAt.Add(time.Minute)
+					r.ApprovedAt = new(r.CreatedAt.Add(time.Second))
+				}},
+				{"maximum-ttl", StatusApproved, StatusApproved, func(r *Request, _ *string) { r.ExpiresAt = r.CreatedAt.Add(24 * time.Hour) }},
+				{"short-ttl", StatusApproved, StatusExpired, func(r *Request, _ *string) {
+					r.ExpiresAt = r.CreatedAt.Add(59 * time.Second)
+					r.ApprovedAt = new(r.CreatedAt.Add(time.Second))
+				}},
+				{"long-ttl", StatusApproved, StatusExpired, func(r *Request, _ *string) { r.ExpiresAt = r.CreatedAt.Add(24*time.Hour + time.Nanosecond) }},
 				{"no-approval", StatusApproved, StatusExpired, func(r *Request, _ *string) {
 					r.ApprovedAt, r.ApprovedBy, r.ApprovedRoles = nil, "", nil
 				}},
@@ -543,7 +553,7 @@ func TestSQLiteStoreInitRequiresEvidenceForRetainedStates(t *testing.T) {
 					r.DeviceKeyFingerprint = fmt.Sprintf("%x", sha256.Sum256(r.DevicePublicKey[:]))
 				}},
 				{"provisioning-before-bind", StatusProvisioning, StatusProvisioning, nil},
-				{"provisioning-after-bind", StatusProvisioning, StatusProvisioning, func(_ *Request, key *string) { *key = "fixture-key" }},
+				{"provisioning-after-bind", StatusProvisioning, StatusLegacyReconciliation, func(_ *Request, key *string) { *key = "fixture-key" }},
 				{"provisioning-no-consumption", StatusProvisioning, StatusExpired, func(r *Request, _ *string) { r.ConsumedAt = nil }},
 				{"provisioning-no-approval", StatusProvisioning, StatusLegacyReconciliation, func(r *Request, key *string) {
 					r.ApprovedBy, *key = "", "fixture-key"
@@ -552,7 +562,7 @@ func TestSQLiteStoreInitRequiresEvidenceForRetainedStates(t *testing.T) {
 					r.DeviceKeyFingerprint, *key = "different-fingerprint", "fixture-key"
 				}},
 				{"provisioning-with-peer", StatusProvisioning, StatusLegacyReconciliation, func(r *Request, _ *string) { r.SubstratePeerID = "unverified-peer" }},
-				{"active", StatusActive, StatusActive, nil},
+				{"active", StatusActive, StatusLegacyReconciliation, nil},
 				{"active-no-consumption", StatusActive, StatusLegacyReconciliation, func(r *Request, _ *string) { r.ConsumedAt = nil }},
 				{"active-no-binding", StatusActive, StatusLegacyReconciliation, func(r *Request, key *string) { r.SubstrateSetupKeyID, *key = "", "" }},
 				{"active-no-observation", StatusActive, StatusLegacyReconciliation, func(r *Request, _ *string) { r.ActivatedAt = nil }},
@@ -592,13 +602,12 @@ func TestSQLiteStoreInitRequiresEvidenceForRetainedStates(t *testing.T) {
 func TestSQLiteStoreInitDoesNotTrustLegacyCleanupCompletion(t *testing.T) {
 	for _, tc := range []struct {
 		id, payloadKey, boundKey, peer string
-		wantStatus                     Status
 	}{
-		{"key-not-in-payload", "", "fixture-key", "", StatusRevoked},
-		{"matching-key", "fixture-key", "fixture-key", "", StatusRevoked},
-		{"conflicting-keys", "different-key", "fixture-key", "fixture-peer", StatusLegacyReconciliation},
-		{"peer-without-binding", "", "", "fixture-peer", StatusLegacyReconciliation},
-		{"revoked-without-approval", "fixture-key", "fixture-key", "", StatusLegacyReconciliation},
+		{"key-not-in-payload", "", "fixture-key", ""},
+		{"matching-key", "fixture-key", "fixture-key", ""},
+		{"conflicting-keys", "different-key", "fixture-key", "fixture-peer"},
+		{"peer-without-binding", "", "", "fixture-peer"},
+		{"revoked-without-approval", "fixture-key", "fixture-key", ""},
 	} {
 		t.Run(tc.id, func(t *testing.T) {
 			db := openSQLite(t, sqlitePath(t))
@@ -623,7 +632,7 @@ func TestSQLiteStoreInitDoesNotTrustLegacyCleanupCompletion(t *testing.T) {
 				t.Fatal(err)
 			}
 			got, err := store.Get(tc.id)
-			if err != nil || got.Status != tc.wantStatus || got.SubstrateCleanedAt != nil || got.RevokedBy != owner ||
+			if err != nil || got.Status != StatusLegacyReconciliation || got.SubstrateCleanedAt != nil || got.RevokedBy != owner ||
 				got.SubstrateSetupKeyID != tc.boundKey || got.SubstratePeerID != tc.peer {
 				t.Errorf("after upgrade: status = %s, cleanup = %v, binding = %q, peer = %q, err = %v",
 					got.Status, got.SubstrateCleanedAt, got.SubstrateSetupKeyID, got.SubstratePeerID, err)
@@ -634,24 +643,49 @@ func TestSQLiteStoreInitDoesNotTrustLegacyCleanupCompletion(t *testing.T) {
 				t.Fatal(err)
 			}
 			later := cleaned.Add(time.Minute)
-			got, err = s.Revoke(tc.id, owner, later)
-			if tc.wantStatus == StatusLegacyReconciliation {
-				if !errors.Is(err, ErrConflict) || len(cleaner.Calls()) != 0 {
-					t.Errorf("uncertain references reached cleanup: %v, %v", err, cleaner.Calls())
-				}
-			} else {
-				if err != nil || got.SubstrateCleanedAt == nil || !got.SubstrateCleanedAt.Equal(later) {
-					t.Errorf("retry cleanup: timestamp = %v, err = %v", got.SubstrateCleanedAt, err)
-				}
-				if _, err := s.Revoke(tc.id, owner, later.Add(time.Minute)); err != nil {
-					t.Error(err)
-				}
-				if calls := cleaner.Calls(); len(calls) != 1 || calls[0].SubstrateSetupKeyID != tc.boundKey || calls[0].SubstratePeerID != "" {
-					t.Errorf("retry should clean the bound key once: %v", calls)
-				}
+			if _, err := s.Revoke(tc.id, owner, later); !errors.Is(err, ErrConflict) {
+				t.Errorf("revoke of quarantined record: %v", err)
+			}
+			if _, err := s.Cleanup(tc.id, later); !errors.Is(err, ErrConflict) {
+				t.Errorf("cleanup of quarantined record: %v", err)
+			}
+			if calls := cleaner.Calls(); len(calls) != 0 {
+				t.Errorf("historical references reached the ordinary cleaner: %d calls", len(calls))
 			}
 			assertSQLiteArchivedPayload(t, db, tc.id, original)
 		})
+	}
+}
+
+func TestSQLiteStoreVersion2RequiresReconciliationOfExistingBindings(t *testing.T) {
+	db := openSQLite(t, sqlitePath(t))
+	version1SQLiteFixture(t, db, createTableSQL)
+	execSQLiteFixture(t, db, createAuditSQL)
+	execSQLiteFixture(t, db, `UPDATE mrsn_enrollment_schema_version SET version = 2`)
+	active := developmentEnrollmentRequest("v2-active", StatusActive)
+	snapshot := seedDevelopmentSQLite(t, db, active, active.SubstrateSetupKeyID, nil)
+	archived := `{"record":"original v1 audit"}`
+	execSQLiteFixture(t, db, insertAuditSQL, active.ID, archived, active.SubstrateSetupKeyID)
+	localOnly := developmentEnrollmentRequest("v2-local-only", StatusApproved)
+	seedDevelopmentSQLite(t, db, localOnly, "", nil)
+	store, err := NewSQLiteStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Init(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.Get(active.ID)
+	if err != nil || got.Status != StatusLegacyReconciliation || got.SubstrateSetupKeyID != active.SubstrateSetupKeyID || got.SubstratePeerID != active.SubstratePeerID {
+		t.Fatalf("historical resources were not quarantined: status=%s, error=%v", got.Status, err)
+	}
+	assertSQLiteArchivedPayload(t, db, active.ID, archived)
+	var payload string
+	if err := db.QueryRow(`SELECT payload_json FROM mrsn_enrollment_v2_audit WHERE id = ?`, active.ID).Scan(&payload); err != nil || payload != snapshot {
+		t.Fatalf("v2 snapshot was not preserved: %v", err)
+	}
+	if got, err := store.Get(localOnly.ID); err != nil || got.Status != StatusApproved {
+		t.Fatalf("valid local approval was not preserved: status=%s, error=%v", got.Status, err)
 	}
 }
 
@@ -738,7 +772,7 @@ func assertSQLiteInitIsNoOp(t *testing.T, path string, db *sql.DB) {
 	if err := db.QueryRow(`PRAGMA schema_version`).Scan(&before); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.QueryRow(`SELECT version FROM mrsn_enrollment_schema_version`).Scan(&version); err != nil || version != 2 {
+	if err := db.QueryRow(`SELECT version FROM mrsn_enrollment_schema_version`).Scan(&version); err != nil || version != 3 {
 		t.Fatalf("enrollment schema version = %d, %v", version, err)
 	}
 	const dataSQL = `SELECT group_concat(quote(id) || quote(status) || quote(payload_json) || quote(token_hash) || quote(expires_at) || quote(created_at) || quote(substrate_setup_key_id), '|') FROM (SELECT * FROM mrsn_enrollment_requests ORDER BY id)`
@@ -875,10 +909,40 @@ func TestSQLiteStoreGetRequiresExactKeyArray(t *testing.T) {
 				t.Fatal(err)
 			}
 			execSQLiteFixture(t, db, `UPDATE mrsn_enrollment_requests SET payload_json = `+fields+` WHERE id = ?`, row.ID)
-			if _, err := store.Get(row.ID); err == nil {
-				t.Fatal("stored key with invalid JSON shape was accepted")
+			s, err := NewService(store)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Consume(row.ID, "token-"+row.ID, nil, row.CreatedAt.Add(2*time.Minute)); !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("malformed stored key should be invalid input, got %v", err)
 			}
 		})
+	}
+}
+
+func TestSQLiteStoreInitRefusesVersionTableWithTrigger(t *testing.T) {
+	db := openSQLite(t, sqlitePath(t))
+	version1SQLiteFixture(t, db, createTableSQL)
+	r := developmentEnrollmentRequest("original", StatusApproved)
+	original := seedDevelopmentSQLite(t, db, r, "", nil)
+	execSQLiteFixture(t, db, `CREATE TRIGGER hold_version BEFORE UPDATE ON mrsn_enrollment_schema_version BEGIN SELECT RAISE(IGNORE); END`)
+	store, err := NewSQLiteStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Init(); err == nil {
+		t.Fatal("migration committed without a verified version advance")
+	}
+	var version, archiveTables int
+	if err := db.QueryRow(`SELECT version FROM mrsn_enrollment_schema_version`).Scan(&version); err != nil || version != 1 {
+		t.Fatalf("old marker was changed: version=%d, err=%v", version, err)
+	}
+	if err := db.QueryRow(`SELECT count(*) FROM sqlite_schema WHERE name = ?`, auditTable).Scan(&archiveTables); err != nil || archiveTables != 0 {
+		t.Fatalf("migration left an audit table: count=%d, err=%v", archiveTables, err)
+	}
+	var payload string
+	if err := db.QueryRow(`SELECT payload_json FROM mrsn_enrollment_requests WHERE id = ?`, r.ID).Scan(&payload); err != nil || payload != original {
+		t.Fatalf("failed migration did not preserve the original payload: %v", err)
 	}
 }
 
