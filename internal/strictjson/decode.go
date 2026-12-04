@@ -11,11 +11,23 @@ import (
 // Decode reads one JSON value, rejecting unknown struct fields and duplicate object keys,
 // including keys that differ only by case.
 func Decode(data []byte, dst any) error {
+	return decode(data, dst, false)
+}
+
+// DecodeExtensible allows unknown struct fields in extensible response schemas,
+// but still rejects duplicate keys, including case variants.
+func DecodeExtensible(data []byte, dst any) error {
+	return decode(data, dst, true)
+}
+
+func decode(data []byte, dst any, allowUnknown bool) error {
 	if err := rejectDuplicateKeys(json.NewDecoder(bytes.NewReader(data)), "$"); err != nil {
 		return err
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
+	if !allowUnknown {
+		dec.DisallowUnknownFields()
+	}
 	if err := dec.Decode(dst); err != nil {
 		return err
 	}
