@@ -13,7 +13,7 @@ MRSN: enrollment approval/fingerprint verification, extensible region registry, 
 
 Use supported NetBird Management APIs, CLI and configuration. Never write directly to its internal database. A versioned adapter isolates MRSN from substrate API changes.
 
-NetBird puts every peer into the `All` group and creates a `Default` policy that lets `All` reach `All`. Default deny therefore holds only after that policy is deleted and no rule references the `All` group; `mrsn substrate doctor` verifies both before MRSN relies on them.
+A default NetBird account puts every peer into the `All` group and enables a `Default` policy that lets `All` reach `All`. Before relying on default deny, remove that policy and eliminate `All` references. `mrsn substrate doctor` checks these prerequisites; it does not prove the effective authorization of every peer or resource.
 
 ## 4. Control plane
 NetBird Management/Signal/Relay remain substrate control services. MRSN controller/CLI stores desired MRSN policy, compiles and validates it, then invokes the adapter. NetBird dashboard is used for substrate functions in V1. MRSN UI is initially read-only plus approval/policy workflow.
@@ -41,7 +41,9 @@ Server platforms: Windows 11 Pro, Ubuntu 24 LTS and Ubuntu 26 LTS. Current regio
 Management console defaults to overlay-only reachability. If mobile administrators cannot join overlay, public exposure is a separate owner decision and must use a separate listener, strong re-authentication and restricted access. SSH uses short-lived SSH certificates if feasible, otherwise individual keys; RDP uses native client over overlay. Do not store plaintext server passwords.
 
 ## 9. Host firewall
-MRSN must not flush or rewrite global firewall state. Linux: additive dedicated nftables table/chains, account for input and forward paths, coexist with UFW/Docker and preserve existing rules. Windows: named firewall rule group, plus disabling (never rewriting) exactly the inventoried public management allow rules, because block rules take precedence over allow rules there and the public port cannot be closed any other way; no custom kernel driver in V1. Every change uses independent systemd timer/Windows Scheduled Task rollback. The owner confirms provider consoles exist; recovery login and rollback still must be tested per canary before public management ports are closed.
+MRSN must not flush or rewrite global firewall state. Linux uses a dedicated, additive nftables table. The planner covers local input only; forwarded management traffic remains blocked from planned migration until its coverage and coexistence with UFW/Docker are verified. Windows uses a named rule group and disables only individually inventoried, enabled public management allow rules. It must not use a blanket block that would override the overlay allow rules. No custom kernel driver is used in V1.
+
+The current planner applies nothing. A future executor must revalidate object ownership and rule state, roll back only its own changes with an independent systemd timer or Windows Scheduled Task, and prove console recovery and rollback per canary before public management access is closed.
 
 ## 10. IPv4/IPv6 and dynamic endpoint
 Use substrate dual-stack overlay. Keep public endpoints mutable and device identity stable. Dynamic endpoint discovery belongs to NetBird. Validate IPv6 leak behavior separately for every egress policy.

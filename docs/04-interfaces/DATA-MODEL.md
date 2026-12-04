@@ -5,14 +5,14 @@ The substrate owns peer identity, peer connectivity, network map and its interna
 ## MRSN entities
 - admins: owner/admin identity references and roles.
 - admin_authenticators: public WebAuthn/passkey credential metadata; no private key material.
-- enrollment_requests: request ID, device UUID, proposed device label, OS, Ed25519 public key and its SHA-256 fingerprint, region, requested and approved roles, token hash, expiry, lifecycle state (PENDING, APPROVED, PROVISIONING, ACTIVE, REJECTED, EXPIRED, REVOKED), actor and time of each approval, rejection and revocation, and the substrate setup-key and peer references.
+- enrollment_requests: request ID, device UUID, proposed device label, OS, Ed25519 public key and its SHA-256 fingerprint, region, requested and approved roles, token hash, expiry, lifecycle state (PENDING, APPROVED, PROVISIONING, ACTIVE, REJECTED, EXPIRED, REVOKED), actor and time of each approval, rejection and revocation, and the substrate setup-key and peer references. A historical peer reference marked LEGACY_RECONCILIATION is audit data only until independently verified; it cannot authorize enrollment or automatic substrate cleanup.
 - devices: MRSN UUID, substrate peer ID reference, label, region, country/provider metadata, platform, lifecycle state, approved roles, policy revision and timestamps.
 - device_groups and device_group_memberships: MRSN group definitions and memberships.
 - approved_roles: device, role (PEER/RELAY/EGRESS/ROUTING_PEER), approval actor/time and constraints.
-- egress_candidates: source device, gateway device, priority, health state, allowed destination sets, fail mode.
+- egress_candidates: source device, approved gateway device, priority, health observation and measurement time, and allowed destination sets. Gateway role approval is separate from a source device's authorization to use that gateway.
 - destination_sets: versioned domain/CIDR/service selectors and owner approval.
-- routing_policies: scope (GLOBAL/REGION/GROUP/DEVICE), scope ID, default action, failure mode and revision.
-- routing_rules: policy ID, selector, protocol/port predicates, action, gateway, priority and enabled state.
+- routing_policies: scope (GLOBAL/REGION/GROUP/DEVICE), scope ID, default action and revision.
+- routing_rules: policy ID, selector, protocol/port predicates, action, priority and enabled state. Egress actions record the primary gateway, optional backup, failure mode and IPv6 mode; the rule references the owner's destination approval.
 - policy_revisions: immutable revision, content hash, signature metadata, author, reviewer and apply status.
 - route_events: route selection changes/failover/recovery, not per-packet decisions.
 - network_measurement_aggregates: rolling RTT/loss/health summary; no raw high-volume time series in V1.
