@@ -8,7 +8,7 @@ It is the single source that the policy compiler and the egress selector read fo
 The record is declarative and reviewed like the policy: it is desired state in Git. It is not an observation of the substrate and it does not replace the enrollment record. A region or a group is metadata: it never grants access and does not prove that a route exists.
 
 ## File
-Package `internal/inventory`. Schema version 1. The shipped example is `examples/inventory.json`.
+Package `internal/inventory`. Schema version 1. The shipped example is `examples/inventory.json`. The document below is a smaller one that is valid on its own; it is not the shipped file, and it does not validate the shipped policy, which also uses `hk-egress-02` and the set `docs-cidr`.
 
 ```json
 {
@@ -66,7 +66,7 @@ A destination set is a named, versioned list of destinations with the reference 
 
 ## What reads the inventory
 - **The policy compiler.** `PolicyInventory()` returns the inventory as `policy.Inventory` reads it: the known scope IDs, the devices with the `EGRESS` role, the region and the groups of every device, the destination sets, the grants and the sets of each gateway. `CompileWithInventory` and `ResolveContext` use it; see [POLICY-COMPILER](POLICY-COMPILER.md).
-- **The egress selector.** `Authorizations()` returns the grants as the snapshot `egress.Select` reads from `Request.GatewayAuthorizations`. `GatewayCandidate(id)` returns the state of a gateway that the inventory defines. Health, reachability and measurements are observations and are not the inventory's; the caller adds them. The destination tag of a selection is the ID of a destination set. See [EGRESS-SELECTOR](EGRESS-SELECTOR.md).
+- **The egress selector.** `Authorizations()` returns the grants as the snapshot `egress.Select` reads from `Request.GatewayAuthorizations`. `GatewayCandidate(id)` returns the state of a gateway that the inventory defines. `SelectionRequest(decision, source)` turns a decision of the policy into the request of the selector for a source device: the primary and the backup of the action become the configured gateways of a FIXED selection, and the destination set of the decision becomes the tag. It is the one place where an action becomes a request, and the reason the compiler does not count the gateways of a rule as devices that can use it. Health, reachability and measurements are observations and are not the inventory's; the caller adds them. See [EGRESS-SELECTOR](EGRESS-SELECTOR.md).
 - **The CLI.** `mrsn-policy-check` loads the file for `--inventory`. The flag requires `--regions`, because a device region is checked against the region registry.
 
 ## Limits
@@ -75,4 +75,4 @@ A destination set is a named, versioned list of destinations with the reference 
 - Destination sets belong to a gateway, not to a grant: a gateway forwards the same destinations for every source. A per-source destination set is not part of version 1.
 - A grant may name a gateway that is not enabled. That is for a gateway that is being prepared.
 - An A→B→A loop, where two devices are each other's gateway, is not detected here; only self-egress is.
-- Validation shows that at least one device of a rule's scope is granted its gateway. The rule's own gateways do not count: a gateway never uses itself, and a rule with a backup is used in FIXED mode, where the selector refuses a source that is one of the configured gateways. Validation does not list the other devices of the scope. They cannot select the gateway; what then happens to their traffic is the egress selector's decision, and with FAIL_OPEN and a direct permission that is a direct path (see [EGRESS-SELECTOR](EGRESS-SELECTOR.md), failure behavior).
+- Validation shows that at least one device of a rule's scope is granted its gateway. The rule's own gateways do not count: the action is a FIXED selection (see `SelectionRequest` above), and the selector refuses a FIXED request whose source is one of the configured gateways. Validation does not list the other devices of the scope. They cannot select the gateway; an eligible backup is used in its place, and otherwise the selector's failure behavior applies, which for an IPv4 request with no eligible candidate at all, FAIL_OPEN and `DirectAllowed` is a direct path (see [EGRESS-SELECTOR](EGRESS-SELECTOR.md), failure behavior).

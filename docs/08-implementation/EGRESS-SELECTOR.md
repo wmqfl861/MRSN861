@@ -9,6 +9,8 @@ Select an already-authorized egress candidate from supplied health measurements.
 - AUTOMATIC: lowest measured latency among eligible candidates.
 - POLICY: caller supplies candidates filtered by destination policy; same deterministic ranking as AUTOMATIC.
 
+A policy action is used as a FIXED selection. The primary and the optional backup of an egress action are the configured gateways, in that order: `Inventory.SelectionRequest` builds the request this way and is the only place where an action becomes one. POLICY mode is for a caller that narrows candidates to the gateways that accept a destination set, without a rule that names a primary and a backup.
+
 `Candidates` must contain every configured gateway in its current state, even if ineligible. `Candidate.ID`, `SourceDevice`, `PrimaryGateway`, `BackupGateways` and `CurrentGateway` use the same canonical identifiers and are compared exactly. `Decision.Considered` counts eligible candidates, restricted to the configured primary/backup list in FIXED.
 
 The caller supplies `Request.GatewayAuthorizations` (`map[string]map[string]bool`) from a trusted authorization snapshot (DATA-MODEL `egress_candidates`). Only `GatewayAuthorizations[SourceDevice][Candidate.ID] == true` satisfies the authorization check for that exact pair. Nil maps, absent keys and false values deny the pair; IDs are case-sensitive, with no trimming or wildcard expansion. Candidate presence and `Approved` alone do not authorize a source. The caller must authenticate the source and refresh grants when authorization changes; the selector consumes the supplied snapshot, not an authorization store.
