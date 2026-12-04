@@ -203,6 +203,48 @@ func TestCompileWithInventoryChecksScopedDefaults(t *testing.T) {
 	}
 }
 
+// The gateways of a rule are not devices that can use it. A gateway never uses itself, and a
+// rule with a backup is used in FIXED mode, where the selector refuses a source that is one of the
+// configured gateways. Counting them let a backup that only the primary gateway is granted pass
+// validation: nobody could have used that backup path.
+func TestTheGatewaysOfARuleAreNotDevicesThatCanUseIt(t *testing.T) {
+	rule := func(scope Scope) Policy {
+		return Policy{Version: 1, Default: Action{Kind: "deny"}, Rules: []Rule{egressRule("r", scope, exampleSuffix, Action{Kind: "egress", Gateway: "hk-egress-01", BackupGateway: "hk-egress-02"})}}
+	}
+	cases := map[string]struct {
+		grants  map[string]map[string]bool
+		wantErr string
+	}{
+		"a backup only the primary gateway is granted": {
+			map[string]map[string]bool{"hk-server-02": {"hk-egress-01": true}, "hk-egress-01": {"hk-egress-02": true}},
+			`rule r: no device in group "servers" is authorized to use backup egress gateway "hk-egress-02"`},
+		"a primary only the backup gateway is granted": {
+			map[string]map[string]bool{"hk-egress-02": {"hk-egress-01": true}, "hk-server-02": {"hk-egress-02": true}},
+			`rule r: no device in group "servers" is authorized to use egress gateway "hk-egress-01"`},
+	}
+	for name, tc := range cases {
+		// Both gateways are members of the group, so only their being the rule's own gateways
+		// can keep them from counting.
+		inv := testInventory()
+		inv.Memberships["hk-egress-01"] = Membership{Region: "HK", Groups: []string{"servers"}}
+		inv.Memberships["hk-egress-02"] = Membership{Region: "HK", Groups: []string{"servers"}}
+		inv.EgressAuthorizations = tc.grants
+		if _, err := CompileWithInventory(rule(Scope{Kind: "group", ID: "servers"}), inv); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+			t.Errorf("%s: want error containing %q, got %v", name, tc.wantErr, err)
+		}
+	}
+	// A device of the scope that is granted both gateways makes the rule usable. The primary
+	// and the backup may be satisfied by different devices.
+	inv := testInventory()
+	inv.EgressAuthorizations = map[string]map[string]bool{
+		"cn-server-01": {"hk-egress-01": true},
+		"hk-server-02": {"hk-egress-02": true},
+	}
+	if _, err := CompileWithInventory(rule(Scope{Kind: "group", ID: "servers"}), inv); err != nil {
+		t.Errorf("two devices that together are granted both gateways: %v", err)
+	}
+}
+
 func TestInventoryCloneCopiesTheEgressGraph(t *testing.T) {
 	inv := setInventory()
 	clone := inv.Clone()

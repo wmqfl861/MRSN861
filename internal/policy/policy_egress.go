@@ -18,10 +18,17 @@ type egressUse struct {
 // for the whole fleet: a source must be authorized to use the gateway, and the gateway must
 // accept the destination. A rule that no device of its scope could ever use is rejected, for
 // the primary and for the backup alike. A rule is usable when at least one device of its scope
-// is granted the gateway; the devices that are not granted fail closed when they are selected.
+// is granted the gateway. The devices that are not granted cannot select that gateway.
+//
+// The gateways of the rule are not such devices. A gateway never uses itself, and a rule with a
+// backup is used in FIXED mode, where the egress selector refuses a source that is one of the
+// configured gateways. Counting them would let a backup that only the primary gateway is granted
+// pass validation, although nobody could use that backup path.
 func checkEgressUses(uses []egressUse, inv *Inventory) error {
 	for _, u := range uses {
-		devices := inv.devicesInScope(u.scope)
+		sources := slices.DeleteFunc(inv.devicesInScope(u.scope), func(id string) bool {
+			return id == u.gateway || (u.backup != "" && id == u.backup)
+		})
 		for _, gw := range []struct{ id, name string }{{u.gateway, "egress gateway"}, {u.backup, "backup egress gateway"}} {
 			if gw.id == "" {
 				continue
@@ -29,7 +36,7 @@ func checkEgressUses(uses []egressUse, inv *Inventory) error {
 			if u.set != "" && !slices.Contains(inv.GatewayDestinationSets[gw.id], u.set) {
 				return fmt.Errorf("rule %s: %s %q does not accept destination set %q", u.id, gw.name, gw.id, u.set)
 			}
-			if !anyAuthorized(devices, gw.id, inv.EgressAuthorizations) {
+			if !anyAuthorized(sources, gw.id, inv.EgressAuthorizations) {
 				switch u.scope.Kind {
 				case "device":
 					return fmt.Errorf("rule %s: device %q is not authorized to use %s %q", u.id, u.scope.ID, gw.name, gw.id)
