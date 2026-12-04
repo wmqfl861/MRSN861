@@ -20,7 +20,7 @@ No privileged networking integration exists, so none was reviewed. No live NetBi
 | `7e0954a` | fix(netbird): make setup-key creation safe and check the substrate | CR-04, CR-14, CR-19, CR-20 |
 | `83e6f2f` | docs: current status, strict CI commands, contract and plan wording | CR-25 |
 
-### Follow-up to the Codex review
+### Follow-up to the first Codex review
 These follow-ups are separate from the first-pass results below. They do not establish live integration or production readiness.
 
 | Commit | Follow-up | Local verification |
@@ -33,6 +33,17 @@ These follow-ups are separate from the first-pass results below. They do not est
 | `1f0d617` | Use exact setup-key attempt identities, report ambiguous outcomes, verify deletion independently, and refuse invalid diagnostic inventory. Redact deliberate logging and transport diagnostics. | Go 1.26.11: scoped format, vet, race tests and staticcheck with local HTTP fixtures; no live NetBird. |
 
 The follow-up does not provide a provisioning orchestrator, a durable journal of external effects, a firewall executor, or a deployed authorization source for the selector. A legacy database backup and manual verification of quarantined peer references are required before relying on a migrated deployment. NetBird integration and firewall changes must still be validated against the pinned substrate and disposable canaries before release.
+
+### Second Codex review (`aaf98ac`)
+Codex performed a read-only source review of the seven follow-up commits. It recommended holding the merge: imported enrollment state and cleanup evidence required more validation, and NetBird's create and diagnostic decisions needed independent identity and unambiguous inventory checks. The review did not execute tests or validate hosted CI, NetBird or firewall behavior. The separate Windows snapshot verification of `aaf98ac` passed build, vet, race tests, staticcheck, actionlint and policy examples on Go 1.26.11, with no advisories reported by the pinned govulncheck. Passing those checks did not close the findings.
+
+| Commit | Follow-up to the second review |
+| --- | --- |
+| `0b5c1f9` | Retire the automatic formatter with repository write access; distinguish compiler and backup requirements from release evidence. |
+| `712f76b`, `8784b22` | Allow extension fields in shared JSON response decoding while rejecting ambiguous keys; the key scan does not coerce unrelated numbers. |
+| `bb3fa66` | Confirm setup-key identity against an independent inventory read, reject ambiguous response JSON, and reconcile policy group references against the group inventory. |
+| `2aa11b0` | Require prime-order public keys, validate approval and binding evidence on upgrade to enrollment schema v2, archive historical payloads, and disregard unverified cleanup completion. |
+| `bc046b5` | Refuse nonliteral Windows interface aliases and ambiguous serialized firewall plans; generated plans remain non-executable. |
 
 ### First-pass implementation notes
 The entries below describe `83e6f2f` unless they cite a later commit. They are not a substitute for the follow-up review.
