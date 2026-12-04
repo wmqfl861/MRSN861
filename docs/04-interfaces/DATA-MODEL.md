@@ -5,7 +5,7 @@ The substrate owns peer identity, peer connectivity, network map and its interna
 ## MRSN entities
 - admins: owner/admin identity references and roles.
 - admin_authenticators: public WebAuthn/passkey credential metadata; no private key material.
-- enrollment_requests: request ID, proposed device label, OS, public-key fingerprint, region, requested roles, token hash, expiry, approval state, approver and timestamps.
+- enrollment_requests: request ID, device UUID, proposed device label, OS, Ed25519 public key and its SHA-256 fingerprint, region, requested and approved roles, token hash, expiry, lifecycle state (PENDING, APPROVED, PROVISIONING, ACTIVE, REJECTED, EXPIRED, REVOKED), actor and time of each approval, rejection and revocation, and the substrate setup-key and peer references.
 - devices: MRSN UUID, substrate peer ID reference, label, region, country/provider metadata, platform, lifecycle state, approved roles, policy revision and timestamps.
 - device_groups and device_group_memberships: MRSN group definitions and memberships.
 - approved_roles: device, role (PEER/RELAY/EGRESS/ROUTING_PEER), approval actor/time and constraints.

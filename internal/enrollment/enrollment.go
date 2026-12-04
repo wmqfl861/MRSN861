@@ -1,12 +1,15 @@
 package enrollment
 
 import (
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -18,66 +21,114 @@ var (
 	ErrExpired             = errors.New("enrollment request expired")
 	ErrFingerprintMismatch = errors.New("device key fingerprint mismatch")
 	ErrInvalidToken        = errors.New("invalid enrollment token")
+	ErrInvalidSignature    = errors.New("invalid enrollment signature")
 	ErrInvalidInput        = errors.New("invalid enrollment input")
+	ErrCleanupFailed       = errors.New("substrate cleanup failed")
 )
 
 type Status string
 
+// Lifecycle: PENDING -> APPROVED -> PROVISIONING -> ACTIVE, plus the terminal states
+// REJECTED, EXPIRED and REVOKED.
 const (
-	StatusPending  Status = "PENDING"
-	StatusApproved Status = "APPROVED"
-	StatusConsumed Status = "CONSUMED"
-	StatusRejected Status = "REJECTED"
-	StatusRevoked  Status = "REVOKED"
+	StatusPending      Status = "PENDING"
+	StatusApproved     Status = "APPROVED"
+	StatusProvisioning Status = "PROVISIONING"
+	StatusActive       Status = "ACTIVE"
+	StatusRejected     Status = "REJECTED"
+	StatusExpired      Status = "EXPIRED"
+	StatusRevoked      Status = "REVOKED"
 )
 
 type Request struct {
-	ID                   string     `json:"id"`
-	Label                string     `json:"label"`
-	Region               string     `json:"region"`
-	OS                   string     `json:"os"`
-	DeviceKeyFingerprint string     `json:"device_key_fingerprint"`
-	RequestedRoles       []string   `json:"requested_roles"`
-	ApprovedRoles        []string   `json:"approved_roles,omitempty"`
-	Status               Status     `json:"status"`
-	CreatedAt            time.Time  `json:"created_at"`
-	ExpiresAt            time.Time  `json:"expires_at"`
-	ApprovedAt           *time.Time `json:"approved_at,omitempty"`
-	ConsumedAt           *time.Time `json:"consumed_at,omitempty"`
-	RejectedAt           *time.Time `json:"rejected_at,omitempty"`
-	RevokedAt            *time.Time `json:"revoked_at,omitempty"`
-	DeviceID             string     `json:"device_id,omitempty"`
-	SubstratePeerID      string     `json:"substrate_peer_id,omitempty"`
-	TokenHash            [32]byte   `json:"-"`
+	ID                   string                      `json:"id"`
+	DeviceID             string                      `json:"device_id"`
+	Label                string                      `json:"label"`
+	Region               string                      `json:"region"`
+	OS                   string                      `json:"os"`
+	DevicePublicKey      [ed25519.PublicKeySize]byte `json:"device_public_key"`
+	DeviceKeyFingerprint string                      `json:"device_key_fingerprint"`
+	RequestedRoles       []string                    `json:"requested_roles"`
+	ApprovedRoles        []string                    `json:"approved_roles,omitempty"`
+	Status               Status                      `json:"status"`
+	CreatedAt            time.Time                   `json:"created_at"`
+	ExpiresAt            time.Time                   `json:"expires_at"`
+	ApprovedAt           *time.Time                  `json:"approved_at,omitempty"`
+	ApprovedBy           string                      `json:"approved_by,omitempty"`
+	ConsumedAt           *time.Time                  `json:"consumed_at,omitempty"`
+	ActivatedAt          *time.Time                  `json:"activated_at,omitempty"`
+	RejectedAt           *time.Time                  `json:"rejected_at,omitempty"`
+	RejectedBy           string                      `json:"rejected_by,omitempty"`
+	RevokedAt            *time.Time                  `json:"revoked_at,omitempty"`
+	RevokedBy            string                      `json:"revoked_by,omitempty"`
+	SubstrateSetupKeyID  string                      `json:"substrate_setup_key_id,omitempty"`
+	SubstratePeerID      string                      `json:"substrate_peer_id,omitempty"`
+	SubstrateCleanedAt   *time.Time                  `json:"substrate_cleaned_at,omitempty"`
+	TokenHash            [32]byte                    `json:"-"`
 }
 type Input struct {
-	Label, Region, OS string
-	DevicePublicKey   []byte
-	RequestedRoles    []string
-	TTL               time.Duration
+	DeviceID, Label, Region, OS string
+	DevicePublicKey             []byte
+	RequestedRoles              []string
+	TTL                         time.Duration
 }
 type Ticket struct {
 	Request Request `json:"request"`
 	Token   string  `json:"token"`
 }
 
-// CompareAndSwap must be atomic across processes in every production Store implementation.
+// Store persists enrollment requests. Create, CompareAndSwap and BindSetupKey must be
+// atomic across processes in every production implementation.
 type Store interface {
 	Create(Request) error
 	Get(string) (Request, error)
 	CompareAndSwap(id string, expected Status, next Request) error
+	// BindSetupKey records keyID on the request in status expected that has no setup key
+	// yet. The first key recorded wins: the same key again is a no-op, any other key
+	// returns ErrConflict, so the caller of a losing bind knows it must delete its key.
+	// The swap never changes the binding.
+	BindSetupKey(id string, expected Status, keyID string) error
 }
-type Service struct{ store Store }
 
-func NewService(store Store) (*Service, error) {
+// Cleaner removes the substrate resources that the orchestrator created while provisioning
+// a request. It runs after the request has reached a terminal state, it may run more than
+// once and concurrently for the same request, so it must be idempotent, and it has to
+// bound the duration of its own calls.
+type Cleaner interface {
+	Cleanup(Request) error
+}
+
+type Option func(*Service)
+
+// WithCleaner sets the hook that removes substrate resources when a request ends.
+func WithCleaner(c Cleaner) Option { return func(s *Service) { s.cleaner = c } }
+
+type Service struct {
+	store   Store
+	cleaner Cleaner
+}
+
+func NewService(store Store, opts ...Option) (*Service, error) {
 	if store == nil {
 		return nil, fmt.Errorf("%w: store required", ErrInvalidInput)
 	}
-	return &Service{store: store}, nil
+	s := &Service{store: store}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s, nil
 }
+
+// idPattern is the charset accepted for identifiers that come from a device or from the
+// substrate: they end up in owner-facing lists, audit records and substrate URLs.
+var idPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+
 func (s *Service) Issue(in Input, now time.Time) (Ticket, error) {
-	if strings.TrimSpace(in.Label) == "" || strings.TrimSpace(in.Region) == "" || strings.TrimSpace(in.OS) == "" || len(in.DevicePublicKey) < 32 {
-		return Ticket{}, fmt.Errorf("%w: label, region, OS and public key (at least 32 bytes) required", ErrInvalidInput)
+	if !idPattern.MatchString(in.DeviceID) {
+		return Ticket{}, fmt.Errorf("%w: device ID must match %s", ErrInvalidInput, idPattern)
+	}
+	if strings.TrimSpace(in.Label) == "" || strings.TrimSpace(in.Region) == "" || strings.TrimSpace(in.OS) == "" || len(in.DevicePublicKey) != ed25519.PublicKeySize {
+		return Ticket{}, fmt.Errorf("%w: label, region, OS and a 32-byte Ed25519 public key required", ErrInvalidInput)
 	}
 	if in.TTL < time.Minute || in.TTL > 24*time.Hour {
 		return Ticket{}, fmt.Errorf("%w: TTL must be 1 minute to 24 hours", ErrInvalidInput)
@@ -86,13 +137,7 @@ func (s *Service) Issue(in Input, now time.Time) (Ticket, error) {
 	if err != nil {
 		return Ticket{}, err
 	}
-	peer := false
-	for _, r := range roles {
-		if r == "PEER" {
-			peer = true
-		}
-	}
-	if !peer {
+	if !slices.Contains(roles, "PEER") {
 		return Ticket{}, fmt.Errorf("%w: PEER role required", ErrInvalidInput)
 	}
 	id, err := newID()
@@ -104,129 +149,324 @@ func (s *Service) Issue(in Input, now time.Time) (Ticket, error) {
 		return Ticket{}, err
 	}
 	token := hex.EncodeToString(raw)
-	th := sha256.Sum256([]byte(token))
-	kh := sha256.Sum256(in.DevicePublicKey)
-	req := Request{ID: id, Label: strings.TrimSpace(in.Label), Region: strings.TrimSpace(in.Region), OS: strings.TrimSpace(in.OS), DeviceKeyFingerprint: hex.EncodeToString(kh[:]), RequestedRoles: roles, Status: StatusPending, CreatedAt: now.UTC(), ExpiresAt: now.Add(in.TTL).UTC(), TokenHash: th}
+	var key [ed25519.PublicKeySize]byte
+	copy(key[:], in.DevicePublicKey)
+	kh := sha256.Sum256(key[:])
+	req := Request{ID: id, DeviceID: in.DeviceID, Label: strings.TrimSpace(in.Label), Region: strings.TrimSpace(in.Region), OS: strings.TrimSpace(in.OS), DevicePublicKey: key, DeviceKeyFingerprint: hex.EncodeToString(kh[:]), RequestedRoles: roles, Status: StatusPending, CreatedAt: now.UTC(), ExpiresAt: now.Add(in.TTL).UTC(), TokenHash: sha256.Sum256([]byte(token))}
 	if err = s.store.Create(req); err != nil {
 		return Ticket{}, err
 	}
 	return Ticket{Request: clone(req), Token: token}, nil
 }
 
+// ConsumeMessage returns the bytes a joining device signs to prove that it holds the
+// private key bound to its request. The token hash ties the signature to this request's
+// one-time token, which Consume redeems exactly once.
+//
+// The message is the same for every attempt on a request, so a captured (token, signature)
+// pair can be replayed until the first successful Consume; a fresh server nonce per attempt
+// would close that window.
+func ConsumeMessage(requestID, token string) []byte {
+	sum := sha256.Sum256([]byte(token))
+	return []byte("mrsn-enroll-v1\x00" + requestID + "\x00" + hex.EncodeToString(sum[:]))
+}
+
 // Approve grants only the mandatory PEER role by default. Additional privileged roles
 // require an explicit ApproveWithRoles call by an authorized owner.
-func (s *Service) Approve(id, fingerprint string, now time.Time) (Request, error) {
-	return s.ApproveWithRoles(id, fingerprint, []string{"PEER"}, now)
+func (s *Service) Approve(id, fingerprint, actor string, now time.Time) (Request, error) {
+	return s.ApproveWithRoles(id, fingerprint, actor, []string{"PEER"}, now)
 }
-func (s *Service) ApproveWithRoles(id, fingerprint string, approvedRoles []string, now time.Time) (Request, error) {
-	r, e := s.store.Get(id)
-	if e != nil {
-		return Request{}, e
+func (s *Service) ApproveWithRoles(id, fingerprint, actor string, approvedRoles []string, now time.Time) (Request, error) {
+	actor, err := actorID(actor)
+	if err != nil {
+		return Request{}, err
 	}
-	if r.Status != StatusPending {
-		return Request{}, ErrConflict
+	roles, err := normalizeRoles(approvedRoles)
+	if err != nil {
+		return Request{}, err
 	}
-	if !now.Before(r.ExpiresAt) {
+	if !slices.Contains(roles, "PEER") {
+		return Request{}, fmt.Errorf("%w: PEER role approval is mandatory", ErrInvalidInput)
+	}
+	r, err := s.store.Get(id)
+	if err != nil {
+		return Request{}, err
+	}
+	if err = s.expireIfDue(r, now); err != nil {
+		return Request{}, err
+	}
+	if r.Status == StatusExpired {
 		return Request{}, ErrExpired
+	}
+	if r.Status != StatusPending && r.Status != StatusApproved {
+		return Request{}, ErrConflict
 	}
 	got := strings.ToLower(strings.TrimSpace(fingerprint))
 	if len(got) != len(r.DeviceKeyFingerprint) || subtle.ConstantTimeCompare([]byte(got), []byte(r.DeviceKeyFingerprint)) != 1 {
 		return Request{}, ErrFingerprintMismatch
 	}
-	roles, e := normalizeRoles(approvedRoles)
-	if e != nil {
-		return Request{}, e
-	}
-	requested := map[string]bool{}
-	for _, role := range r.RequestedRoles {
-		requested[role] = true
-	}
-	hasPeer := false
 	for _, role := range roles {
-		if !requested[role] {
+		if !slices.Contains(r.RequestedRoles, role) {
 			return Request{}, fmt.Errorf("%w: role %s was not requested", ErrInvalidInput, role)
 		}
-		if role == "PEER" {
-			hasPeer = true
-		}
 	}
-	if !hasPeer {
-		return Request{}, fmt.Errorf("%w: PEER role approval is mandatory", ErrInvalidInput)
+	approved := func(cur Request) bool { return cur.Status == StatusApproved && sameRoles(cur.ApprovedRoles, roles) }
+	if approved(r) {
+		return r, nil // a repeated approval keeps the first approver and time on record
 	}
 	t := now.UTC()
 	r.Status = StatusApproved
-	r.ApprovedAt = &t
-	r.ApprovedRoles = roles
-	if e = s.store.CompareAndSwap(id, StatusPending, r); e != nil {
-		return Request{}, e
-	}
-	return clone(r), nil
+	r.ApprovedAt, r.ApprovedBy, r.ApprovedRoles = &t, actor, roles
+	return s.apply(id, StatusPending, r, approved)
 }
-func (s *Service) Reject(id string, now time.Time) (Request, error) {
-	r, e := s.store.Get(id)
-	if e != nil {
-		return Request{}, e
+
+func (s *Service) Reject(id, actor string, now time.Time) (Request, error) {
+	actor, err := actorID(actor)
+	if err != nil {
+		return Request{}, err
 	}
-	if r.Status != StatusPending {
-		return Request{}, ErrConflict
+	r, err := s.store.Get(id)
+	if err != nil {
+		return Request{}, err
 	}
-	t := now.UTC()
-	r.Status = StatusRejected
-	r.RejectedAt = &t
-	if e = s.store.CompareAndSwap(id, StatusPending, r); e != nil {
-		return Request{}, e
+	rejected := func(cur Request) bool { return cur.Status == StatusRejected }
+	if !rejected(r) {
+		if r.Status != StatusPending {
+			return Request{}, ErrConflict
+		}
+		t := now.UTC()
+		r.Status = StatusRejected
+		r.RejectedAt, r.RejectedBy = &t, actor
+		if r, err = s.apply(id, StatusPending, r, rejected); err != nil {
+			return Request{}, err
+		}
 	}
-	return clone(r), nil
+	return s.cleanup(r, now)
 }
-func (s *Service) Consume(id, token, deviceID, peerID string, devicePublicKey []byte, now time.Time) (Request, error) {
-	if strings.TrimSpace(token) == "" || strings.TrimSpace(deviceID) == "" || strings.TrimSpace(peerID) == "" || len(devicePublicKey) < 32 {
-		return Request{}, ErrInvalidInput
+
+// Consume redeems the one-time token. The caller must prove that it holds the private
+// key bound to the request: the token alone, or the token plus the public key, is not enough.
+func (s *Service) Consume(id, token string, signature []byte, now time.Time) (Request, error) {
+	if token == "" {
+		return Request{}, fmt.Errorf("%w: token required", ErrInvalidInput)
 	}
-	r, e := s.store.Get(id)
-	if e != nil {
-		return Request{}, e
+	r, err := s.store.Get(id)
+	if err != nil {
+		return Request{}, err
+	}
+	if err = s.expireIfDue(r, now); err != nil {
+		return Request{}, err
+	}
+	if r.Status == StatusExpired {
+		return Request{}, ErrExpired
 	}
 	if r.Status != StatusApproved {
 		return Request{}, ErrConflict
-	}
-	if !now.Before(r.ExpiresAt) {
-		return Request{}, ErrExpired
 	}
 	got := sha256.Sum256([]byte(token))
 	if subtle.ConstantTimeCompare(got[:], r.TokenHash[:]) != 1 {
 		return Request{}, ErrInvalidToken
 	}
-	keyHash := sha256.Sum256(devicePublicKey)
-	fingerprint := []byte(hex.EncodeToString(keyHash[:]))
-	if subtle.ConstantTimeCompare(fingerprint, []byte(r.DeviceKeyFingerprint)) != 1 {
-		return Request{}, ErrFingerprintMismatch
+	if !ed25519.Verify(ed25519.PublicKey(r.DevicePublicKey[:]), ConsumeMessage(id, token), signature) {
+		return Request{}, ErrInvalidSignature
 	}
 	t := now.UTC()
-	r.Status = StatusConsumed
+	r.Status = StatusProvisioning
 	r.ConsumedAt = &t
-	r.DeviceID = strings.TrimSpace(deviceID)
-	r.SubstratePeerID = strings.TrimSpace(peerID)
-	if e = s.store.CompareAndSwap(id, StatusApproved, r); e != nil {
-		return Request{}, e
+	if err = s.store.CompareAndSwap(id, StatusApproved, r); err != nil {
+		return Request{}, err
 	}
 	return clone(r), nil
 }
-func (s *Service) Revoke(id string, now time.Time) (Request, error) {
-	r, e := s.store.Get(id)
-	if e != nil {
-		return Request{}, e
+
+// SetSetupKey records the substrate setup key the orchestrator created for a request that
+// has proved possession of its key, so that the cleanup can delete it. The store decides
+// atomically which key is the one on record: ErrConflict means another key is already
+// bound and the caller must delete the key it created.
+func (s *Service) SetSetupKey(id, keyID string) (Request, error) {
+	if !idPattern.MatchString(keyID) {
+		return Request{}, fmt.Errorf("%w: invalid substrate setup key ID", ErrInvalidInput)
 	}
-	if r.Status != StatusApproved && r.Status != StatusConsumed {
+	if err := s.store.BindSetupKey(id, StatusProvisioning, keyID); err != nil {
+		return Request{}, err
+	}
+	return s.store.Get(id)
+}
+
+// MarkActive records the peer that registered with the request's setup key, as observed
+// on the substrate. The orchestrator supplies the peer ID, never the device.
+func (s *Service) MarkActive(id, peerID string, now time.Time) (Request, error) {
+	if !idPattern.MatchString(peerID) {
+		return Request{}, fmt.Errorf("%w: invalid substrate peer ID", ErrInvalidInput)
+	}
+	r, err := s.store.Get(id)
+	if err != nil {
+		return Request{}, err
+	}
+	active := func(cur Request) bool { return cur.Status == StatusActive && cur.SubstratePeerID == peerID }
+	if !active(r) {
+		if r.Status != StatusProvisioning {
+			return Request{}, ErrConflict
+		}
+		t := now.UTC()
+		r.Status = StatusActive
+		r.SubstratePeerID, r.ActivatedAt = peerID, &t
+		if r, err = s.apply(id, StatusProvisioning, r, active); err != nil {
+			return Request{}, err
+		}
+	}
+	return r, nil
+}
+
+// Expire moves a PENDING or APPROVED request that has passed its deadline to EXPIRED.
+// Approve and Consume apply the same transition themselves, so a request nobody sweeps
+// still cannot stay unfinished once it is touched.
+func (s *Service) Expire(id string, now time.Time) (Request, error) {
+	r, err := s.store.Get(id)
+	if err != nil {
+		return Request{}, err
+	}
+	return s.expire(r, now)
+}
+func (s *Service) expire(r Request, now time.Time) (Request, error) {
+	expired := func(cur Request) bool { return cur.Status == StatusExpired }
+	if !expired(r) {
+		if !due(r, now) {
+			return Request{}, ErrConflict
+		}
+		from := r.Status
+		r.Status = StatusExpired
+		var err error
+		if r, err = s.apply(r.ID, from, r, expired); err != nil {
+			return Request{}, err
+		}
+	}
+	return s.cleanup(r, now)
+}
+func (s *Service) expireIfDue(r Request, now time.Time) error {
+	if !due(r, now) {
+		return nil
+	}
+	_, err := s.expire(r, now)
+	if errors.Is(err, ErrCleanupFailed) {
+		return fmt.Errorf("%w: %w", ErrExpired, err) // the request did expire; only its cleanup failed
+	}
+	if err != nil {
+		return err
+	}
+	return ErrExpired
+}
+
+// due reports whether an unfinished request has passed its deadline.
+func due(r Request, now time.Time) bool {
+	return (r.Status == StatusPending || r.Status == StatusApproved) && !now.Before(r.ExpiresAt)
+}
+
+// Revoke withdraws an approval and removes the request's substrate resources.
+func (s *Service) Revoke(id, actor string, now time.Time) (Request, error) {
+	actor, err := actorID(actor)
+	if err != nil {
+		return Request{}, err
+	}
+	r, err := s.store.Get(id)
+	if err != nil {
+		return Request{}, err
+	}
+	revoked := func(cur Request) bool { return cur.Status == StatusRevoked }
+	if !revoked(r) {
+		if r.Status != StatusApproved && r.Status != StatusProvisioning && r.Status != StatusActive {
+			return Request{}, ErrConflict
+		}
+		from := r.Status
+		t := now.UTC()
+		r.Status = StatusRevoked
+		r.RevokedAt, r.RevokedBy = &t, actor
+		if r, err = s.apply(id, from, r, revoked); err != nil {
+			return Request{}, err
+		}
+	}
+	return s.cleanup(r, now)
+}
+
+// Cleanup runs the substrate cleanup for a REJECTED, EXPIRED or REVOKED request again and
+// records when it last succeeded.
+func (s *Service) Cleanup(id string, now time.Time) (Request, error) {
+	r, err := s.store.Get(id)
+	if err != nil {
+		return Request{}, err
+	}
+	if r.Status != StatusRejected && r.Status != StatusExpired && r.Status != StatusRevoked {
 		return Request{}, ErrConflict
 	}
-	expected := r.Status
+	if s.cleaner == nil {
+		return Request{}, fmt.Errorf("%w: no substrate cleaner is configured", ErrCleanupFailed)
+	}
+	return s.runCleaner(r, now)
+}
+
+// cleanup runs the cleaner for a terminal request unless an earlier run already succeeded,
+// so repeating a transition retries a cleanup that failed. Without a cleaner it fails only
+// when the request references substrate resources: that is the case in which silence
+// would leave a live setup key or peer behind.
+func (s *Service) cleanup(r Request, now time.Time) (Request, error) {
+	if r.SubstrateCleanedAt != nil {
+		return r, nil
+	}
+	if s.cleaner == nil {
+		if r.SubstrateSetupKeyID == "" && r.SubstratePeerID == "" {
+			return r, nil
+		}
+		return Request{}, fmt.Errorf("%w: request %s is %s but no substrate cleaner is configured", ErrCleanupFailed, r.ID, r.Status)
+	}
+	return s.runCleaner(r, now)
+}
+
+func (s *Service) runCleaner(r Request, now time.Time) (Request, error) {
+	if err := s.cleaner.Cleanup(clone(r)); err != nil {
+		return Request{}, fmt.Errorf("%w: request %s is %s: %v", ErrCleanupFailed, r.ID, r.Status, err)
+	}
 	t := now.UTC()
-	r.Status = StatusRevoked
-	r.RevokedAt = &t
-	if e = s.store.CompareAndSwap(id, expected, r); e != nil {
-		return Request{}, e
+	r.SubstrateCleanedAt = &t
+	// If recording the success fails, the caller sees an error and the next retry simply
+	// runs the idempotent cleaner again.
+	if err := s.store.CompareAndSwap(r.ID, r.Status, r); err != nil {
+		return Request{}, err
 	}
 	return clone(r), nil
+}
+
+// apply commits next from the status it was read in. A repeat that lost a race to the
+// same transition gets the stored request instead of ErrConflict; done tells whether a
+// stored request already reflects the transition. Consume must not use apply: only one
+// caller may ever redeem the token.
+func (s *Service) apply(id string, from Status, next Request, done func(Request) bool) (Request, error) {
+	err := s.store.CompareAndSwap(id, from, next)
+	if err == nil {
+		return clone(next), nil
+	}
+	if cur, getErr := s.store.Get(id); getErr == nil && done(cur) {
+		return cur, nil
+	}
+	return Request{}, err
+}
+
+func actorID(actor string) (string, error) {
+	actor = strings.TrimSpace(actor)
+	if actor == "" {
+		return "", fmt.Errorf("%w: actor required", ErrInvalidInput)
+	}
+	return actor, nil
+}
+func sameRoles(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for _, role := range b {
+		if !slices.Contains(a, role) {
+			return false
+		}
+	}
+	return true
 }
 func normalizeRoles(roles []string) ([]string, error) {
 	allowed := map[string]bool{"PEER": true, "RELAY": true, "EGRESS": true, "ROUTING_PEER": true}
@@ -254,21 +494,11 @@ func newID() (string, error) {
 func clone(r Request) Request {
 	r.RequestedRoles = append([]string(nil), r.RequestedRoles...)
 	r.ApprovedRoles = append([]string(nil), r.ApprovedRoles...)
-	if r.ApprovedAt != nil {
-		v := *r.ApprovedAt
-		r.ApprovedAt = &v
-	}
-	if r.ConsumedAt != nil {
-		v := *r.ConsumedAt
-		r.ConsumedAt = &v
-	}
-	if r.RejectedAt != nil {
-		v := *r.RejectedAt
-		r.RejectedAt = &v
-	}
-	if r.RevokedAt != nil {
-		v := *r.RevokedAt
-		r.RevokedAt = &v
+	for _, t := range []**time.Time{&r.ApprovedAt, &r.ConsumedAt, &r.ActivatedAt, &r.RejectedAt, &r.RevokedAt, &r.SubstrateCleanedAt} {
+		if *t != nil {
+			v := **t
+			*t = &v
+		}
 	}
 	return r
 }
@@ -311,6 +541,27 @@ func (m *MemoryStore) CompareAndSwap(id string, expected Status, next Request) e
 	if next.ID != id {
 		return ErrInvalidInput
 	}
+	next.SubstrateSetupKeyID = r.SubstrateSetupKeyID // only BindSetupKey changes it
 	m.rows[id] = clone(next)
+	return nil
+}
+func (m *MemoryStore) BindSetupKey(id string, expected Status, keyID string) error {
+	if keyID == "" {
+		return ErrInvalidInput
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r, ok := m.rows[id]
+	if !ok {
+		return ErrNotFound
+	}
+	if r.SubstrateSetupKeyID == keyID {
+		return nil
+	}
+	if r.SubstrateSetupKeyID != "" || r.Status != expected {
+		return ErrConflict
+	}
+	r.SubstrateSetupKeyID = keyID
+	m.rows[id] = r
 	return nil
 }
