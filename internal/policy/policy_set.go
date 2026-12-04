@@ -79,6 +79,10 @@ func (inv *Inventory) validateDestinationSets() error {
 		if id == "" || id != strings.TrimSpace(id) {
 			return fmt.Errorf("destination set ID %q is empty or has surrounding whitespace", id)
 		}
+		// The file inventory refuses the character; an inventory built in Go is checked here.
+		if id == "*" {
+			return fmt.Errorf("destination set ID %q is reserved: the egress selector refuses it as a destination tag in every mode", id)
+		}
 		if strings.TrimSpace(set.ComplianceRef) == "" {
 			return fmt.Errorf("destination set %q needs compliance_ref, the owner's confirmation of the destination", id)
 		}
