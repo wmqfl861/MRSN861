@@ -1,6 +1,9 @@
 package strictjson
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestDecodeExtensibleAcceptsUnknownFields(t *testing.T) {
 	var dst struct {
@@ -22,6 +25,7 @@ func TestDecodeExtensibleRejectsAmbiguousOrTrailingData(t *testing.T) {
 	}{
 		{"duplicate", `{"name":"first","name":"second"}`},
 		{"case variant", `{"name":"first","Name":"second"}`},
+		{"Unicode case fold", `{"Key":"first","\u212aey":"second"}`},
 		{"nested duplicate", `{"metadata":[{"label":1,"label":2}]}`},
 		{"trailing value", `{"name":"sample"} []`},
 	} {
@@ -33,5 +37,16 @@ func TestDecodeExtensibleRejectsAmbiguousOrTrailingData(t *testing.T) {
 				t.Fatal("ambiguous or trailing JSON was accepted")
 			}
 		})
+	}
+}
+
+func TestDecodeExtensibleBoundsContainerDepth(t *testing.T) {
+	var dst any
+	for _, depth := range []int{64, 65} {
+		data := strings.Repeat("[", depth) + "0" + strings.Repeat("]", depth)
+		err := DecodeExtensible([]byte(data), &dst)
+		if depth == 64 && err != nil || depth == 65 && (err == nil || !strings.Contains(err.Error(), "nesting")) {
+			t.Errorf("nesting depth %d: %v", depth, err)
+		}
 	}
 }

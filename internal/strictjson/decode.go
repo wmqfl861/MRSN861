@@ -5,8 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
+
+const maxContainerDepth = 64
 
 // Decode reads one JSON value, rejecting unknown struct fields and duplicate object keys,
 // including keys that differ only by case.
@@ -23,7 +28,7 @@ func DecodeExtensible(data []byte, dst any) error {
 func decode(data []byte, dst any, allowUnknown bool) error {
 	scan := json.NewDecoder(bytes.NewReader(data))
 	scan.UseNumber() // The key scan must not impose a float64 limit on unrelated values.
-	if err := rejectDuplicateKeys(scan, "$"); err != nil {
+	if err := rejectDuplicateKeys(scan, nil); err != nil {
 		return err
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
@@ -40,9 +45,31 @@ func decode(data []byte, dst any, allowUnknown bool) error {
 	return nil
 }
 
+type pathPart struct {
+	key     string
+	index   int
+	isIndex bool
+}
+
+func formatPath(path []pathPart) string {
+	var out strings.Builder
+	out.WriteByte('$')
+	for _, part := range path {
+		if part.isIndex {
+			out.WriteByte('[')
+			out.WriteString(strconv.Itoa(part.index))
+			out.WriteByte(']')
+		} else {
+			out.WriteByte('.')
+			out.WriteString(part.key)
+		}
+	}
+	return out.String()
+}
+
 // encoding/json silently accepts repeated keys, including case variants of struct fields.
 // Check each object before decoding into the destination.
-func rejectDuplicateKeys(dec *json.Decoder, path string) error {
+func rejectDuplicateKeys(dec *json.Decoder, path []pathPart) error {
 	tok, err := dec.Token()
 	if err != nil {
 		return err
@@ -51,35 +78,61 @@ func rejectDuplicateKeys(dec *json.Decoder, path string) error {
 	if !ok {
 		return nil
 	}
+	if len(path) >= maxContainerDepth {
+		return fmt.Errorf("JSON nesting exceeds %d containers at %s", maxContainerDepth, formatPath(path))
+	}
 	switch delim {
 	case '{':
-		var keys []string
+		seen := make(map[string]string)
 		for dec.More() {
 			tok, err := dec.Token()
 			if err != nil {
 				return err
 			}
 			key := tok.(string)
-			for _, prior := range keys {
+			folded := foldKey(key)
+			if prior, ok := seen[folded]; ok {
 				if prior == key {
-					return fmt.Errorf("duplicate key %q in %s", key, path)
+					return fmt.Errorf("duplicate key %q in %s", key, formatPath(path))
 				}
-				if strings.EqualFold(prior, key) {
-					return fmt.Errorf("key %q in %s differs only by case from %q", key, path, prior)
-				}
+				return fmt.Errorf("key %q in %s differs only by case from %q", key, formatPath(path), prior)
 			}
-			keys = append(keys, key)
-			if err := rejectDuplicateKeys(dec, path+"."+key); err != nil {
+			seen[folded] = key
+			if err := rejectDuplicateKeys(dec, append(path, pathPart{key: key})); err != nil {
 				return err
 			}
 		}
 	case '[':
 		for i := 0; dec.More(); i++ {
-			if err := rejectDuplicateKeys(dec, fmt.Sprintf("%s[%d]", path, i)); err != nil {
+			if err := rejectDuplicateKeys(dec, append(path, pathPart{index: i, isIndex: true})); err != nil {
 				return err
 			}
 		}
 	}
 	_, err = dec.Token() // closing brace or bracket
 	return err
+}
+
+// Canonicalize each simple-fold orbit, as strings.EqualFold does. Lowercasing
+// alone would not detect aliases with different lowercase forms.
+func foldKey(key string) string {
+	var out []byte
+	for _, r := range key {
+		if r < utf8.RuneSelf {
+			if 'a' <= r && r <= 'z' {
+				r -= 'a' - 'A'
+			}
+		} else {
+			for {
+				next := unicode.SimpleFold(r)
+				if next <= r {
+					r = next
+					break
+				}
+				r = next
+			}
+		}
+		out = utf8.AppendRune(out, r)
+	}
+	return string(out)
 }
