@@ -50,3 +50,23 @@ func TestDecodeExtensibleBoundsContainerDepth(t *testing.T) {
 		}
 	}
 }
+
+// The first-value scan is bounded; the trailing-value check must be too. A
+// second value must be rejected by inspecting the remaining bytes rather than
+// by decoding it into a generic value, which allocates for every container.
+func TestDecodeRejectsTrailingValueWithoutDecodingIt(t *testing.T) {
+	var dst struct {
+		Name string `json:"name"`
+	}
+	body := `{"name":"sample"} ` + strings.Repeat("[", 60) + strings.Repeat("]", 60)
+	allocs := testing.AllocsPerRun(20, func() {
+		_ = DecodeExtensible([]byte(body), &dst)
+	})
+	if allocs > 64 {
+		t.Errorf("rejecting a trailing value allocated %.0f objects; it was decoded before rejection", allocs)
+	}
+	// Whitespace around the single value is not a second value.
+	if err := DecodeExtensible([]byte(" {\t\"name\":\"sample\"}\r\n"), &dst); err != nil || dst.Name != "sample" {
+		t.Fatalf("surrounding whitespace was refused: name=%q, err=%v", dst.Name, err)
+	}
+}

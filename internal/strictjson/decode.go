@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
 	"strconv"
 	"strings"
 	"unicode"
@@ -38,8 +37,10 @@ func decode(data []byte, dst any, allowUnknown bool) error {
 	if err := dec.Decode(dst); err != nil {
 		return err
 	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
+	// Reject a second value from the bytes that remain. Decoding it into a
+	// generic value would allocate for every container in an untrusted tail.
+	rest := data[dec.InputOffset():]
+	if len(bytes.TrimSpace(rest)) != 0 {
 		return fmt.Errorf("expected exactly one JSON value")
 	}
 	return nil
