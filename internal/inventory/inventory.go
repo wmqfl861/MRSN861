@@ -94,6 +94,7 @@ type Inventory struct {
 	auth     map[string]map[string]bool
 	sets     map[string]DestinationSet
 	setIDs   []string
+	version  string
 	view     policy.Inventory
 }
 
@@ -288,6 +289,25 @@ func New(f File, reg *regions.Registry) (*Inventory, error) {
 		EgressAuthorizations:   grants,
 		GatewayDestinationSets: gatewaySets,
 	}
+	// The version is computed from everything the inventory states. The compiler's view alone
+	// does not carry the constraints of a gateway or the roles of a device.
+	constraints := make(map[string]Egress, len(inv.gateways))
+	roles := make(map[string][]string, len(inv.devices))
+	for id, d := range inv.devices {
+		roles[id] = slices.Clone(d.Roles)
+		if d.Egress != nil {
+			constraints[id] = *cloneEgress(d.Egress)
+		}
+	}
+	setVersions := make(map[string]int, len(inv.sets))
+	for id, set := range inv.sets {
+		setVersions[id] = set.Version
+	}
+	version, err := contentVersion(&inv.view, constraints, roles, setVersions)
+	if err != nil {
+		return nil, err
+	}
+	inv.version, inv.view.Version = version, version
 	return inv, nil
 }
 
@@ -345,10 +365,21 @@ func (i *Inventory) DestinationSets() []DestinationSet {
 // destination sets. Each call returns a new copy.
 func (i *Inventory) PolicyInventory() *policy.Inventory { return i.view.Clone() }
 
+// Version identifies the content of the inventory. Two inventories with the same version state
+// the same, whatever the spelling of their files; anything they state changes it. A compiled
+// policy keeps the version of the inventory it was compiled against, and Bind refuses to bind a
+// policy to an inventory of another version.
+func (i *Inventory) Version() string { return i.version }
+
 func cloneDevice(d Device) Device {
 	d.Groups, d.Roles = slices.Clone(d.Groups), slices.Clone(d.Roles)
-	if d.Egress != nil {
-		d.Egress = &Egress{Enabled: d.Egress.Enabled, SupportsIPv6: d.Egress.SupportsIPv6, DestinationSets: slices.Clone(d.Egress.DestinationSets)}
-	}
+	d.Egress = cloneEgress(d.Egress)
 	return d
+}
+
+func cloneEgress(e *Egress) *Egress {
+	if e == nil {
+		return nil
+	}
+	return &Egress{Enabled: e.Enabled, SupportsIPv6: e.SupportsIPv6, DestinationSets: slices.Clone(e.DestinationSets)}
 }

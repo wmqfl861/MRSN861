@@ -9,7 +9,7 @@ Select an already-authorized egress candidate from supplied health measurements.
 - AUTOMATIC: lowest measured latency among eligible candidates.
 - POLICY: caller supplies candidates filtered by destination policy; same deterministic ranking as AUTOMATIC.
 
-A policy action is used as a FIXED selection. The primary and the optional backup of an egress action are the configured gateways, in that order: `Inventory.SelectionRequest` builds the request this way and is the only place where an action becomes one. POLICY mode is for a caller that narrows candidates to the gateways that accept a destination set, without a rule that names a primary and a backup.
+A policy action is used as a FIXED selection. The primary and the optional backup of an egress action are the configured gateways, in that order. `Inventory.Bind` joins a compiled policy to the inventory it was compiled against, and `Binding.Request` evaluates the policy for a device and builds the request this way; it is the only place where an action becomes one. POLICY mode is for a caller that narrows candidates to the gateways that accept a destination set, without a rule that names a primary and a backup.
 
 `Candidates` must contain every configured gateway in its current state, even if ineligible. `Candidate.ID`, `SourceDevice`, `PrimaryGateway`, `BackupGateways` and `CurrentGateway` use the same canonical identifiers and are compared exactly. `Decision.Considered` counts eligible candidates, restricted to the configured primary/backup list in FIXED.
 

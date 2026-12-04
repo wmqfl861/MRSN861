@@ -20,10 +20,12 @@ type egressUse struct {
 // the primary and for the backup alike. A rule is usable when at least one device of its scope
 // is granted the gateway. The devices that are not granted cannot select that gateway.
 //
-// The gateways of the rule are not such devices. A gateway never uses itself, and a rule with a
-// backup is used in FIXED mode, where the egress selector refuses a source that is one of the
-// configured gateways. Counting them would let a backup that only the primary gateway is granted
-// pass validation, although nobody could use that backup path.
+// The gateways of the rule are not such devices. A policy action is used as a FIXED selection
+// (a Binding in the inventory package builds the request), and a FIXED request that reaches the
+// selection of a gateway, which is an IPv4 request or an IPv6 one in TUNNEL mode, is refused when
+// its source is one of the configured gateways. A gateway never uses itself in any mode. Counting
+// them would let a backup that only the primary gateway is granted pass validation, although
+// nobody could use that backup path.
 func checkEgressUses(uses []egressUse, inv *Inventory) error {
 	for _, u := range uses {
 		sources := slices.DeleteFunc(inv.devicesInScope(u.scope), func(id string) bool {
