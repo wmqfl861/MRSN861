@@ -21,7 +21,7 @@ func (c *Compiled) normalizeDestination(d Destination) (Destination, netip.Addr,
 		return d, ip, fmt.Errorf("destination needs a domain or an IP")
 	}
 	if d.Domain != "" {
-		v, err := normalizeDomain(d.Domain)
+		v, err := normalizeHostname(d.Domain, "put the address in destination.ip and leave destination.domain empty")
 		if err != nil {
 			return d, ip, err
 		}

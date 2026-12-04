@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/wmqfl861/MRSN861/internal/policy"
+	"github.com/wmqfl861/MRSN861/internal/strictjson"
 )
 
 const (
@@ -98,6 +99,24 @@ func TestEvalRejectsDestinationWithoutProtocolAndPort(t *testing.T) {
 	want := "evaluation failed: destination needs both protocol and port: this policy has protocol or port predicates\n" + noticeLine + "\n"
 	if code != 2 || stdout != "" || stderr != want {
 		t.Fatalf("want exit 2 and stderr %q, got exit %d, stdout %q, stderr %q", want, code, stdout, stderr)
+	}
+}
+
+func TestEvalValidatesLiteralDestinations(t *testing.T) {
+	policyPath := writeFile(t, "policy.json", `{"version":1,"default":{"kind":"deny"},"rules":[
+	 {"id":"fixture-cidr","effect":"deny","scope":{"kind":"global"},"match":{"kind":"cidr","value":"192.0.2.0/24"}}]}`)
+	contextPath := writeFile(t, "context.json", `{}`)
+	destination := writeFile(t, "destination.json", `{"ip":"192.0.2.7"}`)
+	code, stdout, stderr := cli(t, "eval", policyPath, contextPath, destination)
+	var decision policy.Decision
+	if err := json.Unmarshal([]byte(stdout), &decision); code != 0 || err != nil || decision.Action.Kind != "deny" || !reflect.DeepEqual(decision.RuleIDs, []string{"fixture-cidr"}) {
+		t.Fatalf("want a deny from fixture-cidr, got exit %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+	for _, doc := range []string{`{"domain":"192.0.2.7"}`, `{"domain":"192.0.2.7","ip":"192.0.2.8"}`} {
+		destination := writeFile(t, "destination.json", doc)
+		if code, stdout, stderr := cli(t, "eval", policyPath, contextPath, destination); code != 2 || stdout != "" || !strings.HasPrefix(stderr, "evaluation failed:") {
+			t.Errorf("%s: want exit 2 and no decision, got exit %d, stdout %q, stderr %q", doc, code, stdout, stderr)
+		}
 	}
 }
 
@@ -211,16 +230,17 @@ func TestReviewDuplicateKeyCaseIsRejected(t *testing.T) {
 	}
 }
 
-func TestRejectDuplicateKeys(t *testing.T) {
+func TestStrictJSONRejectsDuplicateKeys(t *testing.T) {
 	rejected := map[string]struct{ doc, wantErr string }{
-		"top level":                 {`{"version":1,"default":{"kind":"deny"},"default":{"kind":"direct"},"rules":[]}`, `duplicate key "default" in $`},
-		"nested in an array entry":  {`{"version":1,"rules":[{"id":"r","effect":"deny","effect":"allow"}]}`, `duplicate key "effect" in $.rules[0]`},
-		"escaped spelling of a key": {`{"a":1,"\u0061":2}`, `duplicate key "a" in $`},
-		"empty key twice":           {`{"":1,"":2}`, `duplicate key "" in $`},
-		"differs only by case":      {`{"effect":"deny","Effect":"allow"}`, `key "Effect" in $ differs only by case from "effect"`},
+		"top level":                 {`{"a":1,"a":1}`, `duplicate key "a" in $`},
+		"nested in an array entry":  {`{"list":[{"name":"x","name":"x"}]}`, `duplicate key "name" in $.list[0]`},
+		"escaped spelling of a key": {`{"a":1,"\u0061":1}`, `duplicate key "a" in $`},
+		"empty key twice":           {`{"":1,"":1}`, `duplicate key "" in $`},
+		"differs only by case":      {`{"name":"x","Name":"x"}`, `key "Name" in $ differs only by case from "name"`},
 	}
 	for name, tc := range rejected {
-		err := rejectDuplicateKeys([]byte(tc.doc))
+		var v any
+		err := strictjson.Decode([]byte(tc.doc), &v)
 		if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 			t.Errorf("%s: want error containing %q, got %v", name, tc.wantErr, err)
 		}
@@ -232,24 +252,16 @@ func TestRejectDuplicateKeys(t *testing.T) {
 		"array of arrays":               `{"a":[[[1],[2]],{"b":[3]}]}`,
 	}
 	for name, doc := range accepted {
-		if err := rejectDuplicateKeys([]byte(doc)); err != nil {
+		var v any
+		if err := strictjson.Decode([]byte(doc), &v); err != nil {
 			t.Errorf("%s: must be accepted: %v", name, err)
 		}
 	}
-	for _, path := range []string{
-		filepath.Join(examples, "policy.json"), filepath.Join(examples, "context.json"), filepath.Join(examples, "destination.json"),
-		filepath.Join(examples, "inventory.json"), regionsFile,
-	} {
-		b, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
+	for _, doc := range []string{`{"a":`, `{} {}`, `{} trailing`} {
+		var v any
+		if err := strictjson.Decode([]byte(doc), &v); err == nil {
+			t.Errorf("want a parse error for %q", doc)
 		}
-		if err := rejectDuplicateKeys(b); err != nil {
-			t.Errorf("%s: %v", path, err)
-		}
-	}
-	if err := rejectDuplicateKeys([]byte(`{"a":`)); err == nil {
-		t.Error("malformed JSON must be reported")
 	}
 }
 
@@ -326,6 +338,9 @@ func TestInventoryAndRegionFilesAreReadStrictly(t *testing.T) {
 		"duplicate key in the region registry": {
 			[]string{"--inventory", filepath.Join(examples, "inventory.json"), "--regions", writeFile(t, "regions.json", `{"version":1,"regions":[],"regions":[]}`)},
 			`duplicate key "regions" in $`},
+		"case-variant key in the region registry": {
+			[]string{"--inventory", filepath.Join(examples, "inventory.json"), "--regions", writeFile(t, "regions.json", `{"version":1,"regions":[{"code":"XX","name":"Example","Name":"Example","country_code":"XX","policy_class":"OVERSEAS"}]}`)},
+			`key "Name" in $.regions[0] differs only by case from "name"`},
 		"missing region registry": {
 			[]string{"--inventory", filepath.Join(examples, "inventory.json"), "--regions", filepath.Join(t.TempDir(), "missing.json")},
 			"read "},

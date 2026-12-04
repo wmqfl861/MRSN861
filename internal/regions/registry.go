@@ -1,12 +1,11 @@
 package regions
 
 import (
-	"bytes"
-	"encoding/json"
 	"fmt"
-	"io"
 	"sort"
 	"strings"
+
+	"github.com/wmqfl861/MRSN861/internal/strictjson"
 )
 
 type PolicyClass string
@@ -38,15 +37,9 @@ type Registry struct {
 }
 
 func Load(data []byte) (*Registry, error) {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
 	var f File
-	if err := dec.Decode(&f); err != nil {
+	if err := strictjson.Decode(data, &f); err != nil {
 		return nil, fmt.Errorf("decode region registry: %w", err)
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		return nil, fmt.Errorf("decode region registry: expected exactly one JSON value")
 	}
 	return New(f)
 }

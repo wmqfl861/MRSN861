@@ -162,6 +162,57 @@ func TestEvaluateIPv4MappedAddressHitsTheSameRulesAsIPv4(t *testing.T) {
 	}
 }
 
+func TestEvaluateRequiresIPFieldForLiterals(t *testing.T) {
+	// Use documentation ranges and a deny default. Assert the matching rule, not just denial.
+	c := mustCompile(t, Policy{Version: 1, Default: Action{Kind: "deny"}, Rules: []Rule{
+		{ID: "deny-v4", Effect: "deny", Scope: Scope{Kind: "global"}, Match: Matcher{Kind: "cidr", Value: "192.0.2.0/24"}},
+		{ID: "deny-v6", Effect: "deny", Scope: Scope{Kind: "global"}, Match: Matcher{Kind: "cidr", Value: "2001:db8::/32"}},
+	}})
+	for _, tc := range []struct{ literal, rule string }{
+		{"192.0.2.7", "deny-v4"},
+		{"::ffff:192.0.2.7", "deny-v4"},
+		{"2001:db8::7", "deny-v6"},
+	} {
+		t.Run(tc.literal, func(t *testing.T) {
+			got, err := c.Evaluate(Context{}, Destination{IP: tc.literal})
+			if err != nil || got.Action.Kind != "deny" || len(got.RuleIDs) != 1 || got.RuleIDs[0] != tc.rule {
+				t.Errorf("IP: want deny from %q, got %+v (err=%v)", tc.rule, got, err)
+			}
+			if got, err := c.Evaluate(Context{}, Destination{Domain: tc.literal}); err == nil || got.Action.Kind != "" {
+				t.Errorf("Domain: want input error and no decision, got %+v (err=%v)", got, err)
+			}
+		})
+	}
+	got, err := c.Evaluate(Context{}, Destination{Domain: "fixture.test", IP: "192.0.2.7"})
+	if err != nil || got.Action.Kind != "deny" || len(got.RuleIDs) != 1 || got.RuleIDs[0] != "deny-v4" {
+		t.Errorf("DNS name with IP: want deny from deny-v4, got %+v (err=%v)", got, err)
+	}
+}
+
+func TestEvaluateRejectsInvalidDestinationLiterals(t *testing.T) {
+	// Input validation must fail without producing a decision, even when there are no rules.
+	c := mustCompile(t, Policy{Version: 1, Default: Action{Kind: "deny"}})
+	for _, tc := range []struct {
+		name string
+		dest Destination
+	}{
+		{"two different IPv4 addresses", Destination{Domain: "192.0.2.7.", IP: "192.0.2.8"}},
+		{"two different IPv6 addresses", Destination{Domain: "2001:db8::7", IP: "2001:db8::8"}},
+		{"different address families", Destination{Domain: "192.0.2.7", IP: "2001:db8::7"}},
+		{"zoned address in Domain", Destination{Domain: "2001:db8::7%fixture", IP: "2001:db8::7"}},
+		{"same address in both fields", Destination{Domain: "192.0.2.7", IP: "::ffff:192.0.2.7"}},
+		{"IPv4 with a DNS trailing dot", Destination{Domain: " 192.0.2.7. "}},
+		{"noncanonical dotted quad in Domain", Destination{Domain: "192.0.2.007"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := c.Evaluate(Context{}, tc.dest)
+			if err == nil || got.Action.Kind != "" {
+				t.Errorf("want input error and no decision, got %+v (err=%v)", got, err)
+			}
+		})
+	}
+}
+
 // The mirror image of CR-02: a rule written with an IPv4-mapped prefix must select the same
 // destinations as its IPv4 spelling, otherwise it would be a deny rule that never matches.
 func TestCompileUnmapsIPv4MappedCIDRRules(t *testing.T) {

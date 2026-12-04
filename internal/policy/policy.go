@@ -42,6 +42,8 @@ type Context struct {
 	Region   string   `json:"region"`
 	Groups   []string `json:"groups,omitempty"`
 }
+
+// Destination can carry a DNS name, an IP literal, or both. IP literals belong only in IP.
 type Destination struct {
 	Domain   string `json:"domain,omitempty"`
 	IP       string `json:"ip,omitempty"`
@@ -237,23 +239,55 @@ func scopeRank(s Scope) (int, error) {
 		return 0, fmt.Errorf("invalid scope %q", s.Kind)
 	}
 }
-func normalizeDomain(v string) (string, error) {
-	v = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(v)), ".")
+func normalizeDomain(v string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(v)), ".")
+}
+
+func validateDNSLabels(v string) error {
 	if v == "" || len(v) > 253 || strings.ContainsAny(v, " /:\t\n") {
-		return "", fmt.Errorf("invalid domain %q", v)
+		return fmt.Errorf("invalid domain %q", v)
 	}
 	for _, label := range strings.Split(v, ".") {
 		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-			return "", fmt.Errorf("invalid DNS label in %q", v)
+			return fmt.Errorf("invalid DNS label in %q", v)
 		}
 		for _, ch := range label {
 			if !(ch >= 'a' && ch <= 'z') && !(ch >= '0' && ch <= '9') && ch != '-' {
-				return "", fmt.Errorf("domain %q must use ASCII labels (IDNs as punycode)", v)
+				return fmt.Errorf("domain %q must use ASCII labels (IDNs as punycode)", v)
 			}
 		}
 	}
-	return v, nil
+	return nil
 }
+
+// A complete DNS name cannot be an IP literal. A suffix is only a fragment, so it
+// uses DNS label validation without the literal check.
+func normalizeHostname(v, ipHint string) (string, error) {
+	v = normalizeDomain(v)
+	if looksLikeIPLiteral(v) {
+		return "", fmt.Errorf("IP-like value %q is not a DNS name: %s", v, ipHint)
+	}
+	return v, validateDNSLabels(v)
+}
+
+// looksLikeIPLiteral also recognizes all-decimal dotted quads that the strict IP
+// parser rejects. They must not be interpreted as DNS names instead.
+func looksLikeIPLiteral(v string) bool {
+	if _, err := netip.ParseAddr(v); err == nil {
+		return true
+	}
+	parts := strings.SplitN(v, ".", 5)
+	if len(parts) != 4 {
+		return false
+	}
+	for _, part := range parts {
+		if part == "" || strings.Trim(part, "0123456789") != "" {
+			return false
+		}
+	}
+	return true
+}
+
 func compileMatcher(m *Matcher) (int, netip.Prefix, error) {
 	switch m.Kind {
 	case "any":
@@ -262,16 +296,15 @@ func compileMatcher(m *Matcher) (int, netip.Prefix, error) {
 		}
 		return 0, netip.Prefix{}, nil
 	case "domain_exact":
-		v, e := normalizeDomain(m.Value)
+		v, e := normalizeHostname(m.Value, "use a CIDR matcher for IP addresses")
 		if e != nil {
 			return 0, netip.Prefix{}, e
 		}
 		m.Value = v
 		return 10000 + len(v), netip.Prefix{}, nil
 	case "domain_suffix":
-		v := strings.TrimPrefix(m.Value, "*.")
-		v, e := normalizeDomain(v)
-		if e != nil {
+		v := normalizeDomain(strings.TrimPrefix(m.Value, "*."))
+		if e := validateDNSLabels(v); e != nil {
 			return 0, netip.Prefix{}, e
 		}
 		// A suffix of one label, such as *.com, covers a whole top-level domain.

@@ -1,17 +1,16 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
-	"strings"
 
 	"github.com/wmqfl861/MRSN861/internal/policy"
 	"github.com/wmqfl861/MRSN861/internal/regions"
+	"github.com/wmqfl861/MRSN861/internal/strictjson"
 )
 
 const usage = `usage: mrsn-policy-check validate [--inventory inventory.json --regions regions.json] <policy.json>
@@ -41,72 +40,13 @@ func fail(stderr io.Writer, format string, args ...any) int {
 	return 2
 }
 
-// rejectDuplicateKeys fails on the first repeated key of any object. encoding/json keeps the last
-// value silently, so "effect":"deny","effect":"allow" would otherwise read as allow.
-func rejectDuplicateKeys(data []byte) error {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	var walk func(path string) error
-	walk = func(path string) error {
-		tok, err := dec.Token()
-		if err != nil {
-			return err
-		}
-		delim, ok := tok.(json.Delim)
-		if !ok {
-			return nil
-		}
-		switch delim {
-		case '{':
-			var keys []string
-			for dec.More() {
-				tok, err := dec.Token()
-				if err != nil {
-					return err
-				}
-				key := tok.(string)
-				for _, prior := range keys {
-					if prior == key {
-						return fmt.Errorf("duplicate key %q in %s", key, path)
-					}
-					// Field names are matched case-insensitively: "Effect" overwrites "effect" just the same.
-					if strings.EqualFold(prior, key) {
-						return fmt.Errorf("key %q in %s differs only by case from %q", key, path, prior)
-					}
-				}
-				keys = append(keys, key)
-				if err := walk(path + "." + key); err != nil {
-					return err
-				}
-			}
-		case '[':
-			for i := 0; dec.More(); i++ {
-				if err := walk(fmt.Sprintf("%s[%d]", path, i)); err != nil {
-					return err
-				}
-			}
-		}
-		_, err = dec.Token() // the closing brace or bracket
-		return err
-	}
-	return walk("$")
-}
-
 func readJSON(path string, v any) error {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("read %s: %w", path, err)
 	}
-	if err := rejectDuplicateKeys(b); err != nil {
+	if err := strictjson.Decode(b, v); err != nil {
 		return fmt.Errorf("parse %s: %w", path, err)
-	}
-	dec := json.NewDecoder(bytes.NewReader(b))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(v); err != nil {
-		return fmt.Errorf("parse %s: %w", path, err)
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		return fmt.Errorf("parse %s: expected exactly one JSON value", path)
 	}
 	return nil
 }
@@ -134,9 +74,6 @@ func loadInventory(inventoryPath, regionsPath string) (*policy.Inventory, error)
 	b, err := os.ReadFile(regionsPath)
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", regionsPath, err)
-	}
-	if err := rejectDuplicateKeys(b); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", regionsPath, err)
 	}
 	registry, err := regions.Load(b)
 	if err != nil {

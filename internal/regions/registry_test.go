@@ -43,6 +43,14 @@ func TestLoadAndResolveInitialRegions(t *testing.T) {
 // CN-MAINLAND and HK are the region IDs the examples scope their rules and context to.
 func TestShippedRegistryResolvesExampleRegionIDs(t *testing.T) {
 	r := loadShipped(t)
+	listed := r.List()
+	listedCodes := make(map[string]bool, len(listed))
+	for i, region := range listed {
+		if i > 0 && listed[i-1].Code >= region.Code {
+			t.Fatalf("List() is not sorted by unique code: %q before %q", listed[i-1].Code, region.Code)
+		}
+		listedCodes[region.Code] = true
+	}
 	for _, tc := range []struct {
 		code, name, country string
 		class               PolicyClass
@@ -53,15 +61,15 @@ func TestShippedRegistryResolvesExampleRegionIDs(t *testing.T) {
 		{"MY", "Malaysia", "MY", ClassOverseas, []string{"马来西亚"}},
 		{"US", "United States", "US", ClassOverseas, []string{"USA", "美国"}},
 	} {
+		if !listedCodes[tc.code] {
+			t.Errorf("List() is missing required code %q", tc.code)
+		}
 		for _, key := range append([]string{tc.code, tc.name}, tc.keys...) {
 			got, ok := r.Resolve(key)
 			if !ok || got.Code != tc.code || got.CountryCode != tc.country || got.PolicyClass != tc.class {
 				t.Errorf("Resolve(%q) -> %+v, %v", key, got, ok)
 			}
 		}
-	}
-	if got := r.List(); len(got) != 4 || got[0].Code != "CN-MAINLAND" || got[3].Code != "US" {
-		t.Fatalf("List() = %+v", got)
 	}
 }
 
@@ -93,6 +101,26 @@ func TestRejectUnknownFields(t *testing.T) {
 	_, err := Load([]byte(`{"version":1,"unexpected":true,"regions":[{"code":"US","name":"USA","country_code":"US","policy_class":"OVERSEAS"}]}`))
 	if err == nil {
 		t.Fatal("expected unknown JSON field rejected")
+	}
+}
+
+func TestLoadRejectsDuplicateKeys(t *testing.T) {
+	const fields = `"code":"XX","name":"Example","country_code":"XX","policy_class":"OVERSEAS"`
+	for _, tc := range []struct {
+		name string
+		json string
+	}{
+		{"top-level duplicate", `{"version":1,"version":1,"regions":[{` + fields + `}]}`},
+		{"top-level case variant", `{"version":1,"Version":1,"regions":[{` + fields + `}]}`},
+		{"nested duplicate", `{"version":1,"regions":[{` + fields + `,"name":"Example"}]}`},
+		{"nested case variant", `{"version":1,"regions":[{` + fields + `,"Name":"Example"}]}`},
+		{"nested escaped duplicate", `{"version":1,"regions":[{` + fields + `,"\u006eame":"Example"}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if r, err := Load([]byte(tc.json)); err == nil || r != nil {
+				t.Errorf("want a load error and no registry, got registry %v (err=%v)", r, err)
+			}
+		})
 	}
 }
 
@@ -141,19 +169,24 @@ func TestNewDoesNotRetainCallerAliasSlice(t *testing.T) {
 }
 
 func TestReturnedRegionsAreCopies(t *testing.T) {
-	r := loadShipped(t)
-	got, ok := r.Resolve("US")
+	r, err := New(File{Version: 1, Regions: []Region{
+		{Code: "XX", Name: "Example", CountryCode: "XX", PolicyClass: ClassOverseas, Aliases: []string{"fixture"}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := r.Resolve("XX")
 	if !ok {
-		t.Fatal("US does not resolve")
+		t.Fatal("XX does not resolve")
 	}
 	got.Code, got.Aliases[0] = "changed", "changed"
-	listed := r.List()
-	listed[0].Code, listed[3].Aliases[0] = "changed", "changed"
-	if again, _ := r.Resolve("US"); again.Code != "US" || again.Aliases[0] != "USA" {
+	if again, _ := r.Resolve("XX"); again.Code != "XX" || again.Aliases[0] != "fixture" {
 		t.Fatalf("Resolve result shares state with the registry: %+v", again)
 	}
-	if first, last := r.List()[0], r.List()[3]; first.Code != "CN-MAINLAND" || last.Aliases[0] != "USA" {
-		t.Fatalf("List result shares state with the registry: %+v, %+v", first, last)
+	listed := r.List()
+	listed[0].Code, listed[0].Aliases[0] = "changed", "changed"
+	if again := r.List()[0]; again.Code != "XX" || again.Aliases[0] != "fixture" {
+		t.Fatalf("List result shares state with the registry: %+v", again)
 	}
 }
 

@@ -108,6 +108,17 @@ func TestEvaluateReportsConflictBetweenGroups(t *testing.T) {
 	}
 }
 
+func TestCompileRejectsAddressLiteralsInExactDomainRules(t *testing.T) {
+	for _, value := range []string{"192.0.2.7", " 192.0.2.7. ", "192.0.2.007", "2001:db8::7", "::ffff:192.0.2.7"} {
+		_, err := Compile(Policy{Version: 1, Default: Action{Kind: "deny"}, Rules: []Rule{
+			{ID: "fixture", Effect: "deny", Scope: Scope{Kind: "global"}, Match: Matcher{Kind: "domain_exact", Value: value}},
+		}})
+		if err == nil || !strings.Contains(err.Error(), "use a CIDR matcher") {
+			t.Errorf("exact domain %q: want an error directing the caller to CIDR, got %v", value, err)
+		}
+	}
+}
+
 func TestCompileRejectsSuffixWithASingleLabel(t *testing.T) {
 	for _, value := range []string{"*.com", "com", "*.cn", "*.internal", "*.COM."} {
 		_, err := Compile(Policy{Version: 1, Default: Action{Kind: "deny"}, ApprovedGateways: []string{"us"}, Rules: []Rule{
