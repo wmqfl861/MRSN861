@@ -1,12 +1,14 @@
 package netbird
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -62,12 +64,14 @@ func TestCreateSetupKeyIsOneOffAndSingleUse(t *testing.T) {
 			t.Errorf("unexpected request body %+v", body)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id":"123","name":"approved-cn-01","key":"one-time-key","type":"one-off","valid":true}`))
+		created := keyFixture("123", body.Name, body.AutoGroups)
+		created["key"] = fakePlainKey
+		_ = json.NewEncoder(w).Encode(created)
 	}))
 	defer srv.Close()
 	c, _ := NewClient(Config{BaseURL: srv.URL, APIToken: "x", HTTPClient: srv.Client()})
 	key, err := c.CreateOneOffSetupKey(context.Background(), "approved-cn-01", 86400, []string{"grp-1"})
-	if err != nil || key.ID != "123" || key.Key != "one-time-key" {
+	if err != nil || key.ID != "123" || key.Key != fakePlainKey {
 		t.Fatalf("%+v %v", setupKeyFields(key), err)
 	}
 }
@@ -92,6 +96,73 @@ func TestCrossOriginRedirectRejected(t *testing.T) {
 	c, _ := NewClient(Config{BaseURL: source.URL, APIToken: "secret", HTTPClient: source.Client()})
 	if _, err := c.ListPeers(context.Background()); err == nil || !strings.Contains(err.Error(), "cross-origin redirect") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestMutationsDoNotFollowSameOriginRedirects(t *testing.T) {
+	for _, status := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			for _, mutate := range []struct {
+				method string
+				call   func(*Client) error
+			}{
+				{http.MethodDelete, func(c *Client) error { return c.DeletePeer(context.Background(), "peer-1") }},
+				{http.MethodPost, func(c *Client) error {
+					_, err := c.CreateGroup(context.Background(), CreateGroupRequest{Name: "group-1"})
+					return err
+				}},
+			} {
+				t.Run(mutate.method, func(t *testing.T) {
+					var redirected atomic.Bool
+					srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						switch {
+						case r.URL.Path == "/login":
+							redirected.Store(true)
+							_, _ = io.WriteString(w, `{}`)
+						case r.Method == http.MethodGet:
+							_, _ = io.WriteString(w, `{"id":"peer-1"}`)
+						default:
+							http.Redirect(w, r, "/login", status)
+						}
+					}))
+					defer srv.Close()
+					c, err := NewClient(Config{BaseURL: srv.URL, APIToken: "fixture-token", HTTPClient: srv.Client()})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err = mutate.call(c); err == nil || !strings.Contains(err.Error(), "HTTP "+strconv.Itoa(status)) || redirected.Load() {
+						t.Errorf("mutation result=%v, redirect followed=%v", err, redirected.Load())
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestDeleteVerificationDoesNotFollowRedirectToNotFound(t *testing.T) {
+	var redirected atomic.Bool
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/peers/peer-1":
+			_, _ = io.WriteString(w, `{}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/peers/peer-1":
+			http.Redirect(w, r, "/other", http.StatusFound)
+		case r.Method == http.MethodGet && r.URL.Path == "/other":
+			redirected.Store(true)
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"message":"peer not found: peer-1","code":404}`)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	c, err := NewClient(Config{BaseURL: srv.URL, APIToken: "fixture-token", HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = c.DeletePeer(context.Background(), "peer-1")
+	if !errors.Is(err, ErrDeleteUnconfirmed) || !strings.Contains(err.Error(), "HTTP 302") || redirected.Load() {
+		t.Fatalf("delete result %v, verification followed redirect=%t", err, redirected.Load())
 	}
 }
 
@@ -138,6 +209,11 @@ func TestDeletePeerSendsIDAsPlainPathSegment(t *testing.T) {
 		t.Run(id, func(t *testing.T) {
 			var path, escaped string
 			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = fmt.Fprintf(w, `{"code":404,"message":"peer not found: %s"}`, strings.ToLower(id))
+					return
+				}
 				path, escaped = r.URL.Path, r.URL.EscapedPath()
 				_, _ = w.Write([]byte(`{}`))
 			}))
@@ -209,7 +285,7 @@ func TestConfigFormattingRedactsToken(t *testing.T) {
 
 	// Credentials in a base URL are rejected by NewClient; they do not belong in a log either.
 	for _, tc := range []struct{ raw, want string }{
-		{"https://admin:hunter2@netbird.example.test", "netbird.Config(BaseURL=https://netbird.example.test APIToken=redacted HTTPClient=true MaxResponseBytes=0)"},
+		{"https://admin:hunter2@netbird.example.test/hunter2?q=hunter2#hunter2", "netbird.Config(BaseURL=https://netbird.example.test APIToken=redacted HTTPClient=true MaxResponseBytes=0)"},
 		{"https://admin:hunter2@netbird.example.test\n", "netbird.Config(BaseURL=<invalid> APIToken=redacted HTTPClient=true MaxResponseBytes=0)"},
 	} {
 		cfg.BaseURL = tc.raw
@@ -222,6 +298,29 @@ func TestConfigFormattingRedactsToken(t *testing.T) {
 	}
 }
 
+func TestCredentialTypesHaveSafeStructuredLogValues(t *testing.T) {
+	const (
+		token  = "nbp_STRUCTURED_LOG_SENTINEL"
+		secret = "setup-key-sentinel"
+	)
+	cfg := Config{BaseURL: "https://example.test/url-path-sentinel?q=url-query-sentinel#url-fragment-sentinel", APIToken: token, HTTPClient: &http.Client{}}
+	key := SetupKey{ID: "key-1", Name: secret, Key: secret, State: secret}
+	var output bytes.Buffer
+	slog.New(slog.NewJSONHandler(&output, nil)).Info("fixture", "config", cfg, "setupKey", &key)
+	for _, text := range []string{token, secret, "url-path-sentinel", "url-query-sentinel", "url-fragment-sentinel"} {
+		if strings.Contains(output.String(), text) {
+			t.Errorf("structured log contains %q: %s", text, &output)
+		}
+	}
+	if !strings.Contains(output.String(), "https://example.test") {
+		t.Errorf("structured log lacks the origin: %s", &output)
+	}
+	configJSON, err := json.Marshal(struct{ Config Config }{cfg})
+	if err != nil || strings.Contains(string(configJSON), token) || strings.Contains(string(configJSON), "url-path-sentinel") || strings.Contains(string(configJSON), "url-query-sentinel") || strings.Contains(string(configJSON), "url-fragment-sentinel") {
+		t.Errorf("config JSON = %s, %v", configJSON, err)
+	}
+}
+
 func TestSetupKeyFormattingRedactsPlainKey(t *testing.T) {
 	const plainKey = "A616097E-FCF0-48FA-9354-CA4A61142761"
 	key := SetupKey{ID: "chacbco6lnnbn6cg5s95", Name: "mrsn-enroll-req-7f3a", Key: plainKey, Type: "one-off", Valid: true, State: "valid"}
@@ -231,7 +330,7 @@ func TestSetupKeyFormattingRedactsPlainKey(t *testing.T) {
 			t.Errorf("%T shows the plain key with %v", operand, leaking)
 		}
 	}
-	want := `netbird.SetupKey(id=chacbco6lnnbn6cg5s95 name="mrsn-enroll-req-7f3a" type=one-off state=valid)`
+	want := `netbird.SetupKey(redacted)`
 	for _, format := range []string{"%v", "%+v", "%#v", "%s"} {
 		if got := fmt.Sprintf(format, key); got != want {
 			t.Errorf("%s: got %q", format, got)
@@ -270,20 +369,22 @@ func TestNewClientTrimsToken(t *testing.T) {
 }
 
 func TestInjectedHTTPClientGetsDefaultTimeout(t *testing.T) {
-	injected := &http.Client{}
-	c, err := NewClient(Config{BaseURL: "https://netbird.example.test", APIToken: "x", HTTPClient: injected})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if c.http.Timeout != 15*time.Second {
-		t.Errorf("timeout = %s, want 15s", c.http.Timeout)
-	}
-	if injected.Timeout != 0 || injected.CheckRedirect != nil {
-		t.Errorf("the caller's client was modified: %+v", injected)
+	for _, timeout := range []time.Duration{0, -time.Second} {
+		injected := &http.Client{Timeout: timeout}
+		c, err := NewClient(Config{BaseURL: "https://netbird.example.test", APIToken: "x", HTTPClient: injected})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.http.Timeout != 15*time.Second {
+			t.Errorf("timeout = %s, want 15s", c.http.Timeout)
+		}
+		if injected.Timeout != timeout || injected.CheckRedirect != nil {
+			t.Errorf("the caller's client was modified: %+v", injected)
+		}
 	}
 
 	slow := &http.Client{Timeout: 40 * time.Second}
-	c, err = NewClient(Config{BaseURL: "https://netbird.example.test", APIToken: "x", HTTPClient: slow})
+	c, err := NewClient(Config{BaseURL: "https://netbird.example.test", APIToken: "x", HTTPClient: slow})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -300,15 +401,40 @@ func TestInjectedHTTPClientGetsDefaultTimeout(t *testing.T) {
 	}
 }
 
-func TestResponseBodyCloseErrorIsJoinedWithCallError(t *testing.T) {
+func TestResponseBodyDiagnosticsDoNotExposeCloseErrorText(t *testing.T) {
 	c, _ := NewClient(Config{BaseURL: "https://netbird.example.test", APIToken: "x", HTTPClient: &http.Client{
 		Transport: roundTripper{roundTrip: func(r *http.Request) (*http.Response, error) {
-			return &http.Response{StatusCode: http.StatusBadGateway, Body: closeErrorBody{strings.NewReader(`upstream`)}, Header: http.Header{}}, nil
+			return &http.Response{StatusCode: http.StatusBadGateway, Body: closeErrorBody{strings.NewReader(`upstream-body-sentinel`)}, Header: http.Header{}}, nil
 		}},
 	}})
-	err := c.DeletePeer(context.Background(), "chacbco6lnnbn6cg5s90")
-	if err == nil || !strings.Contains(err.Error(), "HTTP 502") || !errors.Is(err, errCloseFailed) {
-		t.Fatalf("expected the call error and the close error, got %v", err)
+	_, err := c.ListPeers(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "HTTP 502") || strings.Contains(err.Error(), errCloseFailed.Error()) || strings.Contains(err.Error(), "upstream-body-sentinel") {
+		t.Fatalf("expected only safe status and operation diagnostics, got %v", err)
+	}
+}
+
+func TestRequestDiagnosticsDoNotExposeTransportOrDecodeErrors(t *testing.T) {
+	const sentinel = "private-metadata-sentinel"
+	for _, tc := range []struct {
+		name, want string
+		response   *http.Response
+		err        error
+	}{
+		{name: "transport", want: "request failed", err: errors.New(sentinel)},
+		{name: "decode", want: "invalid JSON", response: &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`[{"id":"fixture","last_seen":"` + sentinel + `"}]`))}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := NewClient(Config{BaseURL: "https://netbird.example.test/" + sentinel, APIToken: "fixture-token", HTTPClient: &http.Client{
+				Transport: roundTripper{roundTrip: func(*http.Request) (*http.Response, error) { return tc.response, tc.err }},
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = c.ListPeers(context.Background())
+			if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), sentinel) {
+				t.Fatalf("expected a sanitized %s error, got %v", tc.name, err)
+			}
+		})
 	}
 }
 

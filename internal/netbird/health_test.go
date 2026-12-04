@@ -142,15 +142,14 @@ func TestCheckHealthDetectsDefaultPolicyAndAllGroupReferences(t *testing.T) {
 		withSecondAll       bool
 		wantDefault         CheckStatus
 		wantAllUnreferenced CheckStatus
-		detailMustMention   string
 	}{
 		{
 			name: "stock Default policy", policies: `[` + policyBody(defaultPolicyID, "Default", true, "Default", true, allGroupID, allGroupID) + `]`,
-			wantDefault: CheckFail, wantAllUnreferenced: CheckFail, detailMustMention: defaultPolicyID,
+			wantDefault: CheckFail, wantAllUnreferenced: CheckFail,
 		},
 		{
 			name: "Default policy switched off", policies: `[` + policyBody(defaultPolicyID, "Default", false, "Default", true, allGroupID, allGroupID) + `]`,
-			wantDefault: CheckFail, wantAllUnreferenced: CheckFail, detailMustMention: "enabled=false",
+			wantDefault: CheckFail, wantAllUnreferenced: CheckFail,
 		},
 		{
 			name: "Default rule switched off", policies: `[` + policyBody(defaultPolicyID, "Default", true, "Default", false, allGroupID, allGroupID) + `]`,
@@ -158,7 +157,7 @@ func TestCheckHealthDetectsDefaultPolicyAndAllGroupReferences(t *testing.T) {
 		},
 		{
 			name: "renamed, still All to All", policies: `[` + policyBody("chacbco6lnnbn6cg5sd0", "legacy", true, "legacy", true, allGroupID, allGroupID) + `]`,
-			wantDefault: CheckPass, wantAllUnreferenced: CheckFail, detailMustMention: "legacy",
+			wantDefault: CheckPass, wantAllUnreferenced: CheckFail,
 		},
 		{
 			name: "All as source only", policies: `[` + policyBody("chacbco6lnnbn6cg5sd1", "admins-in", true, "r", true, allGroupID, adminsGroupID) + `]`,
@@ -194,11 +193,6 @@ func TestCheckHealthDetectsDefaultPolicyAndAllGroupReferences(t *testing.T) {
 			if report.OK != (tc.wantDefault == CheckPass && tc.wantAllUnreferenced == CheckPass) {
 				t.Errorf("ok=%v, checks %+v", report.OK, report.Checks)
 			}
-			for _, check := range []Check{defaultCheck, allCheck} {
-				if tc.detailMustMention != "" && check.Status == CheckFail && !strings.Contains(check.Detail, tc.detailMustMention) {
-					t.Errorf("detail should mention %q: %+v", tc.detailMustMention, check)
-				}
-			}
 		})
 	}
 }
@@ -212,10 +206,8 @@ func TestCheckHealthDetectsSetupKeys(t *testing.T) {
 	if check.Status != CheckFail || report.OK {
 		t.Fatalf("got %+v ok=%v", check, report.OK)
 	}
-	for _, want := range []string{"2 setup keys", "chacbco6lnnbn6cg5s97", "Default key", "reusable", "valid", "chacbco6lnnbn6cg5s98", "overused"} {
-		if !strings.Contains(check.Detail, want) {
-			t.Errorf("detail should mention %q so the key can be found and removed: %s", want, check.Detail)
-		}
+	if !strings.Contains(check.Detail, "2 setup keys") {
+		t.Errorf("report should count the leftover keys: %s", check.Detail)
 	}
 	// Masked or not, no key material belongs in a report.
 	encoded, _ := json.Marshal(report)
@@ -226,20 +218,20 @@ func TestCheckHealthDetectsSetupKeys(t *testing.T) {
 	}
 }
 
-func TestCheckHealthTruncatesLongFailureDetails(t *testing.T) {
-	var keys []string
-	for i := 0; i < 8; i++ {
-		keys = append(keys, fmt.Sprintf(`{"id":"chacbco6lnnbn6cg5s%02d","key":"A6160****","name":"k%d","type":"one-off","expires":"0001-01-01T00:00:00Z","valid":true,"revoked":false,"state":"valid"}`, i, i))
-	}
+func TestCheckHealthDoesNotEchoResponseMetadata(t *testing.T) {
+	const sentinel = "private-metadata-sentinel"
 	replies := hardenedReplies()
-	replies["GET /api/setup-keys"] = replayReply{body: `[` + strings.Join(keys, ",") + `]`}
+	replies["GET /api/instance/version"] = replayReply{body: `{"management_current_version":"` + sentinel + `"}`}
+	replies["GET /api/policies"] = replayReply{body: `[` + policyBody(sentinel, "Default", true, sentinel, true, allGroupID, allGroupID) + `]`}
+	replies["GET /api/setup-keys"] = replayReply{body: strings.ReplaceAll(recordedSetupKeys, "Default key", sentinel)}
 	c, _ := newReplayClient(t, replies)
-	check := checkNamed(t, c.CheckHealth(context.Background()), "no_setup_keys")
-	if !strings.Contains(check.Detail, "8 setup keys") || !strings.Contains(check.Detail, "3 more") {
-		t.Errorf("got %q", check.Detail)
+	report := c.CheckHealth(context.Background())
+	encoded, err := json.Marshal(report)
+	if err != nil || strings.Contains(string(encoded), sentinel) {
+		t.Fatalf("unsafe report: %s, %v", encoded, err)
 	}
-	if strings.Contains(check.Detail, "chacbco6lnnbn6cg5s05") {
-		t.Errorf("only the first keys should be listed: %q", check.Detail)
+	if report.OK || checkNamed(t, report, "no_default_policy").Status != CheckFail || checkNamed(t, report, "no_setup_keys").Status != CheckFail {
+		t.Errorf("redaction must not hide actual failed checks: %s", encoded)
 	}
 }
 
@@ -289,6 +281,97 @@ func TestCheckHealthReportsWhatItCannotVerify(t *testing.T) {
 				t.Errorf("an unverified property must keep the report from passing: %+v", report.Checks)
 			}
 		})
+	}
+}
+
+func TestCheckHealthRequiresUsableCollections(t *testing.T) {
+	for _, collection := range []struct {
+		path    string
+		checks  []string
+		invalid []replayReply
+	}{
+		{"/api/groups", []string{"all_group_unreferenced"}, []replayReply{
+			{body: `[null]`}, {body: `[{"name":"All"}]`}, {body: `[{"id":"group-1"}]`},
+			{body: `[{"id":"group-1","name":"All"},{"id":"group-1","name":"another group"}]`},
+		}},
+		{"/api/policies", []string{"no_default_policy", "all_group_unreferenced"}, []replayReply{
+			{body: `[null]`}, {body: `[{"name":"fixture","rules":[]}]`}, {body: `[{"id":"policy-1","name":"fixture","rules":null}]`},
+			{body: `[{"id":"policy-1","name":"fixture","rules":[]}]`}, {body: `[{"id":"policy-1","name":"fixture","rules":[null]}]`},
+			{body: `[` + strings.Replace(adminsToServersPolicy, `"id":"chacbco6lnnbn6cg5sa2",`, ``, 1) + `]`},
+			{body: `[` + strings.Replace(adminsToServersPolicy, `"sources":[{"id":"`+adminsGroupID+`","name":"mrsn-admins","peers_count":1}]`, `"sources":null`, 1) + `]`},
+			{body: `[` + strings.Replace(adminsToServersPolicy, `"rules":[`, `"unused":[`, 1) + `]`},
+			{body: `[` + strings.Replace(adminsToServersPolicy, `"action":"accept"`, `"action":null`, 1) + `]`},
+			{body: `[` + strings.Replace(adminsToServersPolicy, `"protocol":"tcp"`, `"protocol":null`, 1) + `]`},
+			{body: `[` + strings.Replace(adminsToServersPolicy, `"sources":[{"id":"`+adminsGroupID+`","name":"mrsn-admins","peers_count":1}]`, `"sources":[{}]`, 1) + `]`},
+		}},
+		{"/api/setup-keys", []string{"no_setup_keys"}, []replayReply{
+			{body: `[null]`}, {body: `[{}]`}, {body: `[{"id":"setup-key-1"}]`},
+		}},
+	} {
+		t.Run(collection.path, func(t *testing.T) {
+			invalid := append(collection.invalid, replayReply{status: http.StatusNoContent}, replayReply{}, replayReply{body: `null`}, replayReply{body: `{}`}, replayReply{status: http.StatusPartialContent, body: `[]`})
+			for i, reply := range invalid {
+				t.Run(fmt.Sprint(i), func(t *testing.T) {
+					replies := hardenedReplies()
+					replies["GET "+collection.path] = reply
+					c, _ := newReplayClient(t, replies)
+					report := c.CheckHealth(context.Background())
+					if report.OK {
+						t.Errorf("unusable collection passed: %v, %q", reply.status, reply.body)
+					}
+					for _, check := range report.Checks {
+						want := CheckPass
+						if slices.Contains(collection.checks, check.Name) {
+							want = CheckUnknown
+						}
+						if check.Status != want {
+							t.Errorf("for %q got %+v, want %s", reply.body, check, want)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestCheckHealthUsesSSHAuthorizationMapKeysNotUsernames(t *testing.T) {
+	for _, tc := range []struct {
+		name, protocol, authorizedGroups string
+		want                             CheckStatus
+	}{
+		{"All used as a map key", "netbird-ssh", `{"` + adminsGroupID + `":["admin"],"` + allGroupID + `":["auditor"]}`, CheckFail},
+		{"All only used as a local account name", "netbird-ssh", `{"` + adminsGroupID + `":["All","` + allGroupID + `"]}`, CheckPass},
+		{"SSH map absent", "netbird-ssh", `{}`, CheckPass},
+		{"unusable group ID in SSH map", "netbird-ssh", `{" ":["admin"]}`, CheckUnknown},
+		{"non SSH rule", "tcp", `{"` + allGroupID + `":["admin"]}`, CheckPass},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := strings.Replace(adminsToServersPolicy, `"protocol":"tcp","ports":["22"],`, `"protocol":"`+tc.protocol+`","authorized_groups":`+tc.authorizedGroups+`,`, 1)
+			replies := hardenedReplies()
+			replies["GET /api/policies"] = replayReply{body: `[` + body + `]`}
+			c, _ := newReplayClient(t, replies)
+			report := c.CheckHealth(context.Background())
+			if check := checkNamed(t, report, "all_group_unreferenced"); check.Status != tc.want || report.OK != (tc.want == CheckPass) {
+				t.Errorf("got %+v, report ok=%t, want %s", check, report.OK, tc.want)
+			}
+		})
+	}
+}
+
+func TestCheckHealthAcceptsEmptyPolicyListAndPinnedNullResourceSides(t *testing.T) {
+	for _, body := range []string{
+		`[]`,
+		`[{"id":"policy-1","name":"resource policy","enabled":false,"rules":[
+			{"id":"rule-1","name":"resources","action":"accept","protocol":"tcp","enabled":false,"bidirectional":false,
+			"sources":null,"destinations":null,"sourceResource":{"id":"resource-1","type":"subnet"},
+			"destinationResource":{"id":"resource-2","type":"host"}}]}]`,
+	} {
+		replies := hardenedReplies()
+		replies["GET /api/policies"] = replayReply{body: body}
+		c, _ := newReplayClient(t, replies)
+		if report := c.CheckHealth(context.Background()); !report.OK {
+			t.Errorf("valid pinned response did not pass: %+v", report.Checks)
+		}
 	}
 }
 

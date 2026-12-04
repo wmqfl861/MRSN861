@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -295,16 +296,23 @@ func TestCreateGroupSendsDocumentedRequest(t *testing.T) {
 }
 
 func TestCreateSetupKeyDecodesRecordedResponse(t *testing.T) {
+	groups := []string{"chacbco6lnnbn6cg5s92"}
+	attempt, err := PrepareOneOffSetupKey("mrsn-enroll-req-7f3a", 86400, groups)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := attempt.Name() // safe to persist before calling the client
+	groups[0] = "caller-updated-group"
 	c, sentLog := newReplayClient(t, map[string]replayReply{
 		"GET /api/setup-keys":  {body: `[]`},
-		"POST /api/setup-keys": {body: recordedCreatedSetupKey},
+		"POST /api/setup-keys": {body: strings.Replace(recordedCreatedSetupKey, "mrsn-enroll-req-7f3a", name, 1)},
 	})
-	key, err := c.CreateOneOffSetupKey(context.Background(), "mrsn-enroll-req-7f3a", 86400, []string{"chacbco6lnnbn6cg5s92"})
+	key, err := c.CreateOneOffSetupKeyAttempt(context.Background(), attempt)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := SetupKey{
-		ID: "chacbco6lnnbn6cg5s95", Name: "mrsn-enroll-req-7f3a", Key: "A616097E-FCF0-48FA-9354-CA4A61142761",
+		ID: "chacbco6lnnbn6cg5s95", Name: name, Key: "A616097E-FCF0-48FA-9354-CA4A61142761",
 		Expires: time.Date(2026, time.December, 5, 8, 0, 0, 123456789, time.UTC), Type: "one-off", Valid: true,
 		State: "valid", UsageLimit: 1, AutoGroups: []string{"chacbco6lnnbn6cg5s92"},
 		UpdatedAt: time.Date(2026, time.December, 4, 8, 0, 0, 123456789, time.UTC),
@@ -313,7 +321,7 @@ func TestCreateSetupKeyDecodesRecordedResponse(t *testing.T) {
 		t.Errorf("decoded\n%+v\nwant\n%+v", setupKeyFields(key), setupKeyFields(want))
 	}
 	recorded := sentLog()
-	if len(recorded) != 2 || recorded[1].body != `{"name":"mrsn-enroll-req-7f3a","type":"one-off","expires_in":86400,"auto_groups":["chacbco6lnnbn6cg5s92"],"usage_limit":1,"ephemeral":false,"allow_extra_dns_labels":false}` {
+	if len(recorded) != 2 || recorded[1].body != `{"name":"`+name+`","type":"one-off","expires_in":86400,"auto_groups":["chacbco6lnnbn6cg5s92"],"usage_limit":1,"ephemeral":false,"allow_extra_dns_labels":false}` {
 		t.Errorf("adapter sent %+v", recorded)
 	}
 }
@@ -341,28 +349,46 @@ func TestListSetupKeysDecodesRecordedResponse(t *testing.T) {
 	}
 }
 
-func TestDeleteOperationsSendDocumentedRequests(t *testing.T) {
-	c, sentLog := newReplayClient(t, map[string]replayReply{
-		"DELETE /api/peers/chacbco6lnnbn6cg5s90":      {body: `{}`},
-		"DELETE /api/setup-keys/chacbco6lnnbn6cg5s95": {body: `{}`},
-		"DELETE /api/policies/chacbco6lnnbn6cg5sa0":   {status: http.StatusNoContent},
-	})
-	if err := c.DeletePeer(context.Background(), "chacbco6lnnbn6cg5s90"); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.DeleteSetupKey(context.Background(), "chacbco6lnnbn6cg5s95"); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.DeletePolicy(context.Background(), "chacbco6lnnbn6cg5sa0"); err != nil {
-		t.Fatal(err)
-	}
-	want := []sent{
-		{method: http.MethodDelete, path: "/api/peers/chacbco6lnnbn6cg5s90", auth: "Token test-secret"},
-		{method: http.MethodDelete, path: "/api/setup-keys/chacbco6lnnbn6cg5s95", auth: "Token test-secret"},
-		{method: http.MethodDelete, path: "/api/policies/chacbco6lnnbn6cg5sa0", auth: "Token test-secret"},
-	}
-	if recorded := sentLog(); !reflect.DeepEqual(recorded, want) {
-		t.Errorf("adapter sent\n%+v\nwant\n%+v", recorded, want)
+func TestDeleteOperationsConfirmAbsenceByID(t *testing.T) {
+	const id = "chacbco6lnnbn6cg5s90"
+	for _, operation := range []struct {
+		collection, notFound string
+		delete               func(*Client) error
+	}{
+		{"peers", "peer not found: " + id, func(c *Client) error { return c.DeletePeer(context.Background(), id) }},
+		{"setup-keys", "setup key: " + id + " not found", func(c *Client) error { return c.DeleteSetupKey(context.Background(), id) }},
+		{"policies", "policy: " + id + " not found", func(c *Client) error { return c.DeletePolicy(context.Background(), id) }},
+	} {
+		t.Run(operation.collection, func(t *testing.T) {
+			path := "/api/" + operation.collection + "/" + id
+			absent := replayReply{status: http.StatusNotFound, body: `{"message":"` + operation.notFound + `","code":404}`}
+			for _, tc := range []struct {
+				name       string
+				del, get   replayReply
+				wantAbsent bool
+			}{
+				{"confirmed delete", replayReply{body: `{}`}, absent, true},
+				{"idempotent retry", absent, absent, true},
+				{"missing delete route", replayReply{status: http.StatusNotFound, body: `404 page not found`}, absent, true},
+				{"misleading success", replayReply{body: `<html>login</html>`}, replayReply{body: `{"id":"` + id + `"}`}, false},
+				{"no content", replayReply{status: http.StatusNoContent}, replayReply{body: `{"id":"` + id + `"}`}, false},
+				{"resource still exists", replayReply{body: `{}`}, replayReply{body: `{"id":"` + id + `"}`}, false},
+				{"unproven read 404", absent, replayReply{status: http.StatusNotFound, body: `404 page not found`}, false},
+				{"read denied", replayReply{body: `{}`}, replayReply{status: http.StatusForbidden}, false},
+				{"read wrong ID", replayReply{body: `{}`}, replayReply{body: `{"id":"other-id"}`}, false},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					c, sentLog := newReplayClient(t, map[string]replayReply{"DELETE " + path: tc.del, "GET " + path: tc.get})
+					if err := operation.delete(c); (err == nil) != tc.wantAbsent {
+						t.Errorf("delete error=%v, want confirmed absence=%t", err, tc.wantAbsent)
+					}
+					want := []sent{{method: http.MethodDelete, path: path, auth: "Token test-secret"}, {method: http.MethodGet, path: path, auth: "Token test-secret"}}
+					if recorded := sentLog(); !reflect.DeepEqual(recorded, want) {
+						t.Errorf("adapter sent %+v, want %+v", recorded, want)
+					}
+				})
+			}
+		})
 	}
 }
 
@@ -383,17 +409,19 @@ func TestDeleteRejectsIDsThatAreNotPlainIdentifiers(t *testing.T) {
 	}
 }
 
-func TestDeletePeerReportsServerErrorBody(t *testing.T) {
+func TestDeletePeerDoesNotExposeErrorBodies(t *testing.T) {
 	c, _ := newReplayClient(t, map[string]replayReply{
-		"DELETE /api/peers/chacbco6lnnbn6cg5s90": {status: http.StatusNotFound, body: `{"message":"peer with id chacbco6lnnbn6cg5s90 not found","code":404}` + "\n"},
+		"DELETE /api/peers/chacbco6lnnbn6cg5s90": {status: http.StatusNotFound, body: `{"message":"test-secret","code":404}`},
+		"GET /api/peers/chacbco6lnnbn6cg5s90":    {status: http.StatusBadGateway, body: `proxy-metadata-sentinel`},
 	})
 	err := c.DeletePeer(context.Background(), "chacbco6lnnbn6cg5s90")
-	want := "NetBird API DELETE /api/peers/chacbco6lnnbn6cg5s90 returned HTTP 404: {\"message\":\"peer with id chacbco6lnnbn6cg5s90 not found\",\"code\":404}"
-	if err == nil || err.Error() != want {
-		t.Fatalf("got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "HTTP 404") || !strings.Contains(err.Error(), "HTTP 502") {
+		t.Fatalf("expected safe delete and verification status diagnostics, got %v", err)
 	}
-	if errors.Is(err, ErrInvalidConfig) || errors.Is(err, ErrSetupKeyCleanup) {
-		t.Errorf("a server error must not look like a client or cleanup error: %v", err)
+	for _, secret := range []string{"test-secret", "proxy-metadata-sentinel"} {
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("delete error contains %q: %v", secret, err)
+		}
 	}
 }
 

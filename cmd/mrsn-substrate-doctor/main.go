@@ -28,7 +28,8 @@ const usage = `Usage:
 
 Checks that the NetBird instance is in the state MRSN relies on, and prints the report as
 JSON: the management server runs the pinned version, no policy is named Default, no policy
-rule references the All group, and no setup key exists. Nothing on the instance is changed.
+rule references the All group (including SSH authorization), and no setup key exists.
+Nothing on the instance is changed.
 
 The API token is read from the ` + TokenEnv + ` environment variable. It must belong to an
 admin or owner, because only those users may list policies.
@@ -52,14 +53,19 @@ func main() {
 
 func run(args []string, cmd command) int {
 	flags := flag.NewFlagSet("mrsn-substrate-doctor", flag.ContinueOnError)
-	flags.SetOutput(cmd.stderr)
-	flags.Usage = func() { fmt.Fprint(cmd.stderr, usage) }
+	// The flag parser echoes invalid arguments; do not surface potentially secret text.
+	flags.SetOutput(io.Discard)
+	flags.Usage = func() {}
 	baseURL := flags.String("url", "", "https base URL of the NetBird management API")
 	if err := flags.Parse(args); err != nil {
+		if err != flag.ErrHelp {
+			fmt.Fprintln(cmd.stderr, "mrsn-substrate-doctor: invalid arguments")
+		}
+		fmt.Fprint(cmd.stderr, usage)
 		return exitUsage
 	}
 	if flags.NArg() != 0 || strings.TrimSpace(*baseURL) == "" {
-		flags.Usage()
+		fmt.Fprint(cmd.stderr, usage)
 		return exitUsage
 	}
 	token := strings.TrimSpace(cmd.getenv(TokenEnv))
@@ -76,7 +82,7 @@ func run(args []string, cmd command) int {
 	encoder := json.NewEncoder(cmd.stdout)
 	encoder.SetIndent("", "  ")
 	if err := encoder.Encode(report); err != nil {
-		fmt.Fprintf(cmd.stderr, "mrsn-substrate-doctor: write report: %v\n", err)
+		fmt.Fprintln(cmd.stderr, "mrsn-substrate-doctor: could not write report")
 		return exitNotPassed
 	}
 	if !report.OK {

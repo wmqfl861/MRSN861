@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -24,12 +26,11 @@ const (
 var (
 	ErrInvalidConfig = errors.New("invalid NetBird client configuration")
 
-	// ErrSetupKeyNameInUse is returned when a setup key with the requested name exists already.
-	ErrSetupKeyNameInUse = errors.New("setup key name already in use")
+	// ErrDeleteUnconfirmed means the target's absence was not established.
+	ErrDeleteUnconfirmed = errors.New("NetBird resource absence not confirmed")
 
-	// ErrSetupKeyCleanup is in the error chain when a failed setup-key create could not be
-	// rolled back, so a usable key may have been left on the server.
-	ErrSetupKeyCleanup = errors.New("setup key cleanup failed")
+	errCrossOriginRedirect = errors.New("cross-origin redirect refused")
+	errTooManyRedirects    = errors.New("too many redirects")
 )
 
 // resourceID matches the identifiers NetBird issues for peers, groups, setup keys and policies.
@@ -49,24 +50,41 @@ type Config struct {
 	MaxResponseBytes int64
 }
 
-// String and GoString leave out the API token, and the credentials a base URL may carry.
-// They use value receivers so that a dereferenced Config is redacted too, not only a pointer.
+// String and GoString describe the configuration without the API token or URL credentials.
 func (c Config) String() string {
+	s := c.summary()
 	return fmt.Sprintf("netbird.Config(BaseURL=%s APIToken=redacted HTTPClient=%t MaxResponseBytes=%d)",
-		withoutCredentials(c.BaseURL), c.HTTPClient != nil, c.MaxResponseBytes)
+		s.BaseURL, s.CustomHTTPClient, s.MaxResponseBytes)
 }
 
 func (c Config) GoString() string { return c.String() }
 
-// withoutCredentials returns the URL without its userinfo, or a placeholder for a URL that
-// does not parse and could hide anything.
-func withoutCredentials(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil {
+// Config JSON is a diagnostic summary, not a round-trip configuration format.
+func (c Config) MarshalJSON() ([]byte, error) { return json.Marshal(c.summary()) }
+
+func (c Config) LogValue() slog.Value {
+	s := c.summary()
+	return slog.GroupValue(slog.String("base_url", s.BaseURL), slog.Bool("custom_http_client", s.CustomHTTPClient),
+		slog.Int64("max_response_bytes", s.MaxResponseBytes))
+}
+
+type configSummary struct {
+	BaseURL          string `json:"base_url"`
+	CustomHTTPClient bool   `json:"custom_http_client"`
+	MaxResponseBytes int64  `json:"max_response_bytes"`
+}
+
+func (c Config) summary() configSummary {
+	u, _ := url.Parse(c.BaseURL)
+	return configSummary{urlOrigin(u), c.HTTPClient != nil, c.MaxResponseBytes}
+}
+
+// urlOrigin omits userinfo, paths, queries and fragments even before config validation.
+func urlOrigin(u *url.URL) string {
+	if u == nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" {
 		return "<invalid>"
 	}
-	u.User = nil
-	return u.String()
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host}).String()
 }
 
 func NewClient(cfg Config) (*Client, error) {
@@ -79,8 +97,8 @@ func NewClient(cfg Config) (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: invalid base URL", ErrInvalidConfig)
 	}
-	if u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return nil, fmt.Errorf("%w: base URL must be an https origin without userinfo/query/fragment", ErrInvalidConfig)
+	if u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+		return nil, fmt.Errorf("%w: base URL must be HTTPS without userinfo/query/fragment", ErrInvalidConfig)
 	}
 	u.Path = strings.TrimRight(u.Path, "/")
 	hc := cfg.HTTPClient
@@ -89,38 +107,60 @@ func NewClient(cfg Config) (*Client, error) {
 	}
 	// Both settings go onto a copy: the caller's client is not modified.
 	client := *hc
-	// Do not forward the API token to another origin through redirects.
 	originalRedirect := client.CheckRedirect
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if len(via) >= 3 {
-			return fmt.Errorf("too many redirects")
+		first := via[0]
+		// Inspect the initial method: a 301/302/303 may already have rewritten it to GET.
+		if first.Method != http.MethodGet || first.Context().Value(directReadKey{}) != nil {
+			return http.ErrUseLastResponse
 		}
-		if len(via) > 0 && (req.URL.Scheme != via[0].URL.Scheme || req.URL.Host != via[0].URL.Host) {
-			return fmt.Errorf("cross-origin redirect refused")
+		if len(via) >= 3 {
+			return errTooManyRedirects
+		}
+		if !sameOrigin(req.URL, first.URL) {
+			return errCrossOriginRedirect
 		}
 		if originalRedirect != nil {
-			return originalRedirect(req, via)
+			if err := originalRedirect(req, via); err != nil {
+				return err
+			}
+			// The callback receives a mutable request; recheck the destination.
+			if !sameOrigin(req.URL, first.URL) {
+				return errCrossOriginRedirect
+			}
 		}
 		return nil
 	}
-	// A request without a timeout can hang for as long as the server keeps the connection.
-	if client.Timeout == 0 {
+	// Go does not set a deadline for a nonpositive client timeout.
+	if client.Timeout <= 0 {
 		client.Timeout = defaultTimeout
 	}
 	limit := cfg.MaxResponseBytes
 	if limit <= 0 {
 		limit = defaultMaxResponse
 	}
+	if limit == math.MaxInt64 {
+		limit-- // reserve one byte to detect an oversized response
+	}
 	return &Client{base: u, token: token, http: &client, maxResponse: limit}, nil
 }
 
-// String and GoString leave out the API token. They use value receivers so that a
-// dereferenced Client is redacted too, not only a pointer.
-func (c Client) String() string {
-	return "netbird.Client(" + c.base.Scheme + "://" + c.base.Host + ")"
+type directReadKey struct{}
+
+func directRead(ctx context.Context) context.Context {
+	return context.WithValue(ctx, directReadKey{}, true)
 }
 
+func sameOrigin(a, b *url.URL) bool {
+	return a != nil && a.User == nil && a.Scheme == b.Scheme && a.Host == b.Host
+}
+
+// String and GoString leave out the API token.
+func (c Client) String() string { return "netbird.Client(" + urlOrigin(c.base) + ")" }
+
 func (c Client) GoString() string { return c.String() }
+
+func (c Client) LogValue() slog.Value { return slog.StringValue(c.String()) }
 
 type Peer struct {
 	ID           string         `json:"id"`
@@ -146,62 +186,6 @@ type GroupMinimum struct {
 	PeersCount     int    `json:"peers_count,omitempty"`
 	ResourcesCount int    `json:"resources_count,omitempty"`
 }
-type SetupKeyRequest struct {
-	Name                string   `json:"name"`
-	Type                string   `json:"type"`
-	ExpiresIn           int      `json:"expires_in"`
-	AutoGroups          []string `json:"auto_groups"`
-	UsageLimit          int      `json:"usage_limit"`
-	Ephemeral           bool     `json:"ephemeral"`
-	AllowExtraDNSLabels bool     `json:"allow_extra_dns_labels"`
-}
-
-// SetupKeyID is the server's setup key identifier. The server type is a string, while the
-// documentation example prints it as a bare number, so both encodings are accepted.
-type SetupKeyID string
-
-func (id *SetupKeyID) UnmarshalJSON(b []byte) error {
-	b = bytes.TrimSpace(b)
-	if len(b) > 0 && b[0] == '"' {
-		var v string
-		if err := json.Unmarshal(b, &v); err != nil {
-			return err
-		}
-		*id = SetupKeyID(v)
-		return nil
-	}
-	var n json.Number
-	if err := json.Unmarshal(b, &n); err != nil {
-		return err
-	}
-	*id = SetupKeyID(n.String())
-	return nil
-}
-
-type SetupKey struct {
-	ID         SetupKeyID `json:"id"`
-	Name       string     `json:"name"`
-	Key        string     `json:"key"`
-	Expires    time.Time  `json:"expires"`
-	Type       string     `json:"type"`
-	Valid      bool       `json:"valid"`
-	Revoked    bool       `json:"revoked"`
-	State      string     `json:"state,omitempty"`
-	UsedTimes  int        `json:"used_times,omitempty"`
-	UsageLimit int        `json:"usage_limit,omitempty"`
-	AutoGroups []string   `json:"auto_groups,omitempty"`
-	LastUsed   time.Time  `json:"last_used,omitempty"`
-	UpdatedAt  time.Time  `json:"updated_at,omitempty"`
-}
-
-// String and GoString leave out the plain key that a create response carries. They use value
-// receivers so that a dereferenced SetupKey is redacted too, not only a pointer.
-func (k SetupKey) String() string {
-	return fmt.Sprintf("netbird.SetupKey(id=%s name=%q type=%s state=%s)", k.ID, k.Name, k.Type, k.State)
-}
-
-func (k SetupKey) GoString() string { return k.String() }
-
 type CreateGroupRequest struct {
 	Name  string   `json:"name"`
 	Peers []string `json:"peers,omitempty"`
@@ -257,6 +241,13 @@ func (c *Client) ListGroups(ctx context.Context) ([]Group, error) {
 	if err := c.do(ctx, http.MethodGet, "/api/groups", nil, &out); err != nil {
 		return nil, err
 	}
+	seen := make(map[string]bool, len(out))
+	for _, group := range out {
+		if !resourceID.MatchString(group.ID) || strings.TrimSpace(group.Name) == "" || seen[group.ID] {
+			return nil, errors.New("NetBird API GET groups returned an invalid or duplicate group identity")
+		}
+		seen[group.ID] = true
+	}
 	return out, nil
 }
 func (c *Client) CreateGroup(ctx context.Context, in CreateGroupRequest) (Group, error) {
@@ -267,118 +258,133 @@ func (c *Client) CreateGroup(ctx context.Context, in CreateGroupRequest) (Group,
 	err := c.do(ctx, http.MethodPost, "/api/groups", in, &out)
 	return out, err
 }
+
+const netbirdSSHProtocol = "netbird-ssh"
+
 func (c *Client) ListPolicies(ctx context.Context) ([]Policy, error) {
 	var out []Policy
 	if err := c.do(ctx, http.MethodGet, "/api/policies", nil, &out); err != nil {
 		return nil, err
 	}
-	return out, nil
-}
-
-// DeletePolicy removes a policy, for example the Default policy that NetBird creates with
-// every account to let every peer reach every other peer.
-func (c *Client) DeletePolicy(ctx context.Context, id string) error {
-	path, err := resourcePath("policies", id)
-	if err != nil {
-		return err
-	}
-	return c.do(ctx, http.MethodDelete, path, nil, nil)
-}
-
-// CreateOneOffSetupKey creates a single-use key and returns it together with the plain
-// key, which the server hands out in this response only.
-//
-// NetBird does not keep setup key names unique, but the name must be: the adapter refuses
-// a name that is in use and, when the create fails, finds the key it left behind by name.
-// Callers therefore embed the enrollment request ID in the name. Every error returns a
-// zero SetupKey and states whether the rollback succeeded; the error chain contains
-// ErrSetupKeyCleanup when the server may still hold a usable key.
-func (c *Client) CreateOneOffSetupKey(ctx context.Context, name string, expiresInSeconds int, autoGroups []string) (SetupKey, error) {
-	if strings.TrimSpace(name) == "" {
-		return SetupKey{}, fmt.Errorf("%w: setup key name required", ErrInvalidConfig)
-	}
-	if expiresInSeconds < 86400 || expiresInSeconds > 31536000 {
-		return SetupKey{}, fmt.Errorf("%w: setup key expiry must be 86400..31536000 seconds", ErrInvalidConfig)
-	}
-	if len(autoGroups) == 0 {
-		return SetupKey{}, fmt.Errorf("%w: setup key must assign at least one approved group", ErrInvalidConfig)
-	}
-	existing, err := c.setupKeysNamed(ctx, name)
-	if err != nil {
-		return SetupKey{}, fmt.Errorf("cannot check whether setup key name %q is in use: %w", name, err)
-	}
-	if len(existing) != 0 {
-		return SetupKey{}, fmt.Errorf("%w: setup key %s is already named %q", ErrSetupKeyNameInUse, existing[0].ID, name)
-	}
-	in := SetupKeyRequest{Name: name, Type: "one-off", ExpiresIn: expiresInSeconds, AutoGroups: append([]string(nil), autoGroups...), UsageLimit: 1, Ephemeral: false, AllowExtraDNSLabels: false}
-	var out SetupKey
-	if err := c.do(ctx, http.MethodPost, "/api/setup-keys", in, &out); err != nil {
-		return SetupKey{}, c.rollbackSetupKey(ctx, name, err)
-	}
-	if out.ID == "" || out.Key == "" {
-		return SetupKey{}, c.rollbackSetupKey(ctx, name, errors.New("NetBird API returned an incomplete setup key response"))
-	}
-	return out, nil
-}
-
-// rollbackSetupKey deletes the setup key that a failed create may have left behind. The
-// create may have failed because its context expired, so the rollback runs on its own.
-func (c *Client) rollbackSetupKey(ctx context.Context, name string, cause error) error {
-	rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
-	defer cancel()
-	keys, err := c.setupKeysNamed(rollbackCtx, name)
-	switch {
-	case err != nil:
-		return errors.Join(cause, fmt.Errorf("%w: cannot look up setup key %q: %v", ErrSetupKeyCleanup, name, err))
-	case len(keys) > 1:
-		return errors.Join(cause, fmt.Errorf("%w: %d setup keys are named %q, none was deleted", ErrSetupKeyCleanup, len(keys), name))
-	case len(keys) == 1:
-		if err := c.DeleteSetupKey(rollbackCtx, keys[0].ID); err != nil {
-			return errors.Join(cause, fmt.Errorf("%w: could not delete setup key %q (id %s): %v", ErrSetupKeyCleanup, name, keys[0].ID, err))
+	seen := make(map[string]bool, len(out))
+	for _, policy := range out {
+		if !resourceID.MatchString(policy.ID) || strings.TrimSpace(policy.Name) == "" || seen[policy.ID] || len(policy.Rules) == 0 {
+			return nil, errors.New("NetBird API GET policies returned an invalid policy identity or missing rules")
 		}
-		return fmt.Errorf("%w; deleted setup key %q (id %s) that the failed request left behind", cause, name, keys[0].ID)
+		seen[policy.ID] = true
+		for _, rule := range policy.Rules {
+			if !usablePolicyRule(rule) {
+				return nil, errors.New("NetBird API GET policies returned an unusable rule")
+			}
+		}
+	}
+	return out, nil
+}
+
+func usablePolicyRule(rule PolicyRule) bool {
+	if !resourceID.MatchString(rule.ID) || (rule.Action != "accept" && rule.Action != "drop") ||
+		!usablePolicySide(rule.Sources, rule.SourceResource) || !usablePolicySide(rule.Destinations, rule.DestinationResource) {
+		return false
+	}
+	switch rule.Protocol {
+	case "all", "tcp", "udp", "icmp":
+		return true
+	case netbirdSSHProtocol:
+		for id := range rule.AuthorizedGroups {
+			if !resourceID.MatchString(id) {
+				return false
+			}
+		}
+		return true
 	default:
-		return fmt.Errorf("%w; the server holds no setup key named %q", cause, name)
+		return false
 	}
 }
 
-func (c *Client) setupKeysNamed(ctx context.Context, name string) ([]SetupKey, error) {
-	keys, err := c.ListSetupKeys(ctx)
-	if err != nil {
-		return nil, err
-	}
-	var named []SetupKey
-	for _, key := range keys {
-		if key.Name == name {
-			named = append(named, key)
+func usablePolicySide(groups []GroupMinimum, resource *Resource) bool {
+	if resource != nil {
+		if len(groups) != 0 || !resourceID.MatchString(resource.ID) {
+			return false
+		}
+		switch resource.Type {
+		case "domain", "host", "peer", "subnet":
+			return true
+		default:
+			return false
 		}
 	}
-	return named, nil
-}
-
-// ListSetupKeys never returns the plain key; only the create response carries it.
-func (c *Client) ListSetupKeys(ctx context.Context) ([]SetupKey, error) {
-	var out []SetupKey
-	if err := c.do(ctx, http.MethodGet, "/api/setup-keys", nil, &out); err != nil {
-		return nil, err
+	for _, group := range groups {
+		if !resourceID.MatchString(group.ID) {
+			return false
+		}
 	}
-	return out, nil
+	// An empty group side may mean the pinned handler filtered out groups. Treat it
+	// as inconclusive rather than using it to prove a negative about policy scope.
+	return len(groups) != 0
 }
 
-func (c *Client) DeleteSetupKey(ctx context.Context, id SetupKeyID) error {
-	path, err := resourcePath("setup-keys", string(id))
-	if err != nil {
-		return err
-	}
-	return c.do(ctx, http.MethodDelete, path, nil, nil)
+// DeletePolicy removes a policy and succeeds only if the target is confirmed absent.
+func (c *Client) DeletePolicy(ctx context.Context, id string) error {
+	return c.deleteResource(ctx, "policies", id, "policy: "+strings.ToLower(id)+" not found")
 }
 
+// DeletePeer removes a peer and succeeds only if the target is confirmed absent.
 func (c *Client) DeletePeer(ctx context.Context, id string) error {
-	path, err := resourcePath("peers", id)
+	return c.deleteResource(ctx, "peers", id, "peer not found: "+strings.ToLower(id))
+}
+
+func (c *Client) deleteResource(ctx context.Context, collection, id, notFoundMessage string) error {
+	path, err := resourcePath(collection, id)
 	if err != nil {
 		return err
 	}
-	return c.do(ctx, http.MethodDelete, path, nil, nil)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// The pinned handlers reply 200 {} after deleting. Even that reply is not
+	// sufficient: a proxy can produce it without forwarding the mutation.
+	status, data, deleteErr := c.request(ctx, http.MethodDelete, path, nil, collection)
+	if deleteErr == nil {
+		switch {
+		case status != http.StatusOK:
+			deleteErr = responseStatus(http.MethodDelete, collection, status)
+		case !emptyJSONObject(data):
+			deleteErr = fmt.Errorf("NetBird API DELETE %s returned an unexpected acknowledgment", collection)
+		}
+	}
+
+	// Use the exact GET-by-ID route, without redirects. For peers the list can
+	// omit peers (e.g. embedded proxies), so an empty list would not prove absence.
+	status, data, readErr := c.request(directRead(ctx), http.MethodGet, path, nil, collection)
+	if readErr == nil && status == http.StatusNotFound {
+		var reply struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(data, &reply) == nil && reply.Code == http.StatusNotFound && reply.Message == notFoundMessage {
+			return nil // idempotent: only the observed absence is guaranteed
+		}
+	}
+	if readErr == nil {
+		if status == http.StatusOK {
+			var reply struct {
+				ID SetupKeyID `json:"id"`
+			}
+			if json.Unmarshal(data, &reply) == nil && string(reply.ID) == id {
+				return errors.Join(fmt.Errorf("%w: %s target still present", ErrDeleteUnconfirmed, collection), deleteErr)
+			}
+			readErr = fmt.Errorf("NetBird API GET %s did not identify the target", collection)
+		} else {
+			readErr = responseStatus(http.MethodGet, collection, status)
+		}
+	}
+	return errors.Join(fmt.Errorf("%w: %s deletion outcome unknown", ErrDeleteUnconfirmed, collection), deleteErr, readErr)
+}
+
+func emptyJSONObject(data []byte) bool {
+	var obj map[string]json.RawMessage
+	return json.Unmarshal(data, &obj) == nil && obj != nil && len(obj) == 0
 }
 
 // resourcePath accepts plain identifiers only, so nothing in an ID can change the path
@@ -390,59 +396,77 @@ func resourcePath(collection, id string) (string, error) {
 	return "/api/" + collection + "/" + id, nil
 }
 
-func (c *Client) do(ctx context.Context, method, path string, body any, out any) (err error) {
+func (c *Client) do(ctx context.Context, method, path string, body, out any) error {
+	operation := strings.TrimPrefix(path, "/api/") // fixed collection or endpoint, never an ID or proxy path
+	status, data, err := c.request(ctx, method, path, body, operation)
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return responseStatus(method, operation, status)
+	}
+	// The pinned endpoints return JSON, not an empty body or JSON null.
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) || json.Unmarshal(data, out) != nil {
+		return fmt.Errorf("NetBird API %s %s returned invalid JSON or an unexpected response shape", method, operation)
+	}
+	return nil
+}
+
+func responseStatus(method, operation string, status int) error {
+	return fmt.Errorf("NetBird API %s %s returned HTTP %d", method, operation, status)
+}
+
+// request retains the bounded body for decoding or internal contract checks only.
+// Errors must not expose a response body, request URL, or arbitrary wrapped error text.
+func (c *Client) request(ctx context.Context, method, path string, body any, operation string) (int, []byte, error) {
 	u := *c.base
 	u.Path = c.base.Path + path
 	var reader io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return fmt.Errorf("encode NetBird request: %w", err)
+			return 0, nil, fmt.Errorf("cannot encode NetBird API %s %s request", method, operation)
 		}
 		reader = bytes.NewReader(b)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, u.String(), reader)
 	if err != nil {
-		return fmt.Errorf("build NetBird request: %w", err)
+		return 0, nil, fmt.Errorf("cannot build NetBird API %s %s request", method, operation)
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", "Token "+c.token)
+	if method == http.MethodGet {
+		req.Header.Set("Cache-Control", "no-cache")
+	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
+		req.GetBody = nil // do not provide a replayable body for a POST
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("NetBird API request failed: %w", err)
+		return 0, nil, requestError(method, operation, "request failed", err)
 	}
-	// net/http closes a body that was read to the end without an error, so a close error
-	// only arises on a call that is failing already. It is dropped on success on purpose:
-	// the response was handled, and reporting a failure would make the caller undo an
-	// operation the server has carried out.
-	defer func() {
-		if closeErr := resp.Body.Close(); closeErr != nil && err != nil {
-			err = errors.Join(err, fmt.Errorf("close NetBird API response body: %w", closeErr))
-		}
-	}()
-	limited := io.LimitReader(resp.Body, c.maxResponse+1)
-	data, err := io.ReadAll(limited)
+	defer resp.Body.Close()
+
+	status := resp.StatusCode
+	if status != http.StatusOK && !(method == http.MethodGet && status == http.StatusNotFound && ctx.Value(directReadKey{}) != nil) {
+		return status, nil, nil
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, c.maxResponse+1))
 	if err != nil {
-		return fmt.Errorf("read NetBird API response: %w", err)
+		return status, nil, requestError(method, operation, "response read failed", err)
 	}
 	if int64(len(data)) > c.maxResponse {
-		return fmt.Errorf("NetBird API response exceeds configured size limit")
+		return status, nil, fmt.Errorf("NetBird API %s %s response exceeds the configured size limit", method, operation)
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg := strings.TrimSpace(string(data))
-		if len(msg) > 512 {
-			msg = msg[:512]
+	return status, data, nil
+}
+
+func requestError(method, operation, problem string, err error) error {
+	for _, safe := range []error{context.Canceled, context.DeadlineExceeded, errCrossOriginRedirect, errTooManyRedirects} {
+		if errors.Is(err, safe) {
+			return fmt.Errorf("NetBird API %s %s %s: %w", method, operation, problem, safe)
 		}
-		return fmt.Errorf("NetBird API %s %s returned HTTP %d: %s", method, path, resp.StatusCode, msg)
 	}
-	if out == nil || resp.StatusCode == http.StatusNoContent || len(data) == 0 {
-		return nil
-	}
-	if err := json.Unmarshal(data, out); err != nil {
-		return fmt.Errorf("decode NetBird API response: %w", err)
-	}
-	return nil
+	return fmt.Errorf("NetBird API %s %s %s", method, operation, problem)
 }

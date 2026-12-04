@@ -14,8 +14,6 @@ const PinnedVersion = "0.84.1"
 const (
 	allGroupName      = "All"
 	defaultPolicyName = "Default"
-	// maxListedItems keeps a failure detail readable when an account has many leftovers.
-	maxListedItems = 5
 )
 
 // CheckStatus is the outcome of one health check.
@@ -55,19 +53,20 @@ type InstanceVersionInfo struct {
 //
 //	pinned_server_version   the management server runs PinnedVersion
 //	no_default_policy       no policy is named Default
-//	all_group_unreferenced  no policy rule uses the All group as a source or destination
+//	all_group_unreferenced  no policy rule references All as a source, destination, or SSH authorization group
 //	no_setup_keys           no setup key exists
 //
 // Every call only reads. A check that cannot be evaluated, for example because the token
 // belongs to a user who may not list policies, is reported as unknown, never as pass.
 func (c *Client) CheckHealth(ctx context.Context) HealthReport {
+	ctx = directRead(ctx)
 	version := c.versionCheck(ctx)
 	groups, groupsErr := c.ListGroups(ctx)
 	policies, policiesErr := c.ListPolicies(ctx)
 	keys, keysErr := c.ListSetupKeys(ctx)
 	report := HealthReport{
 		CheckedAt:     time.Now().UTC(),
-		BaseURL:       c.base.String(),
+		BaseURL:       urlOrigin(c.base),
 		PinnedVersion: PinnedVersion,
 		Checks: []Check{
 			version,
@@ -100,7 +99,7 @@ func (c *Client) versionCheck(ctx context.Context) Check {
 	case version == "":
 		return Check{Name: name, Status: CheckUnknown, Detail: "the server did not report its version"}
 	case version != PinnedVersion:
-		return Check{Name: name, Status: CheckFail, Detail: fmt.Sprintf("management server runs %s, not the pinned version %s", info.ManagementCurrentVersion, PinnedVersion)}
+		return Check{Name: name, Status: CheckFail, Detail: "management server does not report the pinned version " + PinnedVersion}
 	}
 	return Check{Name: name, Status: CheckPass, Detail: "management server runs the pinned version " + PinnedVersion}
 }
@@ -110,15 +109,11 @@ func noDefaultPolicyCheck(policies []Policy, err error) Check {
 	if err != nil {
 		return unknownCheck(name, "policies", err)
 	}
-	var found []string
 	for _, policy := range policies {
 		// Switched off or not: the policy exists and can be switched back on.
 		if policy.Name == defaultPolicyName {
-			found = append(found, fmt.Sprintf("%s (id %s, enabled=%t)", policy.Name, policy.ID, policy.Enabled))
+			return Check{Name: name, Status: CheckFail, Detail: "a policy named Default exists"}
 		}
-	}
-	if len(found) > 0 {
-		return Check{Name: name, Status: CheckFail, Detail: "a policy named Default exists: " + listItems(found)}
 	}
 	return Check{Name: name, Status: CheckPass, Detail: fmt.Sprintf("no policy is named Default (%d policies checked)", len(policies))}
 }
@@ -131,37 +126,39 @@ func allGroupUnreferencedCheck(groups []Group, groupsErr error, policies []Polic
 	if policiesErr != nil {
 		return unknownCheck(name, "policies", policiesErr)
 	}
-	var allIDs []string
+	allIDs := make(map[string]bool)
 	for _, group := range groups {
-		// Groups issued by an IdP may repeat the name; each of them grants every member.
+		// An IdP-issued group name may duplicate All; compare all corresponding IDs.
 		if group.Name == allGroupName {
-			allIDs = append(allIDs, group.ID)
+			allIDs[group.ID] = true
 		}
 	}
 	if len(allIDs) == 0 {
 		return Check{Name: name, Status: CheckUnknown, Detail: "no group is named All. NetBird does not allow removing that group, so the account or the token is not the expected one"}
 	}
-	var references []string
 	for _, policy := range policies {
 		for _, rule := range policy.Rules {
-			// A switched-off reference is still one edit away from granting all-to-all.
-			if referencesAny(rule.Sources, allIDs) || referencesAny(rule.Destinations, allIDs) {
-				references = append(references, fmt.Sprintf("policy %s (id %s, enabled=%t) rule %s (enabled=%t)", policy.Name, policy.ID, policy.Enabled, rule.Name, rule.Enabled))
+			// A switched-off reference is still one edit away from granting access.
+			if referencesAll(rule.Sources, allIDs) || referencesAll(rule.Destinations, allIDs) {
+				return Check{Name: name, Status: CheckFail, Detail: "a policy rule references the All group as a source or destination"}
+			}
+			if rule.Protocol == netbirdSSHProtocol {
+				// The map values are local usernames, not group references.
+				for id := range rule.AuthorizedGroups {
+					if allIDs[id] {
+						return Check{Name: name, Status: CheckFail, Detail: "a NetBird SSH policy rule references the All group in SSH authorization"}
+					}
+				}
 			}
 		}
-	}
-	if len(references) > 0 {
-		return Check{Name: name, Status: CheckFail, Detail: "policy rules reference the All group: " + listItems(references)}
 	}
 	return Check{Name: name, Status: CheckPass, Detail: "no policy rule references the All group"}
 }
 
-func referencesAny(groups []GroupMinimum, ids []string) bool {
+func referencesAll(groups []GroupMinimum, allIDs map[string]bool) bool {
 	for _, group := range groups {
-		for _, id := range ids {
-			if group.ID == id {
-				return true
-			}
+		if allIDs[group.ID] {
+			return true
 		}
 	}
 	return false
@@ -177,22 +174,9 @@ func noSetupKeysCheck(keys []SetupKey, err error) Check {
 	if len(keys) == 0 {
 		return Check{Name: name, Status: CheckPass, Detail: "no setup keys exist"}
 	}
-	found := make([]string, 0, len(keys))
-	for _, key := range keys {
-		// The key field is left out, masked or not.
-		found = append(found, fmt.Sprintf("id %s (%s, %s, %s, expires %s)", key.ID, key.Name, key.Type, key.State, key.Expires.Format(time.RFC3339)))
-	}
-	return Check{Name: name, Status: CheckFail, Detail: fmt.Sprintf("%d setup keys exist: %s", len(keys), listItems(found))}
+	return Check{Name: name, Status: CheckFail, Detail: fmt.Sprintf("%d setup keys exist; review the inventory in NetBird", len(keys))}
 }
 
 func unknownCheck(name, resource string, err error) Check {
 	return Check{Name: name, Status: CheckUnknown, Detail: fmt.Sprintf("cannot list %s: %v", resource, err)}
-}
-
-// listItems joins the first items of a failure report and counts the rest.
-func listItems(items []string) string {
-	if len(items) > maxListedItems {
-		return fmt.Sprintf("%s; and %d more", strings.Join(items[:maxListedItems], "; "), len(items)-maxListedItems)
-	}
-	return strings.Join(items, "; ")
 }

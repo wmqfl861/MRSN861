@@ -10,7 +10,11 @@ import (
 	"testing"
 )
 
-const token = "nbp_SECRET_TOKEN_VALUE"
+const (
+	token           = "nbp_SECRET_TOKEN_VALUE"
+	fakePlainKey    = "setup-key-SENTINEL"
+	secretErrorBody = `{"message":"Token ` + token + ` / ` + fakePlainKey + `","code":403}`
+)
 
 // The bodies follow NetBird v0.84.1 (tag v0.84.1, commit c3cbccc).
 const (
@@ -66,7 +70,7 @@ func startNetBird(t *testing.T, replies map[string]string) *httptest.Server {
 		case !ok:
 			w.WriteHeader(http.StatusNotFound)
 			body = notFoundBody
-		case body == forbiddenBody:
+		case body == forbiddenBody || body == secretErrorBody:
 			w.WriteHeader(http.StatusForbidden)
 		}
 		_, _ = w.Write([]byte(body))
@@ -185,6 +189,14 @@ func TestDoctorExitsNonZeroWhenACheckDoesNotPass(t *testing.T) {
 			name: "server without the version endpoint", endpoint: "GET /api/instance/version",
 			wantStatus: map[string]string{"pinned_server_version": "unknown"},
 		},
+		{
+			name: "null setup key inventory", endpoint: "GET /api/setup-keys", body: `null`,
+			wantStatus: map[string]string{"no_setup_keys": "unknown"},
+		},
+		{
+			name: "error with secret sentinels", endpoint: "GET /api/policies", body: secretErrorBody,
+			wantStatus: map[string]string{"no_default_policy": "unknown", "all_group_unreferenced": "unknown"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			replies := hardenedReplies()
@@ -211,10 +223,29 @@ func TestDoctorExitsNonZeroWhenACheckDoesNotPass(t *testing.T) {
 					t.Errorf("%s: got %q, want %q (%s)", check.Name, check.Status, want, check.Detail)
 				}
 			}
-			if strings.Contains(out.stdout, "D0E12") {
-				t.Errorf("report contains key material: %s", out.stdout)
+			if strings.Contains(out.stdout, "D0E12") || strings.Contains(out.stdout, fakePlainKey) || strings.Contains(out.stderr, fakePlainKey) {
+				t.Errorf("output contains key material: stdout=%q stderr=%q", out.stdout, out.stderr)
 			}
 		})
+	}
+}
+
+func TestDoctorReportsOnlyTheOrigin(t *testing.T) {
+	const path = "/location-sentinel"
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || !strings.HasPrefix(r.URL.Path, path+"/api/") {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		body, ok := hardenedReplies()["GET "+strings.TrimPrefix(r.URL.Path, path)]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+		}
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+	out := runDoctor(t, srv, []string{"-url", srv.URL + path}, withToken())
+	if out.code != exitPass || !strings.Contains(out.stdout, srv.URL) || strings.Contains(out.stdout, path) {
+		t.Fatalf("want a successful report with only the origin: %+v", out)
 	}
 }
 
@@ -244,9 +275,10 @@ func TestDoctorUsageErrors(t *testing.T) {
 		{name: "no arguments", env: withToken(), stderrHas: "-url"},
 		{name: "missing token", args: []string{"-url", srv.URL}, stderrHas: TokenEnv},
 		{name: "blank token", args: []string{"-url", srv.URL}, env: map[string]string{TokenEnv: "  "}, stderrHas: TokenEnv},
-		{name: "plain HTTP URL", args: []string{"-url", "http://netbird.example.test"}, env: withToken(), stderrHas: "https"},
+		{name: "plain HTTP URL", args: []string{"-url", "http://netbird.example.test"}, env: withToken(), stderrHas: "HTTPS"},
 		{name: "URL with credentials", args: []string{"-url", "https://user:pass@netbird.example.test"}, env: withToken(), stderrHas: "userinfo"},
-		{name: "token as a flag", args: []string{"-url", srv.URL, "-token", token}, env: withToken(), stderrHas: "flag provided but not defined"},
+		{name: "token as a flag", args: []string{"-url", srv.URL, "-token", token}, env: withToken(), stderrHas: "invalid arguments"},
+		{name: "malformed flag with credential text", args: []string{"---" + token}, env: withToken(), stderrHas: "invalid arguments"},
 		{name: "help", args: []string{"-h"}, env: withToken(), stderrHas: "Usage:"},
 		{name: "unexpected argument", args: []string{"-url", srv.URL, "extra"}, env: withToken(), stderrHas: "Usage:"},
 	} {
