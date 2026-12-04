@@ -24,11 +24,14 @@ func fleetWith(t *testing.T, change func(*File)) *Inventory {
 }
 
 // selectionFleet is egressFleet with both gateways enabled, so that a primary and a backup can
-// both carry traffic. hk-server-02 is granted both.
+// both carry traffic, and with a second ordinary server that is granted the same primary. Both
+// servers are ordinary devices: neither is a gateway.
 func selectionFleet(t *testing.T, change ...func(*File)) *Inventory {
 	t.Helper()
 	return fleetWith(t, func(f *File) {
 		f.Devices[2].Egress.Enabled = true // hk-egress-02
+		f.Devices = append(f.Devices, Device{ID: "my-server-01", Region: "MY", Roles: []string{"PEER"}})
+		f.EgressGrants = append(f.EgressGrants, Grant{Source: "my-server-01", Gateway: "hk-egress-01"})
 		for _, c := range change {
 			c(f)
 		}
@@ -57,18 +60,14 @@ func observe(req *egress.Request) {
 }
 
 // A decision is made for the device that will use it. The rule is scoped to hk-server-02. Another
-// device that is granted the same gateway gets its own decision for the same destination: the
-// rule does not reach it, and there is no request to build. The decision therefore cannot be
-// made for one device and handed to another.
+// ordinary server that is granted the same primary gets its own decision for the same
+// destination: the rule does not reach it, and there is no request to build. A decision therefore
+// cannot be made for one device and handed to another.
 func TestBindingEvaluatesForTheDeviceThatUsesTheRequest(t *testing.T) {
 	inv := selectionFleet(t)
-	compiled, err := policy.CompileWithInventory(selectionPolicy(), inv.PolicyInventory())
+	b, err := inv.Compile(selectionPolicy())
 	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := inv.Bind(compiled)
-	if err != nil {
-		t.Fatalf("Bind: %v", err)
+		t.Fatalf("Compile: %v", err)
 	}
 	inSet := policy.Destination{Domain: "a.corp.example"}
 	d, req, err := b.Request("hk-server-02", inSet)
@@ -111,8 +110,9 @@ func TestBindingEvaluatesForTheDeviceThatUsesTheRequest(t *testing.T) {
 		t.Errorf("changing the request changed the inventory: %+v", again)
 	}
 
-	// Another device, the same destination: its own decision, and no request.
-	d, req, err = b.Request("hk-egress-02", inSet)
+	// The other ordinary server is granted the same primary. Its decision for the same
+	// destination is the policy default, and there is no request to build.
+	d, req, err = b.Request("my-server-01", inSet)
 	if err != nil || req != nil || d.Action.Kind != "deny" || len(d.RuleIDs) != 0 {
 		t.Errorf("a device the rule is not scoped to: want the policy default and no request, got %+v, %v, err %v", d, req, err)
 	}
@@ -129,9 +129,31 @@ func TestBindingEvaluatesForTheDeviceThatUsesTheRequest(t *testing.T) {
 	}
 }
 
-// A decision that no gateway can be told to carry is not bound: a rule with explicit matchers,
-// and a bare any rule with an egress action, name no destination set, and the set is the tag.
-// The decision is returned with the error, so that the caller sees which rule it was.
+// The binding compiles the private view of the inventory. A view that the inventory hands out is
+// a copy, and whatever a caller changes in it does not reach the binding: a destination that
+// exists only in a changed copy is not in the set as far as the binding is concerned.
+func TestCompileBindsThePolicyToTheInventoryOfThePrivateView(t *testing.T) {
+	inv := selectionFleet(t)
+	view := inv.PolicyInventory()
+	set := view.DestinationSets["corp"]
+	set.Matchers = append(set.Matchers, policy.Matcher{Kind: "cidr", Value: "198.51.100.0/24"})
+	view.DestinationSets["corp"] = set
+	if _, err := policy.CompileWithInventory(selectionPolicy(), view); err != nil {
+		t.Fatalf("the changed copy compiles on its own: %v", err)
+	}
+	b, err := inv.Compile(selectionPolicy())
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	d, req, err := b.Request("hk-server-02", policy.Destination{IP: "198.51.100.1"})
+	if err != nil || req != nil || d.Action.Kind != "deny" {
+		t.Errorf("a destination of a changed copy only: want the policy default and no request, got %+v, %v, err %v", d, req, err)
+	}
+}
+
+// A decision that no gateway can be told to carry is not bound. The tag of a request is the
+// destination set a winning rule matched by. A rule with explicit matchers names none, and
+// neither does a bare any rule with an egress action. The decision is returned with the error.
 func TestBindingRefusesADecisionWithoutADestinationSet(t *testing.T) {
 	inv := selectionFleet(t)
 	rule := func(match policy.Matcher) policy.Policy {
@@ -144,18 +166,73 @@ func TestBindingRefusesADecisionWithoutADestinationSet(t *testing.T) {
 		"a rule with an explicit matcher":       rule(policy.Matcher{Kind: "domain_suffix", Value: "*.corp.example"}),
 		"a bare any rule with an egress action": rule(policy.Matcher{Kind: "any"}),
 	} {
-		compiled, err := policy.CompileWithInventory(p, inv.PolicyInventory())
+		b, err := inv.Compile(p)
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
-		}
-		b, err := inv.Bind(compiled)
-		if err != nil {
-			t.Fatal(err)
 		}
 		d, req, err := b.Request("hk-server-02", policy.Destination{Domain: "a.corp.example"})
 		if !errors.Is(err, ErrNoDestinationTag) || req != nil || d.Action.Kind != "egress" || !reflect.DeepEqual(d.RuleIDs, []string{"r"}) {
 			t.Errorf("%s: want the decision, no request and ErrNoDestinationTag, got %+v, %v, %v", name, d, req, err)
 		}
+	}
+}
+
+// The modes of the request are the modes of the action, not the defaults. A rule that declares
+// FAIL_OPEN and TUNNEL reaches the selector that way, and the address family of a destination
+// given as an IP literal is taken from the literal.
+func TestBindingCarriesTheModesOfTheAction(t *testing.T) {
+	inv := selectionFleet(t, func(f *File) { f.Devices[1].Egress.SupportsIPv6 = true }) // the primary carries IPv6
+	p := selectionPolicy()
+	p.Rules[0].Action.FailureMode, p.Rules[0].Action.IPv6Mode = "FAIL_OPEN", "TUNNEL"
+	b, err := inv.Compile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := func(dest policy.Destination) *egress.Request {
+		t.Helper()
+		_, req, err := b.Request("hk-server-02", dest)
+		if err != nil || req == nil {
+			t.Fatalf("%+v: want a request, got %+v, %v", dest, req, err)
+		}
+		return req
+	}
+	req := request(policy.Destination{IP: "203.0.113.8"})
+	if req.FailureMode != egress.FailOpen || req.IPv6Mode != egress.IPv6Tunnel || req.IsIPv6 {
+		t.Errorf("want FAIL_OPEN, TUNNEL and IPv4 for an IPv4 literal, got %+v", req)
+	}
+	observe(req)
+	if got, err := egress.Select(*req); err != nil || got.Path != "EGRESS" {
+		t.Errorf("an IPv4 destination through the gateways: want EGRESS, got %+v, %v", got, err)
+	}
+	// An IPv6 literal is an IPv6 destination: the request says so, and the rule's TUNNEL mode
+	// keeps it on a gateway that carries IPv6, or fails. It never becomes a direct path, not
+	// with FAIL_OPEN and the permission to go direct.
+	req = request(policy.Destination{Domain: "a.corp.example", IP: "2001:db8::1"})
+	if !req.IsIPv6 || req.IPv6Mode != egress.IPv6Tunnel {
+		t.Errorf("an IPv6 literal: want IsIPv6 and TUNNEL, got %+v", req)
+	}
+	observe(req)
+	req.DirectAllowed = true
+	if got, err := egress.Select(*req); err != nil || got.Path != "EGRESS" || got.GatewayID != "hk-egress-01" {
+		t.Errorf("IPv6 in TUNNEL mode: want the gateway that carries IPv6, got %+v, %v", got, err)
+	}
+	req.Candidates[0].Healthy = false // the only gateway that carries IPv6 fails
+	if got, err := egress.Select(*req); !errors.Is(err, egress.ErrNoEligibleGateway) {
+		t.Errorf("IPv6 in TUNNEL mode without a gateway: want an error and no direct path, got %+v, %v", got, err)
+	}
+}
+
+// A destination given only as a DNS name has no address family here. The request leaves IsIPv6
+// for the caller, who knows the address the connection goes to.
+func TestBindingLeavesTheFamilyOfANameToTheCaller(t *testing.T) {
+	inv := selectionFleet(t)
+	b, err := inv.Compile(selectionPolicy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, req, err := b.Request("hk-server-02", policy.Destination{Domain: "a.corp.example"})
+	if err != nil || req == nil || req.IsIPv6 {
+		t.Errorf("a name only: want a request without an address family, got %+v, %v", req, err)
 	}
 }
 
@@ -166,90 +243,41 @@ func TestTheGatewaysOfARuleAreNotTheDevicesThatUseIt(t *testing.T) {
 	inv := selectionFleet(t, func(f *File) {
 		f.EgressGrants = []Grant{{Source: "hk-server-02", Gateway: "hk-egress-01"}, {Source: "hk-egress-01", Gateway: "hk-egress-02"}}
 	})
-	_, err := policy.CompileWithInventory(selectionPolicy(), inv.PolicyInventory())
+	_, err := inv.Compile(selectionPolicy())
 	if err == nil || !strings.Contains(err.Error(), `rule pinned: device "hk-server-02" is not authorized to use backup egress gateway "hk-egress-02"`) {
 		t.Fatalf("want the backup to be reported, got %v", err)
 	}
 }
 
-// A compiled policy and the inventory it was compiled against are one version. The binding
-// refuses a policy that was compiled against another version of the inventory, or against none.
-// A decision of an earlier version must not select a gateway for a destination that the current
-// inventory has taken out of its set.
-func TestBindingRequiresThePolicyOfThisInventoryVersion(t *testing.T) {
-	inv := selectionFleet(t)
-	if _, err := inv.Bind(nil); err == nil {
-		t.Fatal("without a policy nothing can be bound")
-	}
-	// A permissive compile has no inventory. Its rule is written out, because a permissive
-	// compile cannot resolve a destination set.
-	permissive, err := policy.Compile(policy.Policy{Version: 1, Default: policy.Action{Kind: "deny"}, ApprovedGateways: []string{"hk-egress-01"}, Rules: []policy.Rule{{
-		ID: "pinned", Effect: "allow", ComplianceRef: "approval/1", Scope: policy.Scope{Kind: "device", ID: "hk-server-02"},
-		Match: policy.Matcher{Kind: "domain_suffix", Value: "*.corp.example"}, Action: policy.Action{Kind: "egress", Gateway: "hk-egress-01"},
-	}}})
+// A binding is made once and does not change. A new inventory gives a new binding, and the old
+// one keeps answering with what it was made from: who reloads the inventory retires the old
+// binding. A request already returned carries its own copy of the grants of its binding.
+func TestABindingKeepsWhatItWasMadeFrom(t *testing.T) {
+	before := selectionFleet(t)
+	old, err := before.Compile(selectionPolicy())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := inv.Bind(permissive); !errors.Is(err, ErrNotCompiledAgainstInventory) {
-		t.Errorf("a permissive compile: want ErrNotCompiledAgainstInventory, got %v", err)
-	}
-	compiled, err := policy.CompileWithInventory(selectionPolicy(), inv.PolicyInventory())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := inv.Bind(compiled); err != nil {
-		t.Fatalf("the policy of this version binds: %v", err)
-	}
-	// The same fleet with one grant less is another version.
-	other := selectionFleet(t, func(f *File) { f.EgressGrants = f.EgressGrants[:2] })
-	_, err = other.Bind(compiled)
-	if !errors.Is(err, ErrInventoryChanged) || !strings.Contains(err.Error(), inv.Version()) || !strings.Contains(err.Error(), other.Version()) {
-		t.Errorf("want ErrInventoryChanged naming both versions, got %v", err)
-	}
-	compiledAgain, err := policy.CompileWithInventory(selectionPolicy(), other.PolicyInventory())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := other.Bind(compiledAgain); err != nil {
-		t.Errorf("the policy compiled against the other version binds there: %v", err)
-	}
-}
-
-// The version identifies the content of the inventory. The spelling of the file does not matter:
-// an alias for a region, another order of the lists. Anything the compiler or the selector reads
-// does, and so does anything else the record states.
-func TestInventoryVersionIdentifiesTheContent(t *testing.T) {
-	base := selectionFleet(t)
-	if again := selectionFleet(t); again.Version() != base.Version() || base.PolicyInventory().Version != base.Version() {
-		t.Errorf("the version must not change between two loads of one file: %q, %q", again.Version(), base.Version())
-	}
-	same := selectionFleet(t, func(f *File) {
-		f.Devices[0].Region = "香港" // an alias of HK
-		f.EgressGrants[0], f.EgressGrants[2] = f.EgressGrants[2], f.EgressGrants[0]
-		f.DestinationSets[0], f.DestinationSets[1] = f.DestinationSets[1], f.DestinationSets[0]
-	})
-	if same.Version() != base.Version() {
-		t.Errorf("the spelling of the file must not change the version: %q and %q", same.Version(), base.Version())
-	}
-	changes := map[string]func(*File){
-		"a grant":                      func(f *File) { f.EgressGrants = f.EgressGrants[:2] },
-		"a membership":                 func(f *File) { f.Devices[1].Groups = []string{"servers"} },
-		"a role":                       func(f *File) { f.Devices[0].Roles = append(f.Devices[0].Roles, "RELAY") },
-		"a gateway that is disabled":   func(f *File) { f.Devices[1].Egress.Enabled = false },
-		"a gateway's address families": func(f *File) { f.Devices[2].Egress.SupportsIPv6 = true },
-		"a gateway's accepted sets":    func(f *File) { f.Devices[2].Egress.DestinationSets = []string{"corp", "docs"} },
-		"a destination of a set":       func(f *File) { f.DestinationSets[0].Matchers[0].Value = "docs.example.net" },
-		"a confirmation of a set":      func(f *File) { f.DestinationSets[0].ComplianceRef = "approvals/destinations/other" },
-		"a version of a set":           func(f *File) { f.DestinationSets[0].Version = 3 },
-		"a group":                      func(f *File) { f.Groups = append(f.Groups, "builders") },
-		"a device in another region":   func(f *File) { f.Devices[0].Region = "MY" },
-	}
-	for name, change := range changes {
-		if inv := selectionFleet(t, change); inv.Version() == base.Version() {
-			t.Errorf("%s: must change the version", name)
+	// The grant of the device to the primary is revoked in the new inventory. There the rule
+	// no longer compiles: the device of the rule is not granted its gateway.
+	after := selectionFleet(t, func(f *File) {
+		var kept []Grant
+		for _, g := range f.EgressGrants {
+			if g != (Grant{Source: "hk-server-02", Gateway: "hk-egress-01"}) {
+				kept = append(kept, g)
+			}
 		}
+		f.EgressGrants = kept
+	})
+	if _, err := after.Compile(selectionPolicy()); err == nil {
+		t.Fatal("without the grant the compiler must refuse the rule")
 	}
-	if len(base.Version()) != 64 {
-		t.Errorf("the version is a SHA-256 digest in hexadecimal: %q", base.Version())
+	_, req, err := old.Request("hk-server-02", policy.Destination{Domain: "a.corp.example"})
+	if err != nil || req == nil {
+		t.Fatalf("the old binding still answers with what it was made from: %+v, %v", req, err)
+	}
+	observe(req)
+	if got, err := egress.Select(*req); err != nil || got.GatewayID != "hk-egress-01" {
+		t.Errorf("the old binding still selects the gateway it was granted: got %+v, %v", got, err)
 	}
 }

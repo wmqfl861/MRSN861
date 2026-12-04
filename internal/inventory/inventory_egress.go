@@ -4,27 +4,18 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/netip"
 	"slices"
 
 	"github.com/wmqfl861/MRSN861/internal/egress"
 	"github.com/wmqfl861/MRSN861/internal/policy"
 )
 
-var (
-	// ErrNoDestinationTag is returned by Binding.Request for an egress decision that no gateway
-	// can be told to carry. The destination set is the tag of a selection, and a rule with
-	// explicit matchers, or a bare any rule, names no set. The decision is returned with it.
-	ErrNoDestinationTag = errors.New("the decision names no destination set")
-
-	// ErrNotCompiledAgainstInventory is returned by Bind for a policy that was compiled
-	// permissively, or against an inventory built without a version. Nothing of it can be bound.
-	ErrNotCompiledAgainstInventory = errors.New("the policy was not compiled against a versioned inventory")
-
-	// ErrInventoryChanged is returned by Bind for a policy that was compiled against another
-	// version of the inventory. A decision of that policy may name a destination set whose
-	// content has changed since.
-	ErrInventoryChanged = errors.New("the policy was compiled against another version of the inventory")
-)
+// ErrNoDestinationTag is returned by Binding.Request for an egress decision that no gateway can
+// be told to carry. The tag of a request is the destination set that a winning rule matched by. A
+// decision made only by rules with explicit matchers, or by a bare any rule, names none. The
+// decision is returned with it.
+var ErrNoDestinationTag = errors.New("the decision names no destination set")
 
 // Authorizations returns the grants as the snapshot egress.Select reads from
 // Request.GatewayAuthorizations: Authorizations()[source][gateway] is true exactly for the grants
@@ -56,30 +47,29 @@ func (i *Inventory) GatewayCandidate(id string) (egress.Candidate, bool) {
 	}, true
 }
 
-// Binding is a compiled policy together with the inventory it was compiled against, at one
-// version. A decision is evaluated through it for the device that will use the request, and the
-// request is built from that decision and that inventory. A decision therefore cannot be made for
-// one device and handed to another, and it cannot outlive the version of the inventory it was
-// made against.
+// Binding is a compiled policy together with the inventory it was compiled against. A decision is
+// evaluated through it for the device that will use the request, and the request is built from
+// that decision and that inventory. A decision therefore cannot be made for one device and handed
+// to another, and the policy cannot be one that was compiled against anything but this inventory.
+//
+// A binding is made once and does not change. A new inventory is a new binding; see Compile.
 type Binding struct {
 	inv      *Inventory
 	compiled *policy.Compiled
 }
 
-// Bind joins a policy compiled with CompileWithInventory to the inventory it was compiled
-// against. The compiled policy keeps the version of that inventory; a policy of another version
-// is refused, because a decision of an earlier version could otherwise name a destination set
-// whose content has changed, and select a gateway for a destination that is no longer in it.
-func (i *Inventory) Bind(compiled *policy.Compiled) (*Binding, error) {
-	if compiled == nil {
-		return nil, errors.New("the policy is required")
-	}
-	version := compiled.InventoryVersion()
-	switch {
-	case version == "":
-		return nil, fmt.Errorf("%w: compile it with the inventory's PolicyInventory, which carries the version", ErrNotCompiledAgainstInventory)
-	case version != i.version:
-		return nil, fmt.Errorf("%w: the policy has %s, the inventory is %s; compile it again against this inventory and evaluate afresh", ErrInventoryChanged, version, i.version)
+// Compile compiles the policy against this inventory and returns the binding of the two. It uses
+// the private view of the inventory: the copy that PolicyInventory hands out is the caller's, and
+// whatever is changed in it never reaches what the compiled policy expands a destination set to.
+//
+// A binding keeps answering with what it was made from. Who reloads the inventory compiles the
+// policy against the new inventory and retires the old binding; a grant revoked in the new
+// inventory does not reach a request that the old binding already returned, which carries its own
+// copy of the grants.
+func (i *Inventory) Compile(p policy.Policy) (*Binding, error) {
+	compiled, err := policy.CompileWithInventory(p, i.view.Clone())
+	if err != nil {
+		return nil, err
 	}
 	return &Binding{inv: i, compiled: compiled}, nil
 }
@@ -91,13 +81,15 @@ func (i *Inventory) Bind(compiled *policy.Compiled) (*Binding, error) {
 // This is the one place where an action becomes a selector request. The primary and the backup
 // of an action are a FIXED selection: the request names them as the configured gateways, in that
 // order, and the selector keeps that order. Validation of a policy relies on this. It does not
-// count the gateways of a rule as devices that can use the rule, because the selector refuses a
-// FIXED request whose source is one of the configured gateways.
+// count the gateways of a rule as devices that can use the rule: a gateway never uses itself, and
+// a FIXED request that reaches the selection of a gateway, which is an IPv4 request or an IPv6
+// one in TUNNEL mode, is refused when its source is one of the configured gateways.
 //
-// The request carries the gateways in the state the inventory defines and the grants of the
-// fleet. It carries no observation. The caller sets Now, IsIPv6, DirectAllowed and its current
-// selection, and adds health, reachability and a measurement to every candidate, before it calls
-// egress.Select: a candidate without a current measurement is never eligible.
+// The request carries the gateways in the state the inventory defines, the grants of the fleet,
+// and the address family of a destination given as an IP literal. It carries no observation. The
+// caller sets Now and DirectAllowed, sets IsIPv6 for a destination given only as a DNS name, and
+// adds health, reachability and a measurement to every candidate, before it calls egress.Select:
+// a candidate without a current measurement is never eligible.
 func (b *Binding) Request(source string, d policy.Destination) (policy.Decision, *egress.Request, error) {
 	if source == "" {
 		return policy.Decision{}, nil, errors.New("the source device is required")
@@ -112,7 +104,7 @@ func (b *Binding) Request(source string, d policy.Destination) (policy.Decision,
 		return decision, nil, nil
 	}
 	if decision.DestinationSet == "" {
-		return decision, nil, fmt.Errorf("%w: a rule with explicit matchers, or a bare any rule, has no tag to hand to a gateway", ErrNoDestinationTag)
+		return decision, nil, fmt.Errorf("%w: no rule that matched names a set, so there is no tag to hand to a gateway", ErrNoDestinationTag)
 	}
 	req := &egress.Request{
 		Mode:                  egress.ModeFixed,
@@ -122,6 +114,11 @@ func (b *Binding) Request(source string, d policy.Destination) (policy.Decision,
 		FailureMode:           egress.FailureMode(decision.Action.FailureMode),
 		IPv6Mode:              egress.IPv6Mode(decision.Action.IPv6Mode),
 		GatewayAuthorizations: b.inv.Authorizations(),
+	}
+	// The destination has been validated by the evaluation. An IPv4-mapped literal is an IPv4
+	// destination.
+	if ip, err := netip.ParseAddr(d.IP); err == nil {
+		req.IsIPv6 = ip.Is6() && !ip.Is4In6()
 	}
 	configured := []string{decision.Action.Gateway}
 	if decision.Action.BackupGateway != "" {

@@ -89,11 +89,6 @@ type Inventory struct {
 	// GatewayDestinationSets[gateway] lists the destination sets the gateway forwards to. The
 	// gateway forwards nothing else.
 	GatewayDestinationSets map[string][]string
-
-	// Version identifies the content of the inventory. The strict compile keeps it, so that a
-	// decision can later be bound to the same version of the inventory. An inventory built by
-	// hand has none, and nothing can be bound to a policy compiled against it.
-	Version string
 }
 
 // Membership is where a device is: its region code and the groups it belongs to.
@@ -141,19 +136,13 @@ type compiledRule struct {
 }
 
 // Compiled is a policy in the form Evaluate reads. A strict compile also keeps the inventory it
-// was compiled against, as a private copy, and checks every context against it. It keeps the
-// version of that inventory as well.
+// was compiled against, as a private copy, and checks every context against it.
 type Compiled struct {
-	policy           Policy
-	rules            []compiledRule
-	usesL4           bool
-	inventory        *Inventory // nil for the permissive compile
-	inventoryVersion string     // "" for the permissive compile and for an inventory without a version
+	policy    Policy
+	rules     []compiledRule
+	usesL4    bool
+	inventory *Inventory // nil for the permissive compile
 }
-
-// InventoryVersion is the version of the inventory the policy was compiled against, or "" for a
-// permissive compile or for an inventory that has no version.
-func (c *Compiled) InventoryVersion() string { return c.inventoryVersion }
 
 // Compile is the permissive form: scope IDs are not checked, and a context is evaluated exactly
 // as it is given. A rule that names a region, group or device no inventory knows compiles, and
@@ -294,13 +283,13 @@ func compile(p Policy, inv *Inventory) (*Compiled, error) {
 		// The compiled result keeps its own copy: a later change to the caller's inventory
 		// must not change what the compiled policy checks a context against.
 		out.inventory = inv.Clone()
-		out.inventoryVersion = inv.Version
 	}
 	return out, nil
 }
 
 // validateAction checks an action against the approved gateways and fills in the defaults of an
-// egress action, so that every decision carries what the egress selector needs.
+// egress action, so that a compiled decision carries the modes the egress selector needs. The
+// tag of a selection is not part of the action: it is the destination set a rule matched by.
 func validateAction(a *Action, approved map[string]bool) error {
 	switch a.Kind {
 	case "direct", "deny":
