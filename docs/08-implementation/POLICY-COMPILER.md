@@ -17,7 +17,7 @@ Evaluation follows ROUTING-AND-EGRESS §4, in this order:
 - Two allow rules of one scope with the same matcher kind and value and overlapping predicates but different actions are a compile-time error (§4 step 4). Actions differ when any field differs: kind, gateway, backup gateway, failure mode or IPv6 mode.
 - A bare `any` rule is a scoped default and a predicated `any` rule a destination rule. They never compete, so they are not a conflict.
 - Rules of two different groups compete only for a device that is in both groups. With the memberships of the inventory that conflict is found at compile time; without an inventory it is rejected at evaluation time.
-- A rule may match a destination set by its ID (`kind: set`). It then matches every member of the set and has, within its scope, the specificity of the member that matches: an exact name of the set beats a suffix written on another rule. Its protocol and port are predicates of every member. An allow rule and a deny rule can match by set alike.
+- A rule may match a destination set by its ID (`kind: set`). It then matches every member of the set and has, within its scope, the specificity of the member that matches: an exact name of the set beats a suffix written on another rule. Its protocol and port are predicates of every member. An allow rule and a deny rule can match by set alike. The decision names the set in `destination_set`, which is the tag the egress selector needs for the gateway; it is left out for a rule with explicit matchers and for the policy default.
 - Egress must reference an approved gateway (see below), and a device of the rule's scope must be granted that gateway.
 - Default action can be direct or deny, not egress.
 
@@ -79,12 +79,15 @@ The inventory is the owner's record of the fleet; [INVENTORY](INVENTORY.md) defi
 - Without a device, an empty field means no scope of that kind and is allowed.
 
 ### Egress rules against the inventory
-Validation applies the hard filters of ROUTING-AND-EGRESS §6 that it can decide for the whole fleet. Each is checked for the primary and for the backup gateway:
+Validation applies the conditions of ROUTING-AND-EGRESS §6 that it can decide from the inventory for the whole fleet. Each is checked for the primary and for the backup gateway:
 
-- A device of the rule's scope must be granted the gateway. For a device scope that is the device itself. For a group, a region or the global scope it is enough that one device of the scope is granted; the others fail closed when they are selected. An inventory without grants authorizes nobody.
+- A device of the rule's scope must be granted the gateway. For a device scope that is the device itself. For a group, a region or the global scope it is enough that one device of the scope is granted; the other devices cannot select that gateway. An inventory without grants authorizes nobody.
+- The gateways of the rule are not such devices. A gateway never uses itself, and a rule with a backup is used in FIXED mode, where the egress selector refuses a source that is one of the configured gateways. A backup that only the primary gateway is granted is therefore rejected. The primary and the backup may be granted to different devices.
 - A rule that matches by destination set needs a gateway that accepts that set. A rule with explicit matchers names no set; its matchers are not compared with the sets of its gateway.
 
-A rule that fails either check could never be used by any device. It is reported before deployment instead of failing closed everywhere at run time. The scoped defaults (bare `any` rules with an egress action) are checked like any other egress rule.
+The scoped defaults (bare `any` rules with an egress action) are checked like any other egress rule.
+
+These checks reject a rule that no device of its scope could use. They do not prove that a rule works. Reachability, health and measurements, the destination itself, and the gateway's own enforcement of its sets are not checked here.
 
 ## Command line
 ```
@@ -106,9 +109,9 @@ Route selection never grants access. Substrate ACL and service authorization rem
 ## Current limitations
 JSON only; no NetBird adapter; no DNS resolution; no route/firewall mutation; no OS protocol/port enforcement. The caller supplies the intended DNS name, IP address, or both. Shared CDN and encrypted DNS limitations remain.
 
-Validation proves that an egress rule can be used by at least one device of its scope. It does not report the devices of that scope that are not granted the gateway; they fail closed when they are selected. A rule with explicit matchers is not compared with the destination sets of its gateway, because it names no set. The gateway's own enforcement of its sets, at run time, is not implemented: the inventory records what it should forward.
+Validation shows that at least one device of a rule's scope is granted its gateway. It does not report the other devices of that scope. They cannot select the gateway; what then happens to their traffic is the egress selector's decision, and with FAIL_OPEN and a direct permission that decision is a direct path (see [EGRESS-SELECTOR](EGRESS-SELECTOR.md), failure behavior). A rule with explicit matchers is not compared with the destination sets of its gateway, because it names no set. The shipped policy therefore matches every egress rule by set. The gateway's own enforcement of its sets, at run time, is not implemented: the inventory records what it should forward.
 
 The grants and the destination sets reach the running selector only through the snapshot and the candidates that a caller supplies from the inventory (see [EGRESS-SELECTOR](EGRESS-SELECTOR.md)). Nothing installs a route, configures a gateway or proxies traffic from them. Whole-fleet loop detection and destination probes remain release requirements.
 
 ## Verification
-go test ./..., go vet ./..., and both mrsn-policy-check commands on `examples/` are required, with `--inventory examples/inventory.json --regions configs/regions.json`. The permissive mode cannot read the shipped policy, which matches one rule by destination set; it is exercised on the same policy with that rule written out. Integration tests against pinned NetBird and real networks remain separate G0/G1 requirements.
+go test ./..., go vet ./..., and both mrsn-policy-check commands on `examples/` are required, with `--inventory examples/inventory.json --regions configs/regions.json`. The permissive mode cannot read the shipped policy, which matches its egress rules by destination set; it is exercised on the same policy with those rules written out. Integration tests against pinned NetBird and real networks remain separate G0/G1 requirements.

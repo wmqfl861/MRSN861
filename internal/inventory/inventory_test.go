@@ -267,7 +267,7 @@ func TestShippedExampleLoads(t *testing.T) {
 	if want := []string{"hk-egress-01", "hk-egress-02"}; !reflect.DeepEqual(inv.PolicyInventory().EgressGateways, want) {
 		t.Errorf("example egress gateways: got %v, want %v", inv.PolicyInventory().EgressGateways, want)
 	}
-	if want := []string{"corp-services"}; !reflect.DeepEqual(inv.setIDs, want) {
+	if want := []string{"corp-services", "docs-cidr"}; !reflect.DeepEqual(inv.setIDs, want) {
 		t.Errorf("example destination sets: got %v, want %v", inv.setIDs, want)
 	}
 }

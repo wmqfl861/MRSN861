@@ -20,9 +20,8 @@
       "id": "hk-device-pinned",
       "effect": "allow",
       "scope": { "kind": "device", "id": "hk-server-02" },
-      "match": { "kind": "cidr", "value": "203.0.113.0/24", "protocol": "tcp", "port": 443 },
-      "action": { "kind": "egress", "gateway": "hk-egress-01" },
-      "compliance_ref": "approvals/destinations/203-0-113-0-24"
+      "match": { "kind": "set", "value": "docs-cidr", "protocol": "tcp", "port": 443 },
+      "action": { "kind": "egress", "gateway": "hk-egress-01" }
     }
   ]
 }

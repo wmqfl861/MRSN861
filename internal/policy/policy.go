@@ -57,6 +57,10 @@ type Decision struct {
 	RuleIDs   []string `json:"rule_ids,omitempty"`
 	Reason    string   `json:"reason"`
 	ScopeKind string   `json:"scope_kind,omitempty"`
+	// DestinationSet is the destination set the rule matched by. It is the tag the egress
+	// selector needs for the gateway. It is empty for a rule with explicit matchers and for the
+	// policy default.
+	DestinationSet string `json:"destination_set,omitempty"`
 }
 
 // Inventory is the owner-maintained inventory and the only source of known scope IDs, of the
@@ -128,6 +132,7 @@ type compiledRule struct {
 	Rule
 	rank, specificity int
 	prefix            netip.Prefix
+	set               string // the destination set the rule matched by, or ""
 }
 
 // Compiled is a policy in the form Evaluate reads. A strict compile also keeps the inventory it
@@ -239,13 +244,13 @@ func compile(p Policy, inv *Inventory) (*Compiled, error) {
 		}
 		// A rule that matches by destination set becomes one compiled rule per matcher of the
 		// set. Each takes the specificity of its matcher and the predicates of the rule.
-		members := []Matcher{r.Match}
+		members, setID := []Matcher{r.Match}, ""
 		if r.Match.Kind == "set" {
 			set, err := destinationSet(r.Match.Value, inv)
 			if err != nil {
 				return nil, fmt.Errorf("rule %s: %w", r.ID, err)
 			}
-			members = set.Matchers
+			members, setID = set.Matchers, r.Match.Value
 		}
 		for _, member := range members {
 			m := member
@@ -262,7 +267,7 @@ func compile(p Policy, inv *Inventory) (*Compiled, error) {
 			}
 			rule := r
 			rule.Match = m
-			out.rules = append(out.rules, compiledRule{Rule: rule, rank: rank, specificity: spec, prefix: prefix})
+			out.rules = append(out.rules, compiledRule{Rule: rule, rank: rank, specificity: spec, prefix: prefix, set: setID})
 		}
 		if r.Match.Protocol != "" || r.Match.Port != 0 {
 			out.usesL4 = true

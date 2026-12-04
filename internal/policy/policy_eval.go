@@ -73,7 +73,7 @@ func (c *Compiled) Evaluate(ctx Context, d Destination) (Decision, error) {
 			continue
 		}
 		if r.Effect == "deny" {
-			return Decision{Action: Action{Kind: "deny"}, RuleIDs: []string{r.ID}, Reason: "security deny rule", ScopeKind: r.Scope.Kind}, nil
+			return Decision{Action: Action{Kind: "deny"}, RuleIDs: []string{r.ID}, Reason: "security deny rule", ScopeKind: r.Scope.Kind, DestinationSet: r.set}, nil
 		}
 		if isScopedDefault(r) {
 			defaults = append(defaults, r)
@@ -114,7 +114,7 @@ func pick(found []compiledRule, reason string) (Decision, error) {
 			return Decision{}, fmt.Errorf("policy conflict: equal-precedence rules %s have different actions", strings.Join(ids, ", "))
 		}
 	}
-	return Decision{Action: best.Action, RuleIDs: ids, Reason: reason, ScopeKind: best.Scope.Kind}, nil
+	return Decision{Action: best.Action, RuleIDs: ids, Reason: reason, ScopeKind: best.Scope.Kind, DestinationSet: best.set}, nil
 }
 
 // matches assumes a destination that normalizeDestination has already accepted.

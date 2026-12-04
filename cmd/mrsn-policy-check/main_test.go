@@ -43,18 +43,43 @@ var inventoryFlags = []string{"--inventory", filepath.Join(examples, "inventory.
 // main.go, so that a change to the wording has to be made knowingly.
 const noticeLine = "no inventory was supplied: unknown scope IDs are not checked; pass --inventory inventory.json --regions regions.json to check them"
 
-// The shipped policy matches one rule by destination set, and a set is defined by the inventory.
-// The permissive mode has no inventory, so its cases read the same policy with that rule written
-// out. That the shipped policy itself is refused there is TestPermissiveModeCannotResolveADestinationSet.
+// The shipped policy matches by destination set, and a set is defined by the inventory. The
+// permissive mode has no inventory, so its cases read the same policy with every set rule
+// written out: the matcher of the set (each shipped set has one) on the rule, with the set's
+// compliance reference. That the shipped policy itself is refused there is
+// TestPermissiveModeCannotResolveADestinationSet.
 func policyWithoutSet(t *testing.T) string {
 	t.Helper()
-	b := mustRead(t, filepath.Join(examples, "policy.json"))
-	const set = `"match": { "kind": "set", "value": "corp-services" }`
-	if !strings.Contains(string(b), set) {
-		t.Fatalf("examples/policy.json no longer contains %s", set)
+	var p policy.Policy
+	if err := strictjson.Decode(mustRead(t, filepath.Join(examples, "policy.json")), &p); err != nil {
+		t.Fatal(err)
 	}
-	written := `"match": { "kind": "domain_suffix", "value": "*.corp.example" }, "compliance_ref": "approvals/destinations/corp-example"`
-	return writeFile(t, "policy.json", strings.Replace(string(b), set, written, 1))
+	var f inventory.File
+	if err := strictjson.Decode(mustRead(t, filepath.Join(examples, "inventory.json")), &f); err != nil {
+		t.Fatal(err)
+	}
+	sets := make(map[string]inventory.DestinationSet, len(f.DestinationSets))
+	for _, set := range f.DestinationSets {
+		sets[set.ID] = set
+	}
+	for i := range p.Rules {
+		r := &p.Rules[i]
+		if r.Match.Kind != "set" {
+			continue
+		}
+		set, ok := sets[r.Match.Value]
+		if !ok || len(set.Matchers) != 1 {
+			t.Fatalf("the shipped set %s has to exist and to have one matcher, to be written out on a rule", r.Match.Value)
+		}
+		// The protocol and port of the rule stay on the rule.
+		r.Match.Kind, r.Match.Value = set.Matchers[0].Kind, set.Matchers[0].Value
+		r.ComplianceRef = set.ComplianceRef
+	}
+	b, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return writeFile(t, "policy.json", string(b))
 }
 
 func TestValidateExamples(t *testing.T) {
@@ -91,10 +116,11 @@ func TestEvalWithADestinationSet(t *testing.T) {
 	// The shipped policy has a rule with a protocol/port predicate, so a destination names both.
 	code, stdout, stderr := eval(`{"domain":"api.corp.example","protocol":"tcp","port":443}`)
 	want := policy.Decision{
-		Action:    policy.Action{Kind: "egress", Gateway: "hk-egress-01", BackupGateway: "hk-egress-02", FailureMode: "FAIL_CLOSED", IPv6Mode: "BLOCK"},
-		RuleIDs:   []string{"cn-own-service-via-hk"},
-		Reason:    "destination rule: narrowest scope, then most specific match",
-		ScopeKind: "region",
+		Action:         policy.Action{Kind: "egress", Gateway: "hk-egress-01", BackupGateway: "hk-egress-02", FailureMode: "FAIL_CLOSED", IPv6Mode: "BLOCK"},
+		RuleIDs:        []string{"cn-own-service-via-hk"},
+		Reason:         "destination rule: narrowest scope, then most specific match",
+		ScopeKind:      "region",
+		DestinationSet: "corp-services",
 	}
 	var got policy.Decision
 	if err := json.Unmarshal([]byte(stdout), &got); code != 0 || err != nil || stderr != "" || !reflect.DeepEqual(got, want) {
@@ -117,39 +143,52 @@ func TestEvalWithADestinationSet(t *testing.T) {
 }
 
 func TestEvalExample(t *testing.T) {
+	// The rule matches by destination set, and the decision names the set: that is the tag the
+	// egress selector needs for the gateway.
 	want := policy.Decision{
-		Action:    policy.Action{Kind: "egress", Gateway: "hk-egress-01", FailureMode: "FAIL_CLOSED", IPv6Mode: "BLOCK"},
-		RuleIDs:   []string{"hk-device-pinned"},
-		Reason:    "destination rule: narrowest scope, then most specific match",
-		ScopeKind: "device",
+		Action:         policy.Action{Kind: "egress", Gateway: "hk-egress-01", FailureMode: "FAIL_CLOSED", IPv6Mode: "BLOCK"},
+		RuleIDs:        []string{"hk-device-pinned"},
+		Reason:         "destination rule: narrowest scope, then most specific match",
+		ScopeKind:      "device",
+		DestinationSet: "docs-cidr",
 	}
-	var outputs []string
-	for name, tc := range map[string]struct {
+	var strict, permissive policy.Decision
+	for _, tc := range []struct {
+		name   string
 		flags  []string
 		policy string
+		set    string
 		stderr string
 	}{
-		"without inventory": {nil, policyWithoutSet(t), noticeLine + "\n"},
-		"with inventory":    {inventoryFlags, filepath.Join(examples, "policy.json"), ""},
+		// The written-out rule of the permissive mode names no set.
+		{"without inventory", nil, policyWithoutSet(t), "", noticeLine + "\n"},
+		{"with inventory", inventoryFlags, filepath.Join(examples, "policy.json"), "docs-cidr", ""},
 	} {
 		files := []string{tc.policy, filepath.Join(examples, "context.json"), filepath.Join(examples, "destination.json")}
 		code, stdout, stderr := cli(t, append(append([]string{"eval"}, tc.flags...), files...)...)
-		outputs = append(outputs, stdout)
 		var got policy.Decision
 		if err := json.Unmarshal([]byte(stdout), &got); err != nil {
-			t.Fatalf("%s: stdout is not a decision: %v\n%s", name, err, stdout)
+			t.Fatalf("%s: stdout is not a decision: %v\n%s", tc.name, err, stdout)
 		}
-		if code != 0 || stderr != tc.stderr || !reflect.DeepEqual(got, want) {
-			t.Errorf("%s: want exit 0, %+v and stderr %q, got exit %d, %+v, stderr %q", name, want, tc.stderr, code, got, stderr)
+		expect := want
+		expect.DestinationSet = tc.set
+		if code != 0 || stderr != tc.stderr || !reflect.DeepEqual(got, expect) {
+			t.Errorf("%s: want exit 0, %+v and stderr %q, got exit %d, %+v, stderr %q", tc.name, expect, tc.stderr, code, got, stderr)
 		}
 		if !strings.HasPrefix(stdout, "{\n  \"action\": {\n") {
-			t.Errorf("%s: output must stay indented JSON, got %q", name, stdout)
+			t.Errorf("%s: output must stay indented JSON, got %q", tc.name, stdout)
+		}
+		if tc.set == "" {
+			permissive = got
+		} else {
+			strict = got
 		}
 	}
-	// The notice is the only difference between the two modes, and it goes to stderr: a rule that
-	// matches by set answers exactly what the same matchers answer when they are written out.
-	if outputs[0] != outputs[1] {
-		t.Errorf("stdout must be byte-for-byte the same with and without an inventory:\n%s\n%s", outputs[0], outputs[1])
+	// A rule that matches by set answers what the same matchers answer when they are written
+	// out. The notice is the other difference between the two modes, and it goes to stderr.
+	strict.DestinationSet = ""
+	if !reflect.DeepEqual(strict, permissive) {
+		t.Errorf("the decision must be the same with and without an inventory, apart from the destination set:\nstrict     %+v\npermissive %+v", strict, permissive)
 	}
 }
 
@@ -497,6 +536,30 @@ func TestValidateWithInventoryChecksEgressGrants(t *testing.T) {
 	path := policyWith("hk-server-02", `"gateway":"hk-egress-01"`)
 	if code, stdout, stderr := cli(t, "validate", "--inventory", filepath.Join(examples, "inventory.json"), "--regions", regionsFile, path); code != 0 || stdout != "policy valid\n" || stderr != "" {
 		t.Errorf("a granted pair: want exit 0 and a valid policy, got exit %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+}
+
+// Every egress rule of the shipped policy matches by destination set. A gateway is tagged with
+// the sets it accepts, so a rule with explicit matchers would send its traffic under no set the
+// gateway lists. The compiler does not compare such a rule with the sets of its gateway; the
+// example must not show the form.
+func TestShippedPolicyMatchesEveryEgressRuleBySet(t *testing.T) {
+	var p policy.Policy
+	if err := strictjson.Decode(mustRead(t, filepath.Join(examples, "policy.json")), &p); err != nil {
+		t.Fatal(err)
+	}
+	egress := 0
+	for _, r := range p.Rules {
+		if r.Effect != "allow" || r.Action.Kind != "egress" {
+			continue
+		}
+		egress++
+		if r.Match.Kind != "set" {
+			t.Errorf("rule %s routes through a gateway without matching by a destination set", r.ID)
+		}
+	}
+	if egress == 0 {
+		t.Fatal("the shipped policy must have egress rules")
 	}
 }
 

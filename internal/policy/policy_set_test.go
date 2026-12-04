@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"encoding/json"
 	"reflect"
 	"strings"
 	"testing"
@@ -57,9 +58,14 @@ func TestSetMatcherMatchesEveryMember(t *testing.T) {
 			if d.Action.Kind != "deny" || len(d.RuleIDs) != 0 {
 				t.Errorf("%s: want the policy default, got %+v", name, d)
 			}
-		} else if d.Action.Kind != "egress" || !reflect.DeepEqual(d.RuleIDs, []string{tc.want}) {
-			t.Errorf("%s: want egress by %s, got %+v", name, tc.want, d)
+		} else if d.Action.Kind != "egress" || !reflect.DeepEqual(d.RuleIDs, []string{tc.want}) || d.DestinationSet != "corp" {
+			t.Errorf("%s: want egress by %s with the destination set named, got %+v", name, tc.want, d)
 		}
+	}
+	// The rule is still scoped to its device: another device does not reach it. The policy
+	// default is deny here too, so what tells the two apart is that no rule is named.
+	if d, err := compiled.Evaluate(Context{DeviceID: "cn-server-01"}, Destination{Domain: "api.corp.example"}); err != nil || d.Action.Kind != "deny" || len(d.RuleIDs) != 0 {
+		t.Errorf("cn-server-01: want the policy default with no rule named, got %+v, %v", d, err)
 	}
 }
 
@@ -86,16 +92,49 @@ func TestSetMatcherDeniesEveryMember(t *testing.T) {
 			continue
 		}
 		if tc.want == "" {
-			if d.Action.Kind != "direct" || len(d.RuleIDs) != 0 {
+			if d.Action.Kind != "direct" || len(d.RuleIDs) != 0 || d.DestinationSet != "" {
 				t.Errorf("%s: want the policy default, got %+v", name, d)
 			}
-		} else if d.Action.Kind != "deny" || !reflect.DeepEqual(d.RuleIDs, []string{tc.want}) {
-			t.Errorf("%s: want a deny by %s, got %+v", name, tc.want, d)
+		} else if d.Action.Kind != "deny" || !reflect.DeepEqual(d.RuleIDs, []string{tc.want}) || d.DestinationSet != "corp" {
+			t.Errorf("%s: want a deny by %s with the destination set named, got %+v", name, tc.want, d)
 		}
 	}
-	// The rule is still scoped: another device does not reach it.
-	if d, err := compiled.Evaluate(Context{DeviceID: "cn-server-01"}, Destination{Domain: "api.corp.example"}); err != nil || d.Action.Kind != "deny" {
-		t.Errorf("cn-server-01: want the policy default, got %+v, %v", d, err)
+}
+
+// A decision names the destination set its rule matched by. That is the tag the egress selector
+// needs for the gateway, so a caller that holds only the decision does not have to look the set
+// up in the policy and the inventory. A rule with explicit matchers names no set.
+func TestDecisionNamesTheDestinationSet(t *testing.T) {
+	p := Policy{Version: 1, Default: Action{Kind: "deny"}, Rules: []Rule{
+		setRule("via-corp"),
+		egressRule("explicit", Scope{Kind: "device", ID: "cn-server-01"}, Matcher{Kind: "domain_suffix", Value: "*.other.example"}, Action{Kind: "egress", Gateway: "hk-egress-01"}),
+	}}
+	compiled, err := CompileWithInventory(p, setInventory())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		ctx     Context
+		d       Destination
+		wantSet string
+	}{
+		"a rule that matches by set":      {Context{DeviceID: "hk-server-02"}, Destination{Domain: "a.corp.example"}, "corp"},
+		"a rule with an explicit matcher": {Context{DeviceID: "cn-server-01"}, Destination{Domain: "a.other.example"}, ""},
+		"a destination no rule matches":   {Context{DeviceID: "hk-server-02"}, Destination{Domain: "a.elsewhere.example"}, ""},
+	} {
+		d, err := compiled.Evaluate(tc.ctx, tc.d)
+		if err != nil || d.DestinationSet != tc.wantSet {
+			t.Errorf("%s: want destination set %q, got %+v, %v", name, tc.wantSet, d, err)
+		}
+	}
+	// The decision is JSON with the set in it, for a caller that reads the command's output.
+	b, err := json.Marshal(Decision{Action: Action{Kind: "egress", Gateway: "g"}, RuleIDs: []string{"r"}, Reason: "why", ScopeKind: "device", DestinationSet: "corp"})
+	if err != nil || !strings.Contains(string(b), `"destination_set":"corp"`) {
+		t.Errorf("the destination set is part of the JSON decision: %s, %v", b, err)
+	}
+	plain, err := json.Marshal(Decision{Action: Action{Kind: "direct"}, Reason: "policy default"})
+	if err != nil || strings.Contains(string(plain), "destination_set") {
+		t.Errorf("without a set the field is left out: %s, %v", plain, err)
 	}
 }
 
