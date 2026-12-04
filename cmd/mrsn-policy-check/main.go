@@ -138,11 +138,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 		if err := readJSON(files[1], &c); err != nil {
 			return fail(stderr, "%v", err)
 		}
-		// An unknown device, region or group would fall back to the broader scopes and still get a decision.
+		// An unknown device, region or group would fall back to the broader scopes and still get a
+		// decision. The context must also agree with the membership of its device; the inventory
+		// then completes it, so that no scope of the device is left out of the evaluation.
 		if inv != nil {
-			if err := inv.PolicyInventory().CheckContext(c); err != nil {
+			resolved, err := inv.PolicyInventory().ResolveContext(c)
+			if err != nil {
 				return fail(stderr, "invalid context: %v", err)
 			}
+			c = resolved
 		}
 		if err := readJSON(files[2], &d); err != nil {
 			return fail(stderr, "%v", err)

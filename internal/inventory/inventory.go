@@ -138,11 +138,16 @@ func New(f File, reg *regions.Registry) (*Inventory, error) {
 	}
 	slices.Sort(inv.ids)
 	slices.Sort(inv.gateways)
+	memberships := make(map[string]policy.Membership, len(inv.devices))
+	for id, d := range inv.devices {
+		memberships[id] = policy.Membership{Region: d.Region, Groups: slices.Clone(d.Groups)}
+	}
 	inv.view = policy.Inventory{
 		Regions:        slices.Clone(inv.regions),
 		Groups:         slices.Clone(inv.groups),
 		Devices:        slices.Clone(inv.ids),
 		EgressGateways: slices.Clone(inv.gateways),
+		Memberships:    memberships,
 	}
 	return inv, nil
 }
@@ -182,8 +187,9 @@ func (i *Inventory) Device(id string) (Device, bool) {
 // Groups returns the group IDs, sorted.
 func (i *Inventory) Groups() []string { return slices.Clone(i.groups) }
 
-// PolicyInventory returns the inventory as the policy compiler reads it: the known scope IDs
-// and the devices that hold the EGRESS role. Each call returns a new copy.
+// PolicyInventory returns the inventory as the policy compiler reads it: the known scope IDs,
+// the devices that hold the EGRESS role, and the region and the groups of every device. Each
+// call returns a new copy.
 func (i *Inventory) PolicyInventory() *policy.Inventory { return i.view.Clone() }
 
 func cloneDevice(d Device) Device {

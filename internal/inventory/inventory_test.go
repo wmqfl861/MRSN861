@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/wmqfl861/MRSN861/internal/policy"
 	"github.com/wmqfl861/MRSN861/internal/regions"
 )
 
@@ -84,14 +85,25 @@ func TestPolicyInventory(t *testing.T) {
 		"Devices":        {"hk-egress-01", "hk-server-02", "us-egress-01"},
 		"EgressGateways": {"hk-egress-01", "us-egress-01"},
 	}
+	view := inv.PolicyInventory()
 	got := map[string][]string{
-		"Regions":        inv.PolicyInventory().Regions,
-		"Groups":         inv.PolicyInventory().Groups,
-		"Devices":        inv.PolicyInventory().Devices,
-		"EgressGateways": inv.PolicyInventory().EgressGateways,
+		"Regions":        view.Regions,
+		"Groups":         view.Groups,
+		"Devices":        view.Devices,
+		"EgressGateways": view.EgressGateways,
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("PolicyInventory:\n got %v\nwant %v", got, want)
+	}
+	// Where every device is. The compiler needs it to complete a context and to find conflicts
+	// between the groups of one device.
+	wantMemberships := map[string]policy.Membership{
+		"hk-egress-01": {Region: "HK"},
+		"hk-server-02": {Region: "HK", Groups: []string{"builders", "servers"}},
+		"us-egress-01": {Region: "US"},
+	}
+	if !reflect.DeepEqual(view.Memberships, wantMemberships) {
+		t.Errorf("Memberships:\n got %+v\nwant %+v", view.Memberships, wantMemberships)
 	}
 }
 
@@ -105,9 +117,14 @@ func TestPolicyInventoryIsACopyEveryTime(t *testing.T) {
 	first.EgressGateways[0] = "changed"
 	first.Groups = nil
 	first.Regions = append(first.Regions, "XX")
+	first.Memberships["hk-server-02"].Groups[0] = "changed"
+	delete(first.Memberships, "us-egress-01")
 	second := inv.PolicyInventory()
 	if len(second.Devices) != 3 || second.Devices[0] != "hk-egress-01" || second.EgressGateways[0] != "hk-egress-01" || len(second.Groups) != 2 || len(second.Regions) != 4 {
 		t.Errorf("changing one view must not change the inventory; the next view is %+v", *second)
+	}
+	if len(second.Memberships) != 3 || second.Memberships["hk-server-02"].Groups[0] != "builders" {
+		t.Errorf("changing one view's memberships must not change the inventory; the next memberships are %+v", second.Memberships)
 	}
 }
 

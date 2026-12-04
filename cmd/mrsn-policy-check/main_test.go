@@ -176,9 +176,11 @@ func TestEvalWithInventoryChecksTheContext(t *testing.T) {
 		return cli(t, append(append(append([]string{"eval"}, flags...), policyPath, writeFile(t, "context.json", context)), destination)...)
 	}
 	rejected := map[string]struct{ context, wantErr string }{
-		"an unknown device":        {`{"device_id":"hk-server-99","region":"HK"}`, `invalid context: device "hk-server-99" is not in the inventory`},
-		"a policy class as region": {`{"device_id":"hk-server-02","region":"HONG_KONG"}`, `invalid context: region "HONG_KONG" is not in the inventory`},
-		"an unknown group":         {`{"device_id":"hk-server-02","region":"HK","groups":["servers","root"]}`, `invalid context: group "root" is not in the inventory`},
+		"an unknown device":                {`{"device_id":"hk-server-99","region":"HK"}`, `invalid context: device "hk-server-99" is not in the inventory`},
+		"a policy class as region":         {`{"device_id":"hk-server-02","region":"HONG_KONG"}`, `invalid context: region "HONG_KONG" is not in the inventory`},
+		"an unknown group":                 {`{"device_id":"hk-server-02","region":"HK","groups":["servers","root"]}`, `invalid context: group "root" is not in the inventory`},
+		"a device in another region":       {`{"device_id":"hk-server-02","region":"US"}`, `invalid context: device "hk-server-02" is in region HK, not "US"`},
+		"a device in a group it is not in": {`{"device_id":"hk-egress-01","region":"HK","groups":["servers"]}`, `invalid context: device "hk-egress-01" is not in group "servers"`},
 	}
 	for name, tc := range rejected {
 		code, stdout, stderr := eval(inventoryFlags, tc.context)
@@ -189,15 +191,53 @@ func TestEvalWithInventoryChecksTheContext(t *testing.T) {
 	accepted := map[string]string{
 		"a region code in lower case":         `{"device_id":"hk-server-02","region":"hk","groups":["servers"]}`,
 		"a context without device and groups": `{"region":"HK"}`,
+		"only the device":                     `{"device_id":"hk-server-02"}`,
+		"only a gateway":                      `{"device_id":"hk-egress-01"}`,
 	}
+	var full string
 	for name, context := range accepted {
-		if code, stdout, stderr := eval(inventoryFlags, context); code != 0 || stdout == "" || stderr != "" {
+		code, stdout, stderr := eval(inventoryFlags, context)
+		if code != 0 || stdout == "" || stderr != "" {
 			t.Errorf("%s: want exit 0 and a decision, got exit %d, stdout %q, stderr %q", name, code, stdout, stderr)
 		}
+		if name == "only the device" {
+			full = stdout
+		}
+	}
+	// The inventory completes the context of a known device, so naming the device alone
+	// evaluates exactly what the device's region and groups evaluate to.
+	if code, stdout, stderr := eval(inventoryFlags, `{}`); code != 0 || full == "" || stdout == full {
+		t.Errorf("without the device the decision differs; got exit %d, stdout %q, stderr %q", code, stdout, stderr)
 	}
 	// Without an inventory there is nothing to check the context against; that path says so.
 	if code, _, stderr := eval(nil, `{"device_id":"hk-server-99","region":"HK"}`); code != 0 || stderr != noticeLine+"\n" {
 		t.Errorf("without inventory: want exit 0 and only the notice on stderr, got exit %d, stderr %q", code, stderr)
+	}
+}
+
+// A context that names only the device must still meet the deny rules of the groups the inventory
+// puts it in. Otherwise the strict mode would answer allow where the device is denied.
+func TestEvalAppliesTheGroupsOfADeviceTheContextDidNotName(t *testing.T) {
+	policyPath := writeFile(t, "policy.json", `{"version":1,"default":{"kind":"direct"},"rules":[
+	 {"id":"servers-deny","effect":"deny","scope":{"kind":"group","id":"servers"},"match":{"kind":"domain_suffix","value":"*.denied.example"}},
+	 {"id":"hk-deny","effect":"deny","scope":{"kind":"region","id":"HK"},"match":{"kind":"domain_suffix","value":"*.blocked.example"}}]}`)
+	destination := writeFile(t, "destination.json", `{"domain":"a.denied.example"}`)
+	for name, context := range map[string]string{
+		"the device only":           `{"device_id":"hk-server-02"}`,
+		"device, region and groups": `{"device_id":"hk-server-02","region":"HK","groups":["servers"]}`,
+	} {
+		code, stdout, stderr := cli(t, "eval", "--inventory", filepath.Join(examples, "inventory.json"), "--regions", regionsFile, policyPath, writeFile(t, "context.json", context), destination)
+		var decision policy.Decision
+		if err := json.Unmarshal([]byte(stdout), &decision); code != 0 || err != nil || decision.Action.Kind != "deny" || decision.ScopeKind != "group" || !reflect.DeepEqual(decision.RuleIDs, []string{"servers-deny"}) {
+			t.Errorf("%s: want a deny by the group rule, got exit %d, stdout %q, stderr %q", name, code, stdout, stderr)
+		}
+	}
+	// A gateway is in no group: the group rule does not reach it.
+	destination = writeFile(t, "destination.json", `{"domain":"a.denied.example"}`)
+	code, stdout, stderr := cli(t, "eval", "--inventory", filepath.Join(examples, "inventory.json"), "--regions", regionsFile, policyPath, writeFile(t, "context.json", `{"device_id":"hk-egress-01"}`), destination)
+	var decision policy.Decision
+	if err := json.Unmarshal([]byte(stdout), &decision); code != 0 || err != nil || decision.Action.Kind != "direct" {
+		t.Errorf("hk-egress-01 is not in servers: want the policy default, got exit %d, stdout %q, stderr %q", code, stdout, stderr)
 	}
 }
 
