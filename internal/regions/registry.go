@@ -28,6 +28,10 @@ type File struct {
 	Version int      `json:"version"`
 	Regions []Region `json:"regions"`
 }
+
+// Registry is immutable once New or Load has returned it: a new region arrives through
+// a new configuration and a new registry, never through a runtime mutation. That is why
+// Resolve and List need no lock when called concurrently.
 type Registry struct {
 	byCode  map[string]Region
 	aliases map[string]string
@@ -67,7 +71,7 @@ func New(f File) (*Registry, error) {
 		if _, ok := r.byCode[v.Code]; ok {
 			return nil, fmt.Errorf("duplicate region code %s", v.Code)
 		}
-		r.byCode[v.Code] = v
+		r.byCode[v.Code] = clone(v)
 		for _, alias := range append([]string{v.Code, v.Name}, v.Aliases...) {
 			key := normalize(alias)
 			if key == "" {
@@ -102,37 +106,6 @@ func (r *Registry) List() []Region {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Code < out[j].Code })
 	return out
-}
-func (r *Registry) Add(v Region) error {
-	if r == nil {
-		return fmt.Errorf("nil region registry")
-	}
-	v.Code = strings.ToUpper(strings.TrimSpace(v.Code))
-	v.Name = strings.TrimSpace(v.Name)
-	v.CountryCode = strings.ToUpper(strings.TrimSpace(v.CountryCode))
-	if !validCode(v.Code) || v.Name == "" || !validCountryCode(v.CountryCode) {
-		return fmt.Errorf("invalid region identity")
-	}
-	if v.PolicyClass != ClassMainlandChina && v.PolicyClass != ClassHongKong && v.PolicyClass != ClassOverseas {
-		return fmt.Errorf("invalid policy class")
-	}
-	if _, ok := r.byCode[v.Code]; ok {
-		return fmt.Errorf("duplicate region code %s", v.Code)
-	}
-	for _, alias := range append([]string{v.Code, v.Name}, v.Aliases...) {
-		key := normalize(alias)
-		if key == "" {
-			return fmt.Errorf("empty alias")
-		}
-		if prior, ok := r.aliases[key]; ok {
-			return fmt.Errorf("region alias %q already maps to %s", alias, prior)
-		}
-	}
-	r.byCode[v.Code] = clone(v)
-	for _, alias := range append([]string{v.Code, v.Name}, v.Aliases...) {
-		r.aliases[normalize(alias)] = v.Code
-	}
-	return nil
 }
 func validCountryCode(v string) bool {
 	if len(v) != 2 {
