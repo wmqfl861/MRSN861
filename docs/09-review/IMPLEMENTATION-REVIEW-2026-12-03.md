@@ -45,6 +45,17 @@ Codex performed a read-only source review of the seven follow-up commits. It rec
 | `2aa11b0` | Require prime-order public keys, validate approval and binding evidence on upgrade to enrollment schema v2, archive historical payloads, and disregard unverified cleanup completion. |
 | `bc046b5` | Refuse nonliteral Windows interface aliases and ambiguous serialized firewall plans; generated plans remain non-executable. |
 
+### Third Codex review (`5af0c86`)
+Codex's read-only source review recommended holding the merge because historical database references could reach automatic cleanup and because NetBird compensation could substitute an ID after it had corroborated the original. The separate local verification of `5af0c86` passed; it was not evidence of remote behavior or a resolution of the review findings.
+
+| Commit | Follow-up to the third review |
+| --- | --- |
+| `ae98313` | Keep the corroborated setup-key ID through compensation and require exact response fields for confirmed absence. |
+| `e48de48` | Upgrade enrollment storage to v3. Quarantine existing substrate references, enforce the issuance TTL on retained local records, and verify the version marker in the migration transaction. |
+| `6364b3c` | Use a case-folded set for duplicate-key checks, bound container nesting to 64, and build diagnosis paths only when needed. |
+
+Before upgrading a deployment, stop older writers and back up the database. Owners must reconcile quarantined resource records against independently verified data. Real NetBird integration and live firewall changes and rollback remain release gates; the local planner does not apply changes.
+
 ### First-pass implementation notes
 The entries below describe `83e6f2f` unless they cite a later commit. They are not a substitute for the follow-up review.
 

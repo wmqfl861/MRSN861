@@ -45,7 +45,7 @@ A future orchestrator must persist each setup-key attempt before creation, bind 
 Include schema version, target device, monotonic revision, issue/expiry, policy snapshot, hash and MRSN signature. Do not include volatile endpoint observations in signed slow-state envelope.
 
 ## 8. Safety
-Mutating substrate integration remains disabled until contract tests prove idempotency and rollback. Host firewall tooling uses independent timed rollback. Agent telemetry cannot approve devices or grant roles.
+Mutating substrate integration remains disabled until contract tests prove idempotency and rollback. A future host-firewall executor must provide independent timed rollback; the existing planner makes no changes. Agent telemetry cannot approve devices or grant roles.
 
 
 ## 9. Enrollment domain implementation
