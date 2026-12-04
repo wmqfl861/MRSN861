@@ -53,7 +53,7 @@ go vet ./...
 go run ./cmd/mrsn-policy-check validate --inventory examples/inventory.json --regions configs/regions.json examples/policy.json
 go run ./cmd/mrsn-policy-check eval --inventory examples/inventory.json --regions configs/regions.json examples/policy.json examples/context.json examples/destination.json
 ```
-`--inventory` and `--regions` make both commands strict: every scope ID in the policy and in the evaluation context must be known, the context must agree with the region and the groups of its device, and every egress rule needs a device of its scope that is granted its gateway. Without them an unknown ID compiles into a rule that never matches, the commands say so on stderr, and a rule that matches by destination set cannot be resolved at all.
+`--inventory` and `--regions` make both commands strict: every scope ID in the policy and in the evaluation context must be known, the context must agree with the region and the groups of its device, and every egress rule needs a device of its scope that is granted its gateway. Without them nothing is checked, the commands say so on stderr, and a rule that matches by destination set cannot be resolved at all. In that mode a rule scoped to an ID that exists nowhere still compiles, and it matches a context that claims the same ID.
 
 To check a NetBird instance without changing anything on it (the token must belong to an admin or an owner):
 ```bash

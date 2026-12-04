@@ -51,7 +51,18 @@ func (c *Compiled) normalizeDestination(d Destination) (Destination, netip.Addr,
 //  2. destination rules: narrowest scope with a match, then the most specific matcher;
 //  3. scoped defaults (bare any rules): narrowest scope;
 //  4. the policy default.
+//
+// For a strict compile the context is first checked against the inventory the policy was compiled
+// with and completed from the membership of its device. The permissive compile has no inventory
+// and evaluates the context as it is given.
 func (c *Compiled) Evaluate(ctx Context, d Destination) (Decision, error) {
+	if c.inventory != nil {
+		resolved, err := c.inventory.resolveContext(ctx)
+		if err != nil {
+			return Decision{}, err
+		}
+		ctx = resolved
+	}
 	d, ip, err := c.normalizeDestination(d)
 	if err != nil {
 		return Decision{}, err

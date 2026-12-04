@@ -16,4 +16,4 @@ The registry validates unique codes, unambiguous aliases, country-code shape and
 
 A registry is immutable once it has been built. There is no runtime `Add` (removed after CR-21, where `Add` racing with `Resolve` was reported as a data race): a new region is a change to `configs/regions.json`, picked up by loading a new registry. Concurrent `Resolve` and `List` calls are therefore race-free without a lock (CR-21).
 
-The registry is also the source of the region codes a policy may be scoped to: `mrsn-policy-check` loads it through `--regions`, so a region scope that names no region is rejected instead of compiling into a rule that never matches (CR-08).
+The registry is also the source of the region codes a policy may be scoped to: `mrsn-policy-check` loads it through `--regions`, so a region scope that names no region is rejected instead of compiling unchecked (CR-08).

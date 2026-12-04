@@ -129,22 +129,31 @@ type compiledRule struct {
 	rank, specificity int
 	prefix            netip.Prefix
 }
+
+// Compiled is a policy in the form Evaluate reads. A strict compile also keeps the inventory it
+// was compiled against, as a private copy, and checks every context against it.
 type Compiled struct {
-	policy Policy
-	rules  []compiledRule
-	usesL4 bool
+	policy    Policy
+	rules     []compiledRule
+	usesL4    bool
+	inventory *Inventory // nil for the permissive compile
 }
 
-// Compile is the permissive form: scope IDs are not checked, so a rule that names a region, group
-// or device that does not exist compiles and can never match. CompileWithInventory rejects it.
-// A destination set is defined by the inventory, so a rule that matches by set does not compile
-// here.
+// Compile is the permissive form: scope IDs are not checked, and a context is evaluated exactly
+// as it is given. A rule that names a region, group or device no inventory knows compiles, and
+// matches a context that claims the same ID. A destination set is defined by the inventory, so a
+// rule that matches by set does not compile here.
 func Compile(p Policy) (*Compiled, error) {
 	return compile(p, nil)
 }
 
 // CompileWithInventory compiles strictly: every scope ID of every rule must be known to inv,
-// and the approved egress gateways are those of inv. The destination sets are those of inv.
+// and the approved egress gateways and the destination sets are those of inv.
+//
+// The result checks every context against the memberships of inv before it evaluates: an unknown
+// device, region or group is an error, a context has to agree with the membership of its device,
+// and it is completed from that membership. A caller therefore cannot skip the deny rules of a
+// scope by leaving it out of the context.
 func CompileWithInventory(p Policy, inv *Inventory) (*Compiled, error) {
 	if inv == nil {
 		return nil, fmt.Errorf("inventory is required")
@@ -197,7 +206,8 @@ func compile(p Policy, inv *Inventory) (*Compiled, error) {
 		if err != nil {
 			return nil, fmt.Errorf("rule %s: %w", r.ID, err)
 		}
-		// A rule scoped to something that does not exist can never match; a deny among them would be silently absent.
+		// A deny rule scoped to something that does not exist would compile, and would be absent
+		// wherever the context does not claim that same ID.
 		if inv != nil && !inv.knows(r.Scope) {
 			return nil, fmt.Errorf("rule %s: %s scope ID %q is not in the inventory", r.ID, r.Scope.Kind, r.Scope.ID)
 		}
@@ -265,6 +275,9 @@ func compile(p Policy, inv *Inventory) (*Compiled, error) {
 		if err := checkEgressUses(uses, inv); err != nil {
 			return nil, err
 		}
+		// The compiled result keeps its own copy: a later change to the caller's inventory
+		// must not change what the compiled policy checks a context against.
+		out.inventory = inv.Clone()
 	}
 	return out, nil
 }
@@ -450,6 +463,9 @@ func scopeMatches(s Scope, c Context) bool {
 // then carries the whole membership, also where the caller left a field out. A context without
 // the region or a group of its device would skip the deny rules of that scope and could answer
 // allow where the device is denied. Without a device, an empty field means no scope of that kind.
+//
+// Evaluate does this for every context given to a strict compile. ResolveContext is for a caller
+// that wants the completed context, or the error, before it evaluates.
 func (inv *Inventory) ResolveContext(c Context) (Context, error) {
 	if inv == nil {
 		return Context{}, fmt.Errorf("inventory is required")
@@ -457,6 +473,12 @@ func (inv *Inventory) ResolveContext(c Context) (Context, error) {
 	if err := inv.validate(); err != nil {
 		return Context{}, err
 	}
+	return inv.resolveContext(c)
+}
+
+// resolveContext is ResolveContext for an inventory that has already been validated, by
+// ResolveContext or by the compile that kept this copy.
+func (inv *Inventory) resolveContext(c Context) (Context, error) {
 	for _, s := range []Scope{{Kind: "device", ID: c.DeviceID}, {Kind: "region", ID: c.Region}} {
 		if s.ID != "" && !inv.knows(s) {
 			return Context{}, fmt.Errorf("%s %q is not in the inventory", s.Kind, s.ID)

@@ -51,7 +51,7 @@ func loadInventory(inventoryPath, regionsPath string) (*inventory.Inventory, err
 		return nil, nil
 	}
 	// Without the registry nothing would know which region codes exist, and a misspelled region
-	// scope would compile into a rule that never matches.
+	// scope would compile unchecked.
 	if regionsPath == "" {
 		return nil, errors.New("--inventory requires --regions: without the region registry, region scopes would go unchecked")
 	}

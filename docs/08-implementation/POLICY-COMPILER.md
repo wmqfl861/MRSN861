@@ -62,9 +62,9 @@ A rule that matches by destination set refers to that confirmation through the s
 ## Inventory and approved gateways
 The inventory is the owner's record of the fleet; [INVENTORY](INVENTORY.md) defines the file. The compiler reads it as a `policy.Inventory`.
 
-- `Compile(p)` is the permissive form and keeps working. The policy's `approved_gateways` is the set of approved egress gateways. Scope IDs are not checked: a rule that names a region, group or device that does not exist compiles and can never match. A destination set cannot be resolved, because only the inventory defines sets.
+- `Compile(p)` is the permissive form and keeps working. The policy's `approved_gateways` is the set of approved egress gateways. Scope IDs are not checked, and a context is evaluated exactly as it is given: a rule that names a region, group or device no inventory knows compiles, and matches a context that claims the same ID. A destination set cannot be resolved, because only the inventory defines sets.
 - `CompileWithInventory(p, inv)` is the strict form. The inventory lists the known region codes, groups, devices and the gateways that hold an approved EGRESS role. An egress gateway is a device of the inventory.
-- Every scope ID of every rule must be in the inventory. Otherwise the compile fails with an error that names the rule and the unknown ID. A deny rule scoped to something that does not exist would otherwise compile and never match.
+- Every scope ID of every rule must be in the inventory. Otherwise the compile fails with an error that names the rule and the unknown ID. A deny rule scoped to something that does not exist would otherwise compile unchecked.
 - The inventory records the region and the groups of every device. A device without a membership, or a membership that names an unknown region or group, makes the inventory invalid. It does not make the check weaker.
 - The approved egress gateways are the inventory's. `approved_gateways` in the policy must then be empty or a subset of that set. It grants nothing by itself.
 - A region scope names a region code (`CN-MAINLAND`, `HK`, `MY`, `US`), compared case-insensitively. A policy class (`MAINLAND_CHINA`, `HONG_KONG`, `OVERSEAS`) is not a region code and is rejected as a region scope. This is question 2 of the review, implemented as the reviewer recommended. A separate scope type can be added when a rule needs to name a policy class.
@@ -74,7 +74,8 @@ The inventory is the owner's record of the fleet; [INVENTORY](INVENTORY.md) defi
 
 - A context must not name an unknown device, an unknown region code or an unknown group. Without this check a typo in the context would fall back to the broader scopes and still get a decision.
 - For a device the inventory knows, the context must agree with the device's membership. A region other than the device's region, or a group the device is not in, is rejected.
-- The returned context carries the whole membership of the device, also where the caller left a field out. A context without the region or a group of its device would skip the deny rules of that scope and could answer allow where the device is denied. `{"device_id": "hk-server-02"}` is therefore enough, and `mrsn-policy-check eval` evaluates with the completed context.
+- The returned context carries the whole membership of the device, also where the caller left a field out. A context without the region or a group of its device would skip the deny rules of that scope and could answer allow where the device is denied. `{"device_id": "hk-server-02"}` is therefore enough.
+- `Evaluate` does all of this itself for a strict compile. The compiled policy keeps a private copy of the inventory it was compiled with, and checks and completes every context it is given. A caller of the Go API cannot leave the step out, and a later change to the caller's inventory does not change what the compiled policy checks against. `ResolveContext` is for a caller that wants the completed context, or its error, before it evaluates. The permissive compile has no inventory and evaluates the context as it is given.
 - Without a device, an empty field means no scope of that kind and is allowed.
 
 ### Egress rules against the inventory
