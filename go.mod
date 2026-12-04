@@ -2,7 +2,10 @@ module github.com/wmqfl861/MRSN861
 
 go 1.26.0
 
-require modernc.org/sqlite v1.64.0
+require (
+	filippo.io/edwards25519 v1.2.0
+	modernc.org/sqlite v1.64.0
+)
 
 require (
 	github.com/dustin/go-humanize v1.1.0 // indirect

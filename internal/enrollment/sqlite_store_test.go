@@ -1,6 +1,9 @@
 package enrollment
 
 import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
@@ -136,6 +139,41 @@ func newSQLiteStore(t *testing.T) (*SQLiteStore, *sql.DB) {
 	return store, db
 }
 
+func openSQLiteRaceStores(t *testing.T, path string, n int) []*SQLiteStore {
+	t.Helper()
+	stores := make([]*SQLiteStore, n)
+	for i := range stores {
+		db := openSQLite(t, path)
+		db.SetMaxOpenConns(1) // one independently connected writer per competitor
+		store, err := NewSQLiteStore(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stores[i] = store
+	}
+	return stores
+}
+
+func raceSQLiteCalls(n int, call func(i int) error) []error {
+	var ready, done sync.WaitGroup
+	ready.Add(n)
+	done.Add(n)
+	start := make(chan struct{})
+	results := make([]error, n)
+	for i := range results {
+		go func() {
+			defer done.Done()
+			ready.Done()
+			<-start
+			results[i] = call(i)
+		}()
+	}
+	ready.Wait()
+	close(start)
+	done.Wait()
+	return results
+}
+
 func testRequest(id string, st Status) Request {
 	pub, _ := testKey()
 	r := Request{ID: id, DeviceID: device + "-" + id, Label: "cn-dynamic-01", Region: "MAINLAND_CHINA", OS: "Ubuntu 24 LTS", RequestedRoles: []string{"PEER"}, Status: st, CreatedAt: testNow(), ExpiresAt: testNow().Add(time.Hour), TokenHash: sha256.Sum256([]byte("token-" + id))}
@@ -202,56 +240,519 @@ func TestSQLiteStoreInitCreatesSchema(t *testing.T) {
 	}
 }
 
-// A table created before the setup-key binding existed is upgraded by Init.
-func TestSQLiteStoreInitAddsSetupKeyColumnToOlderTables(t *testing.T) {
-	db := openSQLite(t, sqlitePath(t))
-	const olderSchema = `CREATE TABLE mrsn_enrollment_requests (
+// Exact DDL and timestamp layout from feature/route-a-foundation.
+const baselineSQLiteSchema = `CREATE TABLE IF NOT EXISTS mrsn_enrollment_requests (
+		id TEXT PRIMARY KEY,
+		status TEXT NOT NULL,
+		payload_json TEXT NOT NULL,
+		token_hash BLOB NOT NULL CHECK(length(token_hash)=32),
+		expires_at TEXT NOT NULL,
+		created_at TEXT NOT NULL
+	)`
+const baselineSQLiteIndex = `CREATE INDEX IF NOT EXISTS idx_mrsn_enrollment_status_expiry ON mrsn_enrollment_requests(status, expires_at)`
+const baselineSQLiteTime = "2006-01-02T15:04:05.999999999Z07:00"
+const baselineSQLiteInsert = `INSERT INTO mrsn_enrollment_requests(id,status,payload_json,token_hash,expires_at,created_at) VALUES(?,?,?,?,?,?)`
+
+// Current development snapshots were created with this DDL before versioning.
+const developmentSQLiteSchema = `CREATE TABLE IF NOT EXISTS mrsn_enrollment_requests (
 	id TEXT PRIMARY KEY NOT NULL,
 	status TEXT NOT NULL,
 	payload_json TEXT NOT NULL,
 	token_hash BLOB NOT NULL CHECK(length(token_hash)=32),
 	expires_at TEXT NOT NULL,
-	created_at TEXT NOT NULL
+	created_at TEXT NOT NULL,
+	substrate_setup_key_id TEXT NOT NULL DEFAULT ''
 )`
-	if _, err := db.Exec(olderSchema); err != nil {
+const legacyReconciliationFixture = Status("LEGACY_RECONCILIATION")
+
+func execSQLiteFixture(t *testing.T, db *sql.DB, query string, args ...any) {
+	t.Helper()
+	if _, err := db.Exec(query, args...); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`INSERT INTO mrsn_enrollment_requests(id,status,payload_json,token_hash,expires_at,created_at) VALUES(?,?,?,?,?,?)`, "r1", "PROVISIONING", `{"id":"r1","status":"PROVISIONING"}`, make([]byte, 32), "2026-12-03T13:00:00.000000000Z", "2026-12-03T12:00:00.000000000Z"); err != nil {
+}
+
+func seedBaselineSQLite(t *testing.T, db *sql.DB, id, status string, expiry time.Time, peer string) string {
+	t.Helper()
+	token := "legacy-token-" + id
+	hash := sha256.Sum256([]byte(token))
+	fingerprint := sha256.Sum256([]byte("baseline public key bytes"))
+	created := expiry.Add(-time.Hour)
+	payload := map[string]any{
+		"id": id, "status": status, "created_at": created, "expires_at": expiry,
+		"label": "legacy device", "region": "MAINLAND_CHINA", "os": "Ubuntu 24 LTS",
+		"device_key_fingerprint": fmt.Sprintf("%x", fingerprint), "requested_roles": []string{"PEER"},
+		"historical_metadata": map[string]any{"note": "preserve this field"},
+	}
+	if status == "APPROVED" || status == "CONSUMED" || status == "REVOKED" {
+		payload["approved_at"] = created.Add(time.Minute)
+		payload["approved_roles"] = []string{"PEER"}
+	}
+	if status == "CONSUMED" || peer != "" {
+		payload["consumed_at"] = created.Add(2 * time.Minute)
+		payload["device_id"], payload["substrate_peer_id"] = "legacy-device", peer
+	}
+	if status == "REVOKED" {
+		payload["revoked_at"] = created.Add(3 * time.Minute)
+	}
+	if status == "REJECTED" {
+		payload["rejected_at"] = created.Add(time.Minute)
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
 		t.Fatal(err)
+	}
+	execSQLiteFixture(t, db, baselineSQLiteInsert, id, status, string(data), hash[:], expiry.UTC().Format(baselineSQLiteTime), created.UTC().Format(baselineSQLiteTime))
+	return token
+}
+
+func TestSQLiteStoreInitMigratesExactBaseline(t *testing.T) {
+	path := sqlitePath(t)
+	db := openSQLite(t, path)
+	execSQLiteFixture(t, db, baselineSQLiteSchema)
+	execSQLiteFixture(t, db, baselineSQLiteIndex)
+	execSQLiteFixture(t, db, `PRAGMA user_version = 71`)
+	execSQLiteFixture(t, db, `CREATE TABLE unrelated (id TEXT PRIMARY KEY)`)
+	execSQLiteFixture(t, db, `INSERT INTO unrelated VALUES ('keep-me')`)
+	base := time.Date(2026, 12, 3, 13, 0, 0, 0, time.UTC)
+	rows := []struct {
+		id, old, peer string
+		offset        time.Duration
+		want          Status
+	}{
+		{"pending", "PENDING", "", 0, StatusExpired},
+		{"approved", "APPROVED", "", 500 * time.Millisecond, StatusExpired},
+		{"consumed-no-peer", "CONSUMED", "", 250 * time.Millisecond, StatusExpired},
+		{"consumed-peer", "CONSUMED", "legacy-peer", time.Nanosecond, legacyReconciliationFixture},
+		{"rejected", "REJECTED", "", 0, StatusRejected},
+		{"revoked", "REVOKED", "", 0, StatusRevoked},
+		{"revoked-peer", "REVOKED", "legacy-peer-old", 0, legacyReconciliationFixture},
+	}
+	for _, row := range rows {
+		seedBaselineSQLite(t, db, row.id, row.old, base.Add(row.offset), row.peer)
 	}
 	store, err := NewSQLiteStore(db)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 2; i++ { // upgrades once, and is safe to repeat
-		if err = store.Init(); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var notnull int
-	var dflt sql.NullString
-	if err = db.QueryRow(`SELECT "notnull", dflt_value FROM pragma_table_info('mrsn_enrollment_requests') WHERE name = 'substrate_setup_key_id'`).Scan(&notnull, &dflt); err != nil || notnull != 1 || !dflt.Valid || dflt.String != "''" {
-		t.Fatalf("substrate_setup_key_id column: notnull = %d, default = %+v, %v", notnull, dflt, err)
-	}
-	// The older row reads as unbound and takes a binding.
-	if got, err := store.Get("r1"); err != nil || got.SubstrateSetupKeyID != "" {
-		t.Fatalf("%+v %v", got, err)
-	}
-	if err = store.BindSetupKey("r1", StatusProvisioning, "k1"); err != nil {
+	if err := store.Init(); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := store.Get("r1"); err != nil || got.SubstrateSetupKeyID != "k1" {
-		t.Fatalf("%+v %v", got, err)
+	for _, row := range rows {
+		got, err := store.Get(row.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != row.want || got.ID != row.id || got.SubstratePeerID != row.peer || got.SubstrateSetupKeyID != "" || got.TokenHash != sha256.Sum256([]byte("legacy-token-"+row.id)) || got.Label != "legacy device" || got.DeviceKeyFingerprint == "" {
+			t.Fatalf("%s: %+v", row.id, got)
+		}
+		if got.ActivatedAt != nil || got.SubstrateCleanedAt != nil || got.RevokedBy != "" {
+			t.Fatalf("%s: migration invented activation, cleanup, or actor: %+v", row.id, got)
+		}
+		if row.peer != "" && (got.DeviceID != "legacy-device" || got.ConsumedAt == nil || got.ApprovedAt == nil || len(got.ApprovedRoles) != 1 || got.ApprovedRoles[0] != "PEER") {
+			t.Fatalf("%s: historical references or approval lost: %+v", row.id, got)
+		}
+		if (got.RevokedAt != nil) != (row.old == "REVOKED") || (got.RejectedAt != nil) != (row.old == "REJECTED") {
+			t.Fatalf("%s: historical terminal timestamps changed: %+v", row.id, got)
+		}
+		wantExpiry := base.Add(row.offset)
+		var status Status
+		var expires, created, storageClass string
+		if err := db.QueryRow(`SELECT status, expires_at, created_at, typeof(token_hash) FROM mrsn_enrollment_requests WHERE id = ?`, row.id).Scan(&status, &expires, &created, &storageClass); err != nil {
+			t.Fatal(err)
+		}
+		const fixed = "2006-01-02T15:04:05.000000000Z"
+		if status != row.want || expires != wantExpiry.Format(fixed) || created != wantExpiry.Add(-time.Hour).Format(fixed) || storageClass != "blob" || !got.ExpiresAt.Equal(wantExpiry) || !got.CreatedAt.Equal(wantExpiry.Add(-time.Hour)) {
+			t.Fatalf("%s: status = %s, times = %q / %q, hash type = %s", row.id, status, expires, created, storageClass)
+		}
+	}
+	var chronological string
+	const orderSQL = `SELECT group_concat(id, ',') FROM (SELECT id FROM mrsn_enrollment_requests WHERE status = 'EXPIRED' ORDER BY expires_at)`
+	if err := db.QueryRow(orderSQL).Scan(&chronological); err != nil || chronological != "pending,consumed-no-peer,approved" {
+		t.Fatalf("expiry order = %q, %v", chronological, err)
+	}
+	var note string
+	if err := db.QueryRow(`SELECT json_extract(payload_json, '$.historical_metadata.note') FROM mrsn_enrollment_requests WHERE id = 'pending'`).Scan(&note); err != nil || note != "preserve this field" {
+		t.Fatalf("legacy audit extension was lost: %q, %v", note, err)
+	}
+	var version int
+	var unrelated string
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 71 {
+		t.Fatalf("user_version = %d, %v", version, err)
+	}
+	if err := db.QueryRow(`SELECT id FROM unrelated`).Scan(&unrelated); err != nil || unrelated != "keep-me" {
+		t.Fatalf("unrelated table = %q, %v", unrelated, err)
+	}
+	assertSQLiteInitIsNoOp(t, path, db)
+
+	cleaner := &recordingCleaner{}
+	s, err := NewService(store, WithCleaner(cleaner))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := base.Add(-time.Minute)
+	if _, err := s.Consume("approved", "legacy-token-approved", nil, now); !errors.Is(err, ErrExpired) {
+		t.Fatalf("redeeming migrated approval: %v", err)
+	}
+	for _, id := range []string{"consumed-peer", "revoked-peer"} {
+		if _, err := s.SetSetupKey(id, "new-key"); !errors.Is(err, ErrConflict) {
+			t.Errorf("binding a new key for %s: %v", id, err)
+		}
+		if _, err := s.MarkActive(id, "new-peer", now); !errors.Is(err, ErrConflict) {
+			t.Errorf("activating a new peer for %s: %v", id, err)
+		}
+		if _, err := s.Revoke(id, owner, now); !errors.Is(err, ErrConflict) {
+			t.Errorf("revoking unverified peer for %s: %v", id, err)
+		}
+		if _, err := s.Cleanup(id, now); !errors.Is(err, ErrConflict) {
+			t.Errorf("cleaning unverified peer for %s: %v", id, err)
+		}
+	}
+	if calls := cleaner.Calls(); len(calls) != 0 {
+		t.Fatalf("legacy peer IDs reached the cleaner: %+v", calls)
 	}
 }
 
-func TestSQLiteStoreRejectsNullIDAndMalformedHash(t *testing.T) {
-	_, db := newSQLiteStore(t)
-	if _, err := db.Exec(insertSQL, nil, "PENDING", "{}", make([]byte, 32), "x", "y", ""); err == nil || !strings.Contains(err.Error(), "NOT NULL") {
-		t.Fatalf("NULL id: got %v", err)
+func TestSQLiteStoreInitMigratesDevelopmentSnapshots(t *testing.T) {
+	for _, fromAlter := range []bool{false, true} {
+		t.Run(fmt.Sprintf("baseline-with-added-column=%v", fromAlter), func(t *testing.T) {
+			path := sqlitePath(t)
+			db := openSQLite(t, path)
+			if fromAlter {
+				execSQLiteFixture(t, db, baselineSQLiteSchema)
+				execSQLiteFixture(t, db, `ALTER TABLE mrsn_enrollment_requests ADD COLUMN substrate_setup_key_id TEXT NOT NULL DEFAULT ''`)
+			} else {
+				execSQLiteFixture(t, db, developmentSQLiteSchema)
+			}
+			execSQLiteFixture(t, db, baselineSQLiteIndex)
+			seedBaselineSQLite(t, db, "legacy-revoked", "REVOKED", testNow().Add(time.Hour), "legacy-peer")
+			seedBaselineSQLite(t, db, "legacy-consumed", "CONSUMED", testNow().Add(time.Hour), "other-legacy-peer")
+			seedBaselineSQLite(t, db, "legacy-pending", "PENDING", testNow().Add(time.Hour), "")
+			for _, tc := range []struct {
+				id                 string
+				status, want       Status
+				key, peer          string
+				observed, mismatch bool
+			}{
+				{id: "approved", status: StatusApproved, want: StatusApproved},
+				{id: "invalid-fingerprint", status: StatusApproved, want: StatusExpired, mismatch: true},
+				{id: "invalid-key", status: StatusPending, want: StatusExpired},
+				{id: "oversized-key", status: StatusApproved, want: StatusExpired},
+				{id: "null-key-byte", status: StatusApproved, want: StatusExpired},
+				{id: "provisioning", status: StatusProvisioning, want: StatusProvisioning, key: "bound-key"},
+				{id: "active", status: StatusActive, want: StatusActive, key: "bound-active-key", peer: "active-peer", observed: true},
+				{id: "active-without-key", status: StatusActive, want: StatusActive, peer: "old-observed-peer", observed: true},
+				{id: "active-without-observation", status: StatusActive, want: legacyReconciliationFixture, key: "other-key", peer: "unverified-peer"},
+				{id: "revoked", status: StatusRevoked, want: StatusRevoked, key: "bound-revoked-key", peer: "revoked-peer", observed: true},
+			} {
+				r := testRequest(tc.id, tc.status)
+				nullByteIndex := -1
+				switch tc.id {
+				case "invalid-key":
+					r.DevicePublicKey = [32]byte{} // SHA-256 match alone must not qualify it
+				case "null-key-byte":
+					// Find an inert valid fixture key with a literal zero byte, so replacing
+					// that byte by null would leave the decoded key and fingerprint intact.
+					for i := range 256 {
+						seed := sha256.Sum256([]byte(fmt.Sprintf("sqlite-key-fixture-%d", i)))
+						copy(r.DevicePublicKey[:], ed25519.NewKeyFromSeed(seed[:]).Public().(ed25519.PublicKey))
+						if nullByteIndex = bytes.IndexByte(r.DevicePublicKey[:], 0); nullByteIndex >= 0 {
+							break
+						}
+					}
+					if nullByteIndex < 0 {
+						t.Fatal("no inert fixture key with a zero byte")
+					}
+				}
+				r.DeviceKeyFingerprint = fmt.Sprintf("%x", sha256.Sum256(r.DevicePublicKey[:]))
+				if tc.mismatch {
+					r.DeviceKeyFingerprint = "unrelated-fingerprint"
+				}
+				r.SubstrateSetupKeyID, r.SubstratePeerID = "stale-payload-key", tc.peer
+				at := testNow().Add(time.Minute)
+				if tc.observed {
+					r.ActivatedAt = &at
+				}
+				if tc.status == StatusRevoked {
+					r.RevokedAt, r.RevokedBy, r.SubstrateCleanedAt = &at, owner, &at
+				}
+				data, err := json.Marshal(r)
+				if err != nil {
+					t.Fatal(err)
+				}
+				execSQLiteFixture(t, db, insertSQL, r.ID, string(r.Status), string(data), r.TokenHash[:], r.ExpiresAt.Format(storedTimeLayout), r.CreatedAt.Format(storedTimeLayout), tc.key)
+				if tc.id == "oversized-key" {
+					// Go's fixed-array JSON decoder discards extra elements. Only the exact
+					// serialized device key is eligible to keep its legacy approval.
+					execSQLiteFixture(t, db, `UPDATE mrsn_enrollment_requests SET payload_json = json_set(payload_json, '$.device_public_key[#]', 0) WHERE id = ?`, r.ID)
+				}
+				if nullByteIndex >= 0 {
+					keyPath := fmt.Sprintf("$.device_public_key[%d]", nullByteIndex)
+					execSQLiteFixture(t, db, `UPDATE mrsn_enrollment_requests SET payload_json = json_set(payload_json, ?, NULL) WHERE id = ?`, keyPath, r.ID)
+				}
+			}
+			store, err := NewSQLiteStore(db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Init(); err != nil {
+				t.Fatal(err)
+			}
+			for _, tc := range []struct {
+				id        string
+				status    Status
+				key, peer string
+				observed  bool
+			}{
+				{"legacy-revoked", legacyReconciliationFixture, "", "legacy-peer", false},
+				{"legacy-consumed", legacyReconciliationFixture, "", "other-legacy-peer", false},
+				{"legacy-pending", StatusExpired, "", "", false},
+				{"approved", StatusApproved, "", "", false},
+				{"invalid-fingerprint", StatusExpired, "", "", false},
+				{"invalid-key", StatusExpired, "", "", false},
+				{"oversized-key", StatusExpired, "", "", false},
+				{"null-key-byte", StatusExpired, "", "", false},
+				{"provisioning", StatusProvisioning, "bound-key", "", false},
+				{"active", StatusActive, "bound-active-key", "active-peer", true},
+				{"active-without-key", StatusActive, "", "old-observed-peer", true},
+				{"active-without-observation", legacyReconciliationFixture, "other-key", "unverified-peer", false},
+				{"revoked", StatusRevoked, "bound-revoked-key", "revoked-peer", true},
+			} {
+				got, err := store.Get(tc.id)
+				if err != nil || got.Status != tc.status || got.SubstrateSetupKeyID != tc.key || got.SubstratePeerID != tc.peer || (got.ActivatedAt != nil) != tc.observed {
+					t.Fatalf("%s: %+v, %v", tc.id, got, err)
+				}
+				if tc.id == "revoked" && (got.RevokedBy != owner || got.RevokedAt == nil || got.SubstrateCleanedAt == nil) {
+					t.Fatalf("terminal audit metadata was lost: %+v", got)
+				}
+			}
+			cleaner := &recordingCleaner{}
+			s, err := NewService(store, WithCleaner(cleaner))
+			if err != nil {
+				t.Fatal(err)
+			}
+			const quarantined = "active-without-observation"
+			if _, err := s.SetSetupKey(quarantined, "other-key"); err == nil || errors.Is(err, ErrConflict) {
+				t.Errorf("retrying the recorded historical key must require reconciliation without signaling deletion: %v", err)
+			}
+			if got, err := store.Get(quarantined); err != nil || got.SubstrateSetupKeyID != "other-key" || got.SubstratePeerID != "unverified-peer" {
+				t.Fatalf("historical IDs changed after attempted binding: %+v, %v", got, err)
+			}
+			if calls := cleaner.Calls(); len(calls) != 0 {
+				t.Fatalf("historical references reached the cleaner: %+v", calls)
+			}
+			token := "token-approved"
+			got, err := s.Consume("approved", token, consumeSignature("approved", token), testNow())
+			if err != nil || got.Status != StatusProvisioning {
+				t.Fatalf("valid development approval could not be resumed: %+v, %v", got, err)
+			}
+			assertSQLiteInitIsNoOp(t, path, db)
+		})
 	}
-	if _, err := db.Exec(insertSQL, "r1", "PENDING", "{}", make([]byte, 31), "x", "y", ""); err == nil {
-		t.Fatal("31-byte token hash accepted")
+}
+
+func assertSQLiteInitIsNoOp(t *testing.T, path string, db *sql.DB) {
+	t.Helper()
+	var before, after, version int
+	if err := db.QueryRow(`PRAGMA schema_version`).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT version FROM mrsn_enrollment_schema_version`).Scan(&version); err != nil || version != 1 {
+		t.Fatalf("enrollment schema version = %d, %v", version, err)
+	}
+	const dataSQL = `SELECT group_concat(quote(id) || quote(status) || quote(payload_json) || quote(token_hash) || quote(expires_at) || quote(created_at) || quote(substrate_setup_key_id), '|') FROM (SELECT * FROM mrsn_enrollment_requests ORDER BY id)`
+	var dataBefore, dataAfter sql.NullString
+	if err := db.QueryRow(dataSQL).Scan(&dataBefore); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := NewSQLiteStore(openSQLite(t, path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := reopened.Init(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.QueryRow(`PRAGMA schema_version`).Scan(&after); err != nil || after != before {
+		t.Fatalf("repeated Init modified schema: before = %d, after = %d, %v", before, after, err)
+	}
+	if err := db.QueryRow(dataSQL).Scan(&dataAfter); err != nil || dataAfter != dataBefore {
+		t.Fatalf("repeated Init modified rows: %v", err)
+	}
+}
+
+func TestSQLiteStoreInitRollsBackInvalidLegacyData(t *testing.T) {
+	for _, tc := range []struct {
+		name, update string
+	}{
+		{"null-id", `id = NULL`},
+		{"blob-id", `id = CAST(id AS BLOB)`},
+		{"text-hash", `token_hash = '0123456789abcdef0123456789abcdef'`},
+		{"invalid-expiry", `expires_at = '2026-99-03T13:00:00Z'`},
+		{"invalid-creation", `created_at = 'not a timestamp'`},
+		{"invalid-json", `payload_json = 'not JSON'`},
+		{"duplicate-field", `payload_json = '{"status":"APPROVED",' || substr(payload_json, 2)`},
+		{"case-variant-field", `payload_json = '{"Status":"APPROVED",' || substr(payload_json, 2)`},
+		{"noncanonical-field", `payload_json = json_remove(json_set(payload_json, '$.Status', 'PENDING'), '$.status')`},
+		{"mismatched-id", `payload_json = json_set(payload_json, '$.id', 'another-id')`},
+		{"mismatched-status", `status = 'APPROVED'`},
+		{"unknown-status", `status = 'UNRECOGNIZED', payload_json = json_set(payload_json, '$.status', 'UNRECOGNIZED')`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := openSQLite(t, sqlitePath(t))
+			execSQLiteFixture(t, db, baselineSQLiteSchema)
+			execSQLiteFixture(t, db, baselineSQLiteIndex)
+			seedBaselineSQLite(t, db, "valid", "PENDING", testNow(), "")
+			seedBaselineSQLite(t, db, "invalid", "PENDING", testNow(), "")
+			execSQLiteFixture(t, db, `UPDATE mrsn_enrollment_requests SET `+tc.update+` WHERE id = 'invalid'`)
+			const snapshot = `SELECT group_concat(quote(id) || quote(status) || quote(payload_json) || quote(token_hash) || quote(expires_at) || quote(created_at), '|') FROM (SELECT * FROM mrsn_enrollment_requests ORDER BY rowid)`
+			var before, after string
+			if err := db.QueryRow(snapshot).Scan(&before); err != nil {
+				t.Fatal(err)
+			}
+			store, err := NewSQLiteStore(db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range 2 { // the failed attempt is retryable without a partial version
+				if err := store.Init(); err == nil {
+					t.Fatal("invalid required data accepted by migration")
+				}
+			}
+			if err := db.QueryRow(snapshot).Scan(&after); err != nil || after != before {
+				t.Fatalf("legacy data changed after failed migration: %v", err)
+			}
+			var objects int
+			if err := db.QueryRow(`SELECT count(*) FROM sqlite_schema WHERE name LIKE '%mrsn_enrollment%'`).Scan(&objects); err != nil || objects != 3 {
+				t.Fatalf("legacy schema or marker changed: %d SQLite objects, %v", objects, err)
+			}
+			execSQLiteFixture(t, db, `DELETE FROM mrsn_enrollment_requests WHERE rowid = 2`)
+			if err := store.Init(); err != nil {
+				t.Fatalf("retry after removing the invalid fixture: %v", err)
+			}
+			if got, err := store.Get("valid"); err != nil || got.Status != StatusExpired {
+				t.Fatalf("valid row after retry: %+v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestSQLiteStoreInitRefusesToDropUnknownSchemaObjects(t *testing.T) {
+	for _, create := range []string{
+		`ALTER TABLE mrsn_enrollment_requests ADD COLUMN additional_metadata TEXT`,
+		`CREATE INDEX unrelated_enrollment_lookup ON mrsn_enrollment_requests (created_at)`,
+		`CREATE TABLE unrelated_enrollment_fk (id TEXT REFERENCES mrsn_enrollment_requests(id) ON DELETE CASCADE)`,
+	} {
+		t.Run(create, func(t *testing.T) {
+			db := openSQLite(t, sqlitePath(t))
+			execSQLiteFixture(t, db, baselineSQLiteSchema)
+			execSQLiteFixture(t, db, create)
+			seedBaselineSQLite(t, db, "valid", "PENDING", testNow(), "")
+			store, err := NewSQLiteStore(db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Init(); err == nil {
+				t.Fatal("expected an error rather than silently dropping unknown schema or data")
+			}
+			var status string
+			if err := db.QueryRow(`SELECT status FROM mrsn_enrollment_requests WHERE id = 'valid'`).Scan(&status); err != nil || status != "PENDING" {
+				t.Fatalf("legacy row changed: %q, %v", status, err)
+			}
+		})
+	}
+}
+
+func TestSQLiteStoreInitRejectsUnknownVersion(t *testing.T) {
+	store, db := newSQLiteStore(t)
+	if err := store.Create(testRequest("r1", StatusPending)); err != nil {
+		t.Fatal(err)
+	}
+	execSQLiteFixture(t, db, `UPDATE mrsn_enrollment_schema_version SET version = 99`)
+	if err := store.Init(); err == nil {
+		t.Fatal("a newer enrollment schema version must not be downgraded")
+	}
+	var version int
+	if err := db.QueryRow(`SELECT version FROM mrsn_enrollment_schema_version`).Scan(&version); err != nil || version != 99 {
+		t.Fatalf("schema version changed: %d, %v", version, err)
+	}
+	if got, err := store.Get("r1"); err != nil || got.Status != StatusPending {
+		t.Fatalf("request changed: %+v, %v", got, err)
+	}
+}
+
+func TestSQLiteStoreInitMaintainsVersionedExpiryIndex(t *testing.T) {
+	store, db := newSQLiteStore(t)
+	execSQLiteFixture(t, db, `DROP INDEX idx_mrsn_enrollment_status_expiry`)
+	if err := store.Init(); err != nil {
+		t.Fatal(err)
+	}
+	var cols string
+	if err := db.QueryRow(`SELECT group_concat(name) FROM pragma_index_info('idx_mrsn_enrollment_status_expiry')`).Scan(&cols); err != nil || cols != "status,expires_at" {
+		t.Fatalf("restored expiry index columns = %q, %v", cols, err)
+	}
+	execSQLiteFixture(t, db, `DROP INDEX idx_mrsn_enrollment_status_expiry`)
+	execSQLiteFixture(t, db, `CREATE INDEX idx_mrsn_enrollment_status_expiry ON mrsn_enrollment_requests(created_at)`)
+	if err := store.Init(); err == nil {
+		t.Fatal("expected Init to reject a conflicting expiry index")
+	}
+	if err := db.QueryRow(`SELECT group_concat(name) FROM pragma_index_info('idx_mrsn_enrollment_status_expiry')`).Scan(&cols); err != nil || cols != "created_at" {
+		t.Fatalf("conflicting expiry index was changed: %q, %v", cols, err)
+	}
+}
+
+func TestSQLiteStoreConcurrentInit(t *testing.T) {
+	for _, schema := range []struct{ name, ddl string }{
+		{"fresh", ""},
+		{"legacy", baselineSQLiteSchema},
+		{"development", developmentSQLiteSchema},
+	} {
+		t.Run(schema.name, func(t *testing.T) {
+			path := sqlitePath(t)
+			db := openSQLite(t, path)
+			if schema.ddl != "" {
+				execSQLiteFixture(t, db, schema.ddl)
+				execSQLiteFixture(t, db, baselineSQLiteIndex)
+				seedBaselineSQLite(t, db, "old-approval", "APPROVED", testNow(), "")
+			}
+			stores := openSQLiteRaceStores(t, path, 8)
+			for i, err := range raceSQLiteCalls(len(stores), func(i int) error { return stores[i].Init() }) {
+				if err != nil {
+					t.Fatalf("initializer %d failed: %v", i, err)
+				}
+				if schema.ddl != "" {
+					if got, err := stores[i].Get("old-approval"); err != nil || got.Status != StatusExpired {
+						t.Fatalf("initializer %d observed %+v, %v", i, got, err)
+					}
+				}
+			}
+			assertSQLiteInitIsNoOp(t, path, db)
+		})
+	}
+}
+
+func TestSQLiteStoreRejectsInvalidStorageClassesAndWidths(t *testing.T) {
+	_, db := newSQLiteStore(t)
+	fixed := "2026-12-03T12:00:00.000000000Z"
+	for _, tc := range []struct {
+		name             string
+		id, hash         any
+		expires, created string
+	}{
+		{"null-id", nil, make([]byte, 32), fixed, fixed},
+		{"blob-id", []byte("r1"), make([]byte, 32), fixed, fixed},
+		{"short-hash", "r1", make([]byte, 31), fixed, fixed},
+		{"text-hash", "r1", strings.Repeat("x", 32), fixed, fixed},
+		{"variable-expiry", "r1", make([]byte, 32), "2026-12-03T12:00:00Z", fixed},
+		{"invalid-date", "r1", make([]byte, 32), "2026-02-30T12:00:00.000000000Z", fixed},
+		{"non-utc-creation", "r1", make([]byte, 32), fixed, "2026-12-03T13:00:00.000000000+01:00"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := db.Exec(insertSQL, tc.id, "PENDING", "{}", tc.hash, tc.expires, tc.created, ""); err == nil {
+				t.Fatal("invalid enrollment column accepted")
+			}
+		})
 	}
 }
 
@@ -375,6 +876,7 @@ func TestSQLiteStoreCompareAndSwap(t *testing.T) {
 	// be able to rewrite the columns through the swap.
 	next.TokenHash[0] ^= 0xff
 	next.ExpiresAt = next.ExpiresAt.Add(time.Hour)
+	next.CreatedAt = next.CreatedAt.Add(time.Hour)
 	next.ID = "other"
 	if err := store.CompareAndSwap("r1", StatusPending, next); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("got %v", err)
@@ -384,14 +886,14 @@ func TestSQLiteStoreCompareAndSwap(t *testing.T) {
 		t.Fatal(err)
 	}
 	var hash []byte
-	var expires string
-	if err := db.QueryRow(`SELECT token_hash, expires_at FROM mrsn_enrollment_requests WHERE id = ?`, "r1").Scan(&hash, &expires); err != nil {
+	var expires, created string
+	if err := db.QueryRow(`SELECT token_hash, expires_at, created_at FROM mrsn_enrollment_requests WHERE id = ?`, "r1").Scan(&hash, &expires, &created); err != nil {
 		t.Fatal(err)
 	}
-	if [32]byte(hash) != original.TokenHash || expires != formatStoredTime(original.ExpiresAt) {
-		t.Fatalf("swap rewrote immutable columns: hash = %x, expires_at = %q", hash, expires)
+	if [32]byte(hash) != original.TokenHash || expires != formatStoredTime(original.ExpiresAt) || created != formatStoredTime(original.CreatedAt) {
+		t.Fatalf("swap rewrote immutable columns: hash = %x, expires_at = %q, created_at = %q", hash, expires, created)
 	}
-	if got, err := store.Get("r1"); err != nil || got.Status != StatusApproved || got.TokenHash != original.TokenHash || !got.ExpiresAt.Equal(original.ExpiresAt) {
+	if got, err := store.Get("r1"); err != nil || got.Status != StatusApproved || got.TokenHash != original.TokenHash || !got.ExpiresAt.Equal(original.ExpiresAt) || !got.CreatedAt.Equal(original.CreatedAt) {
 		t.Fatalf("%+v %v", got, err)
 	}
 	// The swap only succeeds from the status the caller expects.
@@ -461,32 +963,67 @@ func TestSQLiteStoreBindSetupKey(t *testing.T) {
 		t.Fatalf("%+v %v, column = %q", got, err, column("r1"))
 	}
 
-	if err = store.Create(testRequest("r2", StatusProvisioning)); err != nil {
-		t.Fatal(err)
-	}
-	bind := func(keyID string) error { return store.BindSetupKey("r2", StatusProvisioning, keyID) }
-	stored := func() string { return column("r2") }
-	wins, conflicts, key, other := raceSetupKeys(bind, stored)
-	assertOneKeyWins(t, wins, conflicts, key, other)
 }
 
-func TestSQLiteStoreConcurrentSetSetupKeyOnlyOneWins(t *testing.T) {
-	store, _ := newSQLiteStore(t)
-	s, _ := NewService(store)
-	ticket, _ := provisioning(t, s)
-	stored := func() string {
-		r, err := store.Get(ticket.Request.ID)
-		if err != nil || r.Status != StatusProvisioning {
-			t.Fatalf("%+v %v", r, err)
-		}
-		return r.SubstrateSetupKeyID
+func TestSQLiteStoreConcurrentSetupKeyOnlyOneWins(t *testing.T) {
+	for _, viaService := range []bool{false, true} {
+		t.Run(fmt.Sprintf("via-service=%v", viaService), func(t *testing.T) {
+			path := sqlitePath(t)
+			db := openSQLite(t, path)
+			store, err := NewSQLiteStore(db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Init(); err != nil {
+				t.Fatal(err)
+			}
+			r := testRequest("request", StatusProvisioning)
+			if err := store.Create(r); err != nil {
+				t.Fatal(err)
+			}
+			stores := openSQLiteRaceStores(t, path, 20)
+			services := make([]*Service, len(stores))
+			for i, competitor := range stores {
+				services[i], err = NewService(competitor)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			keyID := func(i int) string { return fmt.Sprintf("key-%d", i) }
+			results := raceSQLiteCalls(len(stores), func(i int) error {
+				if !viaService {
+					return stores[i].BindSetupKey(r.ID, StatusProvisioning, keyID(i))
+				}
+				got, err := services[i].SetSetupKey(r.ID, keyID(i))
+				if err == nil && (got.Status != StatusProvisioning || got.SubstrateSetupKeyID != keyID(i)) {
+					return fmt.Errorf("SetSetupKey(%s) returned %+v", keyID(i), got)
+				}
+				return err
+			})
+			winner := -1
+			for i, err := range results {
+				switch {
+				case err == nil && winner < 0:
+					winner = i
+				case err == nil:
+					t.Fatalf("%s and %s both reported success", keyID(winner), keyID(i))
+				case !errors.Is(err, ErrConflict):
+					t.Errorf("%s: expected a clean ErrConflict, got %v", keyID(i), err)
+				}
+			}
+			if winner < 0 {
+				t.Fatal("no contender reported success")
+			}
+			var column string
+			if err := db.QueryRow(`SELECT substrate_setup_key_id FROM mrsn_enrollment_requests WHERE id = ?`, r.ID).Scan(&column); err != nil || column != keyID(winner) {
+				t.Fatalf("winner %s, persisted column %q, %v", keyID(winner), column, err)
+			}
+			got, err := store.Get(r.ID)
+			if err != nil || got.Status != StatusProvisioning || got.SubstrateSetupKeyID != keyID(winner) {
+				t.Fatalf("winner %s, persisted request %+v, %v", keyID(winner), got, err)
+			}
+		})
 	}
-	bind := func(keyID string) error {
-		_, err := s.SetSetupKey(ticket.Request.ID, keyID)
-		return err
-	}
-	wins, conflicts, key, other := raceSetupKeys(bind, stored)
-	assertOneKeyWins(t, wins, conflicts, key, other)
 }
 
 func TestSQLiteStoreRejectsCorruptRows(t *testing.T) {
@@ -494,10 +1031,17 @@ func TestSQLiteStoreRejectsCorruptRows(t *testing.T) {
 	if err := store.Create(testRequest("r1", StatusPending)); err != nil {
 		t.Fatal(err)
 	}
+	// Deliberately bypass CHECK constraints so this test still exercises Get's defense
+	// in depth, rather than relying on the schema to reject an injected corrupt row.
+	db.SetMaxOpenConns(1)
+	execSQLiteFixture(t, db, `PRAGMA ignore_check_constraints = ON`)
 	for _, tc := range []struct{ set, want string }{
 		{`payload_json = 'not json'`, "decode enrollment request"},
 		{`payload_json = '{"id":"other"}'`, "does not belong to id"},
-		{`payload_json = '{"id":"r1"}', expires_at = 'yesterday'`, "stored enrollment expiry"},
+		{`payload_json = '{"id":"r1","status":"APPROVED"}'`, "stored enrollment status"},
+		{`payload_json = '{"id":"r1","status":"PENDING"}', token_hash = '0123456789abcdef0123456789abcdef'`, "32-byte BLOB"},
+		{`token_hash = zeroblob(32), expires_at = 'yesterday'`, "stored enrollment expiry"},
+		{`expires_at = '2026-12-03T13:00:00.000000000Z', created_at = 'not a timestamp'`, "stored enrollment creation"},
 	} {
 		if _, err := db.Exec(`UPDATE mrsn_enrollment_requests SET ` + tc.set + ` WHERE id = 'r1'`); err != nil {
 			t.Fatal(err)
@@ -532,30 +1076,19 @@ func TestSQLiteStoreConcurrentConsumeOnlyOneWins(t *testing.T) {
 	s, _ := NewService(store)
 	ticket, now := issueAndApprove(t, s)
 	sig := consumeSignature(ticket.Request.ID, ticket.Token)
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	var wins, conflicts int
-	var other []error
-	for i := 0; i < 20; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_, err := s.Consume(ticket.Request.ID, ticket.Token, sig, now)
-			mu.Lock()
-			defer mu.Unlock()
-			switch {
-			case err == nil:
-				wins++
-			case errors.Is(err, ErrConflict):
-				conflicts++
-			default:
-				other = append(other, err)
-			}
-		}()
+	wins := 0
+	for i, err := range raceSQLiteCalls(20, func(int) error {
+		_, err := s.Consume(ticket.Request.ID, ticket.Token, sig, now)
+		return err
+	}) {
+		if err == nil {
+			wins++
+		} else if !errors.Is(err, ErrConflict) {
+			t.Errorf("contender %d: expected ErrConflict, got %v", i, err)
+		}
 	}
-	wg.Wait()
-	if wins != 1 || conflicts != 19 {
-		t.Fatalf("wins = %d, conflicts = %d, other errors = %v", wins, conflicts, other)
+	if wins != 1 {
+		t.Fatalf("expected one winner, got %d", wins)
 	}
 	got, err := store.Get(ticket.Request.ID)
 	if err != nil || got.Status != StatusProvisioning || got.ConsumedAt == nil || !got.ConsumedAt.Equal(now) {
@@ -563,19 +1096,16 @@ func TestSQLiteStoreConcurrentConsumeOnlyOneWins(t *testing.T) {
 	}
 }
 
-// Without a busy timeout the driver reports SQLITE_BUSY for the losers instead of a
-// clean ErrConflict, and a contended race can fail for everyone. The single conditional
-// UPDATE still never admits more than one winner.
+// Without a busy timeout a held writer lock can prevent all contenders from
+// redeeming the token. They get a database error, not a false ErrConflict.
 func TestSQLiteStoreConcurrentConsumeHoldsUnderLockContention(t *testing.T) {
-	db, err := sql.Open("sqlite", sqlitePath(t)) // driver defaults: no busy timeout
+	path := sqlitePath(t)
+	lockDB := openSQLite(t, path)       // enable WAL so every contender can read
+	db, err := sql.Open("sqlite", path) // driver defaults: no busy timeout
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		if err := db.Close(); err != nil {
-			t.Error(err)
-		}
-	})
+	t.Cleanup(func() { db.Close() })
 	store, err := NewSQLiteStore(db)
 	if err != nil {
 		t.Fatal(err)
@@ -586,37 +1116,33 @@ func TestSQLiteStoreConcurrentConsumeHoldsUnderLockContention(t *testing.T) {
 	s, _ := NewService(store)
 	ticket, now := issueAndApprove(t, s)
 	sig := consumeSignature(ticket.Request.ID, ticket.Token)
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	var wins int
-	var unexplained []error
-	for i := 0; i < 20; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_, err := s.Consume(ticket.Request.ID, ticket.Token, sig, now)
-			mu.Lock()
-			defer mu.Unlock()
-			switch {
-			case err == nil:
-				wins++
-			case errors.Is(err, ErrConflict), strings.Contains(err.Error(), "database is locked"):
-			default:
-				unexplained = append(unexplained, err)
-			}
-		}()
+	ctx := context.Background()
+	lock, err := lockDB.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
 	}
-	wg.Wait()
-	if wins > 1 || len(unexplained) > 0 {
-		t.Fatalf("wins = %d, unexplained errors = %v", wins, unexplained)
+	defer lock.Close()
+	if _, err := lock.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		t.Fatal(err)
 	}
-	// With no winner the request is still APPROVED, so any of the callers can retry.
-	want := StatusApproved
-	if wins == 1 {
-		want = StatusProvisioning
+	defer func() { _, _ = lock.ExecContext(ctx, `ROLLBACK`) }()
+
+	for i, err := range raceSQLiteCalls(20, func(int) error {
+		_, err := s.Consume(ticket.Request.ID, ticket.Token, sig, now)
+		return err
+	}) {
+		if err == nil || errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), "SQLITE_BUSY") {
+			t.Errorf("contender %d: expected a database lock error, got %v", i, err)
+		}
 	}
-	if got, err := store.Get(ticket.Request.ID); err != nil || got.Status != want {
-		t.Fatalf("wins = %d, stored = %+v, %v", wins, got, err)
+	if got, err := store.Get(ticket.Request.ID); err != nil || got.Status != StatusApproved || got.ConsumedAt != nil {
+		t.Fatalf("failed contenders changed the request: %+v, %v", got, err)
+	}
+	if _, err := lock.ExecContext(ctx, `ROLLBACK`); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.Consume(ticket.Request.ID, ticket.Token, sig, now); err != nil || got.Status != StatusProvisioning {
+		t.Fatalf("retry after releasing the lock: %+v, %v", got, err)
 	}
 }
 

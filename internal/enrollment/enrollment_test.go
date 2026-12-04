@@ -104,6 +104,91 @@ func TestIssueRejectsInvalidInput(t *testing.T) {
 	}
 }
 
+// Point encodings only; no test attempts to produce a proof for a rejected key.
+var invalidDeviceKeyEncodings = []struct{ name, hex string }{
+	{"off curve (y = 2)", "0200000000000000000000000000000000000000000000000000000000000000"},
+	{"noncanonical field element (y = p + 3)", "f0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"},
+	{"noncanonical sign of zero", "0100000000000000000000000000000000000000000000000000000000000080"},
+	{"identity", "0100000000000000000000000000000000000000000000000000000000000000"},
+	{"order four", "0000000000000000000000000000000000000000000000000000000000000000"},
+	{"order eight", "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85"},
+}
+
+func decodeKeyFixture(t *testing.T, encoded string) []byte {
+	t.Helper()
+	key, err := hex.DecodeString(encoded)
+	if err != nil || len(key) != ed25519.PublicKeySize {
+		t.Fatalf("invalid public key fixture: length = %d, error = %v", len(key), err)
+	}
+	return key
+}
+
+func TestIssueValidatesDeviceKeyEncoding(t *testing.T) {
+	t.Run("RFC 8032 section 7.1 public key", func(t *testing.T) {
+		s, _ := NewService(NewMemoryStore())
+		in := testInput()
+		in.DevicePublicKey = decodeKeyFixture(t, "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+		got, err := s.Issue(in, testNow())
+		if err != nil || got.Request.Status != StatusPending || got.Request.DevicePublicKey != [ed25519.PublicKeySize]byte(in.DevicePublicKey) {
+			t.Fatalf("Issue: %+v, %v", got.Request, err)
+		}
+	})
+	for _, tc := range invalidDeviceKeyEncodings {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := NewService(NewMemoryStore())
+			in := testInput()
+			in.DevicePublicKey = decodeKeyFixture(t, tc.hex)
+			got, err := s.Issue(in, testNow())
+			if !errors.Is(err, ErrInvalidInput) || got.Request.ID != "" || got.Token != "" {
+				t.Fatalf("Issue accepted invalid public key: request ID = %q, error = %v", got.Request.ID, err)
+			}
+		})
+	}
+}
+
+func TestConsumeRechecksStoredDeviceKey(t *testing.T) {
+	for _, tc := range invalidDeviceKeyEncodings {
+		t.Run(tc.name, func(t *testing.T) {
+			key := decodeKeyFixture(t, tc.hex)
+			sum := sha256.Sum256(key)
+			assertConsumeRejectsStoredKey(t, func(r *Request) {
+				copy(r.DevicePublicKey[:], key)
+				r.DeviceKeyFingerprint = hex.EncodeToString(sum[:]) // matching fingerprint is not sufficient
+			}, ErrInvalidInput)
+		})
+	}
+}
+
+func TestConsumeRechecksApprovalFingerprint(t *testing.T) {
+	assertConsumeRejectsStoredKey(t, func(r *Request) {
+		r.DeviceKeyFingerprint = strings.Repeat("0", 64)
+	}, ErrFingerprintMismatch)
+}
+
+func assertConsumeRejectsStoredKey(t *testing.T, alter func(*Request), want error) {
+	t.Helper()
+	store := NewMemoryStore()
+	s, _ := NewService(store)
+	ticket, now := issueAndApprove(t, s)
+	r, err := store.Get(ticket.Request.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alter(&r)
+	if err := store.CompareAndSwap(r.ID, StatusApproved, r); err != nil {
+		t.Fatal(err)
+	}
+	// A missing signature is enough to check that the stored key is rejected before verification.
+	got, err := s.Consume(r.ID, ticket.Token, nil, now)
+	if !errors.Is(err, want) || got.ID != "" {
+		t.Fatalf("Consume: request ID = %q, error = %v, want %v", got.ID, err, want)
+	}
+	stored, err := store.Get(r.ID)
+	if err != nil || stored.Status != StatusApproved || stored.ConsumedAt != nil {
+		t.Fatalf("failed Consume changed the stored request: %+v, %v", stored, err)
+	}
+}
+
 func TestFingerprintApproval(t *testing.T) {
 	s, _ := NewService(NewMemoryStore())
 	now := testNow()

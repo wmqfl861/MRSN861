@@ -3,6 +3,7 @@ package enrollment
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -43,6 +44,13 @@ func provisioning(t *testing.T, s *Service) (Ticket, time.Time) {
 		t.Fatal(err)
 	}
 	return ticket, now
+}
+
+func bindTestSetupKey(t *testing.T, s *Service, id string) {
+	t.Helper()
+	if _, err := s.SetSetupKey(id, "test-setup-key"); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // CR-10: an expired request used to stay APPROVED forever.
@@ -116,6 +124,7 @@ func TestExpire(t *testing.T) {
 	pending, _ := s.Issue(testInput(), now)
 	approvedTicket, _ := issueAndApprove(t, s)
 	activeTicket, _ := provisioning(t, s)
+	bindTestSetupKey(t, s, activeTicket.Request.ID)
 	if _, err := s.MarkActive(activeTicket.Request.ID, "c9f8v7q0", now); err != nil {
 		t.Fatal(err)
 	}
@@ -231,8 +240,15 @@ func TestMarkActiveBindsObservedPeer(t *testing.T) {
 			t.Errorf("peer ID %q: got %v", peer, err)
 		}
 	}
+	if got, err := s.MarkActive(id, "c9f8v7q0", at); !errors.Is(err, ErrConflict) || got.ID != "" {
+		t.Fatalf("activation without a bound setup key: %+v, %v", got, err)
+	}
+	if stored, err := s.store.Get(id); err != nil || stored.Status != StatusProvisioning || stored.SubstratePeerID != "" || stored.ActivatedAt != nil {
+		t.Fatalf("failed activation changed the request: %+v, %v", stored, err)
+	}
+	bindTestSetupKey(t, s, id)
 	got, err := s.MarkActive(id, "c9f8v7q0", at)
-	if err != nil || got.Status != StatusActive || got.SubstratePeerID != "c9f8v7q0" || got.ActivatedAt == nil || !got.ActivatedAt.Equal(at) {
+	if err != nil || got.Status != StatusActive || got.SubstrateSetupKeyID != "test-setup-key" || got.SubstratePeerID != "c9f8v7q0" || got.ActivatedAt == nil || !got.ActivatedAt.Equal(at) {
 		t.Fatalf("%+v %v", got, err)
 	}
 	again, err := s.MarkActive(id, "c9f8v7q0", at.Add(time.Minute))
@@ -276,22 +292,27 @@ func TestSetSetupKey(t *testing.T) {
 
 // raceSetupKeys binds a different key from each of 20 callers that start together and
 // reports how many succeeded, how many got ErrConflict, which key is stored and any
-// other error.
+// other error, including a mismatch between the successful caller and the stored key.
 func raceSetupKeys(bind func(keyID string) error, stored func() string) (wins, conflicts int, key string, other []error) {
 	start := make(chan struct{})
-	var wg sync.WaitGroup
+	var ready, wg sync.WaitGroup
 	var mu sync.Mutex
+	var winner string
 	for i := 0; i < 20; i++ {
+		ready.Add(1)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			keyID := fmt.Sprintf("key-%d", i)
+			ready.Done()
 			<-start
-			err := bind(fmt.Sprintf("key-%d", i))
+			err := bind(keyID)
 			mu.Lock()
 			defer mu.Unlock()
 			switch {
 			case err == nil:
 				wins++
+				winner = keyID
 			case errors.Is(err, ErrConflict):
 				conflicts++
 			default:
@@ -299,9 +320,14 @@ func raceSetupKeys(bind func(keyID string) error, stored func() string) (wins, c
 			}
 		}()
 	}
+	ready.Wait()
 	close(start)
 	wg.Wait()
-	return wins, conflicts, stored(), other
+	key = stored()
+	if wins == 1 && key != winner {
+		other = append(other, fmt.Errorf("stored key %q does not match winner %q", key, winner))
+	}
+	return wins, conflicts, key, other
 }
 
 func assertOneKeyWins(t *testing.T, wins, conflicts int, key string, other []error) {
@@ -324,37 +350,140 @@ func TestSetSetupKeyFirstKeyWins(t *testing.T) {
 		return r.SubstrateSetupKeyID
 	}
 	bind := func(keyID string) error {
-		_, err := s.SetSetupKey(ticket.Request.ID, keyID)
+		r, err := s.SetSetupKey(ticket.Request.ID, keyID)
+		if err == nil && (r.SubstrateSetupKeyID != keyID || r.Status != StatusProvisioning) {
+			return fmt.Errorf("successful bind of %q returned key %q in state %s", keyID, r.SubstrateSetupKeyID, r.Status)
+		}
 		return err
 	}
 	wins, conflicts, key, other := raceSetupKeys(bind, stored)
 	assertOneKeyWins(t, wins, conflicts, key, other)
 }
 
-// A key bound between the service's decision and the store write makes the later bind
-// fail, so that its caller knows it must delete the key it created.
+// A key bound by a competing writer makes this bind fail definitively, so its caller
+// knows it can remove only its own unbound key.
 func TestSetSetupKeyLostRaceToAnotherKey(t *testing.T) {
 	store := &brokenStore{MemoryStore: NewMemoryStore()}
 	s, _ := NewService(store)
 	ticket, _ := provisioning(t, s)
 	id := ticket.Request.ID
-	store.beforeBind = func(m *MemoryStore) {
-		store.beforeBind = nil
-		if err := m.BindSetupKey(id, StatusProvisioning, "other-key"); err != nil {
+	interleaved := false
+	store.beforeBind = func(gotID string, from Status, key string) {
+		interleaved = true
+		if gotID != id || from != StatusProvisioning || key != "our-key" {
+			t.Fatalf("unexpected bind: %q, %s, %q", gotID, from, key)
+		}
+		if err := store.MemoryStore.BindSetupKey(id, StatusProvisioning, "other-key"); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if got, err := s.SetSetupKey(id, "our-key"); !errors.Is(err, ErrConflict) || got.Status != "" {
 		t.Fatalf("%+v %v", got, err)
 	}
-	if got, _ := store.Get(id); got.SubstrateSetupKeyID != "other-key" || got.Status != StatusProvisioning {
-		t.Fatalf("%+v", got)
+	if !interleaved {
+		t.Fatal("the competing bind did not run")
+	}
+	if got, err := store.Get(id); err != nil || got.SubstrateSetupKeyID != "other-key" || got.Status != StatusProvisioning {
+		t.Fatalf("%+v %v", got, err)
+	}
+}
+
+func TestSetSetupKeyDoesNotTreatUnknownOutcomeAsConflict(t *testing.T) {
+	unavailable := errors.New("storage unavailable")
+	for _, tc := range []struct {
+		name    string
+		wire    error
+		read    error
+		written bool
+	}{
+		{name: "write response unavailable", wire: unavailable},
+		{name: "write recorded but response unavailable", wire: unavailable, written: true},
+		{name: "read after successful write unavailable", read: unavailable, written: true},
+		{name: "read error resembling a conflict", read: ErrConflict, written: true},
+		{name: "read did not find the row after successful write", read: ErrNotFound, written: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &brokenStore{MemoryStore: NewMemoryStore()}
+			s, _ := NewService(store)
+			ticket, _ := provisioning(t, s)
+			id := ticket.Request.ID
+			const keyID = "candidate-key"
+			if tc.written {
+				store.afterBind = func() error {
+					store.getErr = tc.read
+					return tc.wire
+				}
+			} else {
+				store.bindErr = tc.wire
+			}
+			got, err := s.SetSetupKey(id, keyID)
+			if !errors.Is(err, ErrSetupKeyBindingUnknown) || errors.Is(err, ErrConflict) || errors.Is(err, ErrNotFound) || got.ID != "" {
+				t.Fatalf("uncertain bind must not authorize deleting a key: id=%q, error=%v", got.ID, err)
+			}
+			if (tc.wire == unavailable || tc.read == unavailable) && !errors.Is(err, unavailable) {
+				t.Fatalf("bind/read cause lost: %v", err)
+			}
+			stored, err := store.MemoryStore.Get(id)
+			wantKey := ""
+			if tc.written {
+				wantKey = keyID
+			}
+			if err != nil || stored.Status != StatusProvisioning || stored.SubstrateSetupKeyID != wantKey {
+				t.Fatalf("unexpected stored binding: %+v, %v", stored, err)
+			}
+			store.afterBind, store.bindErr, store.getErr = nil, nil, nil
+			if got, err = s.SetSetupKey(id, keyID); err != nil || got.Status != StatusProvisioning || got.SubstrateSetupKeyID != keyID {
+				t.Fatalf("same-ID retry: %+v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestSetSetupKeyDoesNotTrustMismatchedReadback(t *testing.T) {
+	store := &brokenStore{MemoryStore: NewMemoryStore()}
+	s, _ := NewService(store)
+	ticket, _ := provisioning(t, s)
+	id := ticket.Request.ID
+	const keyID = "candidate-key"
+	store.readView = func(r Request) Request {
+		r.SubstrateSetupKeyID = "different-key"
+		return r
+	}
+	got, err := s.SetSetupKey(id, keyID)
+	if !errors.Is(err, ErrSetupKeyBindingUnknown) || errors.Is(err, ErrConflict) || got.ID != "" {
+		t.Fatalf("contradictory readback: id=%q, error=%v", got.ID, err)
+	}
+	if stored, err := store.MemoryStore.Get(id); err != nil || stored.SubstrateSetupKeyID != keyID {
+		t.Fatalf("expected the actual write to have persisted: key=%q, error=%v", stored.SubstrateSetupKeyID, err)
+	}
+}
+
+func TestSetSetupKeyReadsRevocationFollowingSuccessfulBind(t *testing.T) {
+	store := &brokenStore{MemoryStore: NewMemoryStore()}
+	cleaner := &recordingCleaner{}
+	s, _ := NewService(store, WithCleaner(cleaner))
+	ticket, now := provisioning(t, s)
+	id := ticket.Request.ID
+	const keyID = "bound-before-revocation"
+	interleaved := false
+	store.afterBind = func() error {
+		interleaved = true
+		_, err := s.Revoke(id, owner, now)
+		return err
+	}
+	got, err := s.SetSetupKey(id, keyID)
+	if !interleaved || err != nil || got.Status != StatusRevoked || got.SubstrateSetupKeyID != keyID || got.SubstrateCleanedAt == nil {
+		t.Fatalf("bind returned stale state: %+v, %v (interleaved: %t)", got, err, interleaved)
+	}
+	calls := cleaner.Calls()
+	if len(calls) != 1 || calls[0].SubstrateSetupKeyID != keyID || calls[0].Status != StatusRevoked {
+		t.Fatalf("cleanup did not receive the bound key: %+v", calls)
 	}
 }
 
 func TestMemoryStoreBindSetupKey(t *testing.T) {
 	store := NewMemoryStore()
-	if err := store.Create(testRequest("r1", StatusProvisioning)); err != nil {
+	if err := store.Create(Request{ID: "r1", Status: StatusProvisioning}); err != nil {
 		t.Fatal(err)
 	}
 	stored := func() string {
@@ -399,6 +528,7 @@ func TestRevokeRecordsActor(t *testing.T) {
 	approvedTicket, _ := issueAndApprove(t, s)
 	provisioningTicket, _ := provisioning(t, s)
 	activeTicket, _ := provisioning(t, s)
+	bindTestSetupKey(t, s, activeTicket.Request.ID)
 	if _, err := s.MarkActive(activeTicket.Request.ID, "c9f8v7q0", now); err != nil {
 		t.Fatal(err)
 	}
@@ -553,8 +683,8 @@ func TestCleanupFailureIsReportedAndRetried(t *testing.T) {
 	if _, err := s.Revoke(id, owner, now); !errors.Is(err, ErrCleanupFailed) {
 		t.Fatalf("got %v", err)
 	}
-	// MRSN revokes first, so the device loses access even when the substrate is unreachable;
-	// the pending cleanup stays visible.
+	// MRSN revokes locally first, even when the substrate is unreachable;
+	// remote access may remain until the pending cleanup succeeds.
 	stored, _ := store.Get(id)
 	if stored.Status != StatusRevoked || stored.RevokedBy != owner || stored.SubstrateCleanedAt != nil {
 		t.Fatalf("%+v", stored)
@@ -611,13 +741,134 @@ func TestCleanupWithoutCleanerFailsWhenSubstrateReferencesExist(t *testing.T) {
 	if got, err := s.Cleanup(pending.Request.ID, now); !errors.Is(err, ErrCleanupFailed) || got.Status != "" {
 		t.Fatalf("%+v %v", got, err)
 	}
-	// A registered peer counts as a substrate reference even without a setup key.
-	active, _ := provisioning(t, s)
-	if _, err := s.MarkActive(active.Request.ID, "c9f8v7q0", now); err != nil {
+	// A previously stored active record may only have a peer reference.
+	active := Request{ID: "peer-only", Status: StatusActive, SubstratePeerID: "c9f8v7q0"}
+	if err := store.Create(active); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Revoke(active.Request.ID, owner, now); !errors.Is(err, ErrCleanupFailed) {
+	if _, err := s.Revoke(active.ID, owner, now); !errors.Is(err, ErrCleanupFailed) {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestRevokeCleansKeyBoundAfterItsInitialRead(t *testing.T) {
+	for _, withCleaner := range []bool{true, false} {
+		t.Run(fmt.Sprintf("cleaner=%t", withCleaner), func(t *testing.T) {
+			store := &brokenStore{MemoryStore: NewMemoryStore()}
+			cleaner := &recordingCleaner{}
+			s, _ := NewService(store)
+			if withCleaner {
+				s, _ = NewService(store, WithCleaner(cleaner))
+			}
+			ticket, now := provisioning(t, s)
+			id := ticket.Request.ID
+			const keyID = "first-bound-key"
+			interleaved := false
+			store.beforeSwap = func(gotID string, from Status, next Request) {
+				store.beforeSwap = nil
+				interleaved = true
+				if gotID != id || from != StatusProvisioning || next.Status != StatusRevoked || next.SubstrateSetupKeyID != "" {
+					t.Fatalf("Revoke did not start from the unbound snapshot: id=%q %s -> %s, key=%q", gotID, from, next.Status, next.SubstrateSetupKeyID)
+				}
+				if got, err := s.SetSetupKey(id, keyID); err != nil || got.Status != StatusProvisioning || got.SubstrateSetupKeyID != keyID {
+					t.Fatalf("concurrent bind did not win: %+v, %v", got, err)
+				}
+			}
+
+			got, err := s.Revoke(id, owner, now)
+			if !interleaved {
+				t.Fatal("Revoke never reached the interleaving")
+			}
+			if withCleaner {
+				if err != nil || got.Status != StatusRevoked || got.SubstrateSetupKeyID != keyID || got.SubstrateCleanedAt == nil {
+					t.Fatalf("Revoke returned the wrong state: %+v, %v", got, err)
+				}
+				calls := cleaner.Calls()
+				if len(calls) != 1 || calls[0].Status != StatusRevoked || calls[0].SubstrateSetupKeyID != keyID {
+					t.Fatalf("cleanup did not get the newly bound key: %+v", calls)
+				}
+			} else if !errors.Is(err, ErrCleanupFailed) || got.ID != "" {
+				t.Fatalf("Revoke reported success without cleaning the bound key: %+v, %v", got, err)
+			}
+			stored, err := store.Get(id)
+			if err != nil || stored.Status != StatusRevoked || stored.SubstrateSetupKeyID != keyID || (stored.SubstrateCleanedAt != nil) != withCleaner {
+				t.Fatalf("wrong stored revoke/cleanup result: %+v, %v", stored, err)
+			}
+		})
+	}
+}
+
+func TestRevokeRetriesAfterAuthoritativeReadFails(t *testing.T) {
+	store := &brokenStore{MemoryStore: NewMemoryStore()}
+	cleaner := &recordingCleaner{}
+	s, _ := NewService(store, WithCleaner(cleaner))
+	ticket, now := provisioning(t, s)
+	id := ticket.Request.ID
+	bindTestSetupKey(t, s, id)
+	unavailable := errors.New("read unavailable following commit")
+	store.afterSwap = func(next Request) {
+		if next.Status == StatusRevoked {
+			store.getErr = unavailable
+		}
+	}
+	got, err := s.Revoke(id, owner, now)
+	if !errors.Is(err, unavailable) || got.ID != "" || len(cleaner.Calls()) != 0 {
+		t.Fatalf("Revoke acted without an authoritative read: %+v, %v (cleanup calls=%d)", got, err, len(cleaner.Calls()))
+	}
+	stored, err := store.MemoryStore.Get(id)
+	if err != nil || stored.Status != StatusRevoked || stored.SubstrateSetupKeyID != "test-setup-key" || stored.SubstrateCleanedAt != nil {
+		t.Fatalf("revocation was not persisted with pending cleanup: %+v, %v", stored, err)
+	}
+	store.afterSwap, store.getErr = nil, nil
+	later := now.Add(time.Minute)
+	got, err = s.Revoke(id, "owner-passkey-2", later)
+	if err != nil || got.Status != StatusRevoked || got.RevokedBy != owner || got.SubstrateCleanedAt == nil || !got.SubstrateCleanedAt.Equal(later) {
+		t.Fatalf("retry did not settle against stored state: %+v, %v", got, err)
+	}
+	calls := cleaner.Calls()
+	if len(calls) != 1 || calls[0].SubstrateSetupKeyID != "test-setup-key" || calls[0].Status != StatusRevoked {
+		t.Fatalf("retry cleaned the wrong resources: %+v", calls)
+	}
+}
+
+func TestLegacyReconciliationNeverAuthorizesProvisioningOrCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		call func(*Service, string, time.Time) (Request, error)
+	}{
+		{"consume", func(s *Service, id string, at time.Time) (Request, error) {
+			return s.Consume(id, "inert-token", nil, at)
+		}},
+		{"bind", func(s *Service, id string, _ time.Time) (Request, error) {
+			return s.SetSetupKey(id, "unbound-key")
+		}},
+		{"activate", func(s *Service, id string, at time.Time) (Request, error) {
+			return s.MarkActive(id, "historical-peer", at)
+		}},
+		{"revoke", revokeForRace},
+		{"cleanup", (*Service).Cleanup},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := NewMemoryStore()
+			cleaner := &recordingCleaner{}
+			s, _ := NewService(store, WithCleaner(cleaner))
+			archived := Request{ID: "legacy-request", Status: StatusLegacyReconciliation, SubstratePeerID: "historical-peer"}
+			want := ErrConflict
+			if tc.name == "bind" {
+				// Even a matching imported reference cannot authorize use of a legacy row.
+				archived.SubstrateSetupKeyID = "unbound-key"
+				want = ErrSetupKeyBindingUnknown
+			}
+			if err := store.Create(archived); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := tc.call(s, archived.ID, testNow()); !errors.Is(err, want) || got.ID != "" {
+				t.Fatalf("legacy row authorized the operation: id=%q, error=%v", got.ID, err)
+			}
+			if stored, err := store.Get(archived.ID); err != nil || !reflect.DeepEqual(stored, archived) || len(cleaner.Calls()) != 0 {
+				t.Fatalf("legacy row mutated or triggered cleanup: %+v, %v, cleanup calls=%d", stored, err, len(cleaner.Calls()))
+			}
+		})
 	}
 }
 
@@ -673,13 +924,17 @@ func TestCleanerCannotAlterStoredRequest(t *testing.T) {
 	}
 }
 
-// brokenStore fails store calls on demand and can act between a read and the swap that
-// follows it, which is where a concurrent writer lands.
+// brokenStore injects failures and interleavings around real MemoryStore writes.
+// Only single-goroutine tests set hooks or failures on it.
 type brokenStore struct {
 	*MemoryStore
 	createErr, getErr, bindErr error
+	readView                   func(Request) Request
 	swapErrFor                 func(Request) error
-	beforeSwap, beforeBind     func(*MemoryStore)
+	beforeSwap                 func(string, Status, Request)
+	afterSwap                  func(Request)
+	beforeBind                 func(string, Status, string)
+	afterBind                  func() error
 }
 
 func (b *brokenStore) Create(r Request) error {
@@ -693,29 +948,45 @@ func (b *brokenStore) Get(id string) (Request, error) {
 	if b.getErr != nil {
 		return Request{}, b.getErr
 	}
-	return b.MemoryStore.Get(id)
+	r, err := b.MemoryStore.Get(id)
+	if err == nil && b.readView != nil {
+		r = b.readView(r)
+	}
+	return r, err
 }
 
 func (b *brokenStore) BindSetupKey(id string, expected Status, keyID string) error {
 	if b.beforeBind != nil {
-		b.beforeBind(b.MemoryStore)
+		b.beforeBind(id, expected, keyID)
 	}
 	if b.bindErr != nil {
 		return b.bindErr
 	}
-	return b.MemoryStore.BindSetupKey(id, expected, keyID)
+	if err := b.MemoryStore.BindSetupKey(id, expected, keyID); err != nil {
+		return err
+	}
+	if b.afterBind != nil {
+		return b.afterBind()
+	}
+	return nil
 }
 
 func (b *brokenStore) CompareAndSwap(id string, expected Status, next Request) error {
 	if b.beforeSwap != nil {
-		b.beforeSwap(b.MemoryStore)
+		b.beforeSwap(id, expected, next)
 	}
 	if b.swapErrFor != nil {
 		if err := b.swapErrFor(next); err != nil {
 			return err
 		}
 	}
-	return b.MemoryStore.CompareAndSwap(id, expected, next)
+	if err := b.MemoryStore.CompareAndSwap(id, expected, next); err != nil {
+		return err
+	}
+	if b.afterSwap != nil {
+		b.afterSwap(next)
+	}
+	return nil
 }
 
 // A failing store must never look like a successful transition.
@@ -731,7 +1002,9 @@ func TestStorageFailuresAreSurfaced(t *testing.T) {
 	now := testNow()
 	pending, _ := s.Issue(testInput(), now)
 	ticket, _ := issueAndApprove(t, s)
-	provisioning, _ := provisioning(t, s)
+	unbound, _ := provisioning(t, s)
+	bound, _ := provisioning(t, s)
+	bindTestSetupKey(t, s, bound.Request.ID)
 	store.swapErrFor = func(Request) error { return boom }
 	store.bindErr = boom
 	for _, tc := range []struct {
@@ -749,17 +1022,18 @@ func TestStorageFailuresAreSurfaced(t *testing.T) {
 		}},
 		{"expire", func() error { _, err := s.Expire(ticket.Request.ID, now.Add(11*time.Minute)); return err }},
 		{"revoke", func() error { _, err := s.Revoke(ticket.Request.ID, owner, now); return err }},
-		{"set setup key", func() error { _, err := s.SetSetupKey(provisioning.Request.ID, "2531583362"); return err }},
-		{"mark active", func() error { _, err := s.MarkActive(provisioning.Request.ID, "c9f8v7q0", now); return err }},
+		{"set setup key", func() error { _, err := s.SetSetupKey(unbound.Request.ID, "2531583362"); return err }},
+		{"mark active", func() error { _, err := s.MarkActive(bound.Request.ID, "c9f8v7q0", now); return err }},
 	} {
 		if err := tc.call(); !errors.Is(err, boom) {
 			t.Errorf("%s: got %v", tc.name, err)
 		}
 	}
 	for id, want := range map[string]Status{
-		pending.Request.ID:      StatusPending,
-		ticket.Request.ID:       StatusApproved,
-		provisioning.Request.ID: StatusProvisioning,
+		pending.Request.ID: StatusPending,
+		ticket.Request.ID:  StatusApproved,
+		unbound.Request.ID: StatusProvisioning,
+		bound.Request.ID:   StatusProvisioning,
 	} {
 		if got := mustStatus(t, s, id); got != want {
 			t.Errorf("request %s is %s after a failed %s", id, got, want)
@@ -791,59 +1065,96 @@ func TestStorageFailuresAreSurfaced(t *testing.T) {
 }
 
 func TestLostRaceToAnotherTransitionReturnsConflict(t *testing.T) {
-	store := &brokenStore{MemoryStore: NewMemoryStore()}
-	s, _ := NewService(store)
-	now := testNow()
-	pending, _ := s.Issue(testInput(), now)
-	ticket, _ := issueAndApprove(t, s)
-	provisioning, _ := provisioning(t, s)
-	lost := func(id string) {
-		t.Helper()
-		// Another process changes the request between the service's decision and the
-		// store write that follows it.
-		revoke := func(m *MemoryStore) {
-			r, err := m.Get(id)
-			if err != nil {
-				t.Fatal(err)
-			}
-			from := r.Status
-			r.Status = StatusRevoked
-			if err = m.CompareAndSwap(id, from, r); err != nil {
-				t.Fatal(err)
-			}
-		}
-		store.beforeSwap = revoke
-		store.beforeBind = revoke
-	}
 	for _, tc := range []struct {
 		name string
-		id   string
-		call func() error
+		from Status
+		to   Status // empty for BindSetupKey, which does not change status
+		win  func(*Service, string, time.Time) (Request, error)
+		lose func(*Service, Ticket, time.Time) (Request, error)
 	}{
-		{"approve", pending.Request.ID, func() error {
-			_, err := s.Approve(pending.Request.ID, pending.Request.DeviceKeyFingerprint, owner, now)
-			return err
+		{"approve", StatusPending, StatusApproved, func(s *Service, id string, at time.Time) (Request, error) {
+			return s.Reject(id, "winning-owner", at)
+		}, func(s *Service, ticket Ticket, at time.Time) (Request, error) {
+			return s.Approve(ticket.Request.ID, ticket.Request.DeviceKeyFingerprint, owner, at)
 		}},
-		{"reject", pending.Request.ID, func() error { _, err := s.Reject(pending.Request.ID, owner, now); return err }},
-		{"consume", ticket.Request.ID, func() error {
-			_, err := s.Consume(ticket.Request.ID, ticket.Token, consumeSignature(ticket.Request.ID, ticket.Token), now)
-			return err
+		{"reject", StatusPending, StatusRejected, func(s *Service, id string, at time.Time) (Request, error) {
+			return s.Expire(id, at.Add(11*time.Minute))
+		}, func(s *Service, ticket Ticket, at time.Time) (Request, error) {
+			return s.Reject(ticket.Request.ID, owner, at)
 		}},
-		{"expire", ticket.Request.ID, func() error { _, err := s.Expire(ticket.Request.ID, now.Add(11*time.Minute)); return err }},
-		{"set setup key", provisioning.Request.ID, func() error { _, err := s.SetSetupKey(provisioning.Request.ID, "2531583362"); return err }},
-		{"mark active", provisioning.Request.ID, func() error { _, err := s.MarkActive(provisioning.Request.ID, "c9f8v7q0", now); return err }},
+		{"consume", StatusApproved, StatusProvisioning, revokeForRace, func(s *Service, ticket Ticket, at time.Time) (Request, error) {
+			return s.Consume(ticket.Request.ID, ticket.Token, consumeSignature(ticket.Request.ID, ticket.Token), at)
+		}},
+		{"expire", StatusApproved, StatusExpired, revokeForRace, func(s *Service, ticket Ticket, at time.Time) (Request, error) {
+			return s.Expire(ticket.Request.ID, at.Add(11*time.Minute))
+		}},
+		{"set setup key", StatusProvisioning, "", revokeForRace, func(s *Service, ticket Ticket, _ time.Time) (Request, error) {
+			return s.SetSetupKey(ticket.Request.ID, "losing-key")
+		}},
+		{"mark active", StatusProvisioning, StatusActive, revokeForRace, func(s *Service, ticket Ticket, at time.Time) (Request, error) {
+			return s.MarkActive(ticket.Request.ID, "losing-peer", at)
+		}},
 	} {
-		lost(tc.id)
-		if err := tc.call(); !errors.Is(err, ErrConflict) {
-			t.Errorf("%s: got %v", tc.name, err)
-		}
-		if stored, _ := store.Get(tc.id); stored.Status != StatusRevoked || stored.SubstratePeerID != "" || stored.SubstrateSetupKeyID != "" {
-			t.Errorf("%s: losing transition left traces: %+v", tc.name, stored)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			store := &brokenStore{MemoryStore: NewMemoryStore()}
+			cleaner := &recordingCleaner{}
+			s, _ := NewService(store, WithCleaner(cleaner))
+			winner, _ := NewService(store.MemoryStore, WithCleaner(cleaner))
+			now := testNow()
+			var ticket Ticket
+			switch tc.from {
+			case StatusPending:
+				var err error
+				ticket, err = s.Issue(testInput(), now)
+				if err != nil {
+					t.Fatal(err)
+				}
+			case StatusApproved:
+				ticket, _ = issueAndApprove(t, s)
+			case StatusProvisioning:
+				ticket, _ = provisioning(t, s)
+				if tc.to == StatusActive {
+					bindTestSetupKey(t, s, ticket.Request.ID)
+				}
+			}
+			id := ticket.Request.ID
+			var won Request
+			interleavings := 0
+			interleave := func(gotID string, from Status) {
+				interleavings++
+				if gotID != id || from != tc.from || mustStatus(t, winner, id) != tc.from {
+					t.Fatalf("did not contend on the intended request and state: %q, %s", gotID, from)
+				}
+				var err error
+				if won, err = tc.win(winner, id, now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.to == "" {
+				store.beforeBind = func(gotID string, from Status, _ string) { interleave(gotID, from) }
+			} else {
+				store.beforeSwap = func(gotID string, from Status, next Request) {
+					if next.Status != tc.to {
+						t.Fatalf("trying to write %s, want %s", next.Status, tc.to)
+					}
+					interleave(gotID, from)
+				}
+			}
+			if got, err := tc.lose(s, ticket, now); !errors.Is(err, ErrConflict) || got.ID != "" {
+				t.Fatalf("losing transition: id=%q, error=%v", got.ID, err)
+			}
+			if interleavings != 1 {
+				t.Fatalf("interleavings = %d, want 1", interleavings)
+			}
+			if stored, err := store.Get(id); err != nil || !reflect.DeepEqual(stored, won) {
+				t.Fatalf("losing transition changed the winner's record: %v", err)
+			}
+		})
 	}
-	if stored, _ := store.Get(pending.Request.ID); stored.ApprovedBy != "" || stored.RejectedBy != "" {
-		t.Fatalf("a losing approval or rejection left an actor on record: %+v", stored)
-	}
+}
+
+func revokeForRace(s *Service, id string, at time.Time) (Request, error) {
+	return s.Revoke(id, "winning-owner", at)
 }
 
 func TestConcurrentIdempotentTransitionsAllSucceed(t *testing.T) {
@@ -878,6 +1189,7 @@ func TestConcurrentIdempotentTransitionsAllSucceed(t *testing.T) {
 		}},
 		{"mark active", func(t *testing.T, s *Service) string {
 			ticket, _ := provisioning(t, s)
+			bindTestSetupKey(t, s, ticket.Request.ID)
 			return ticket.Request.ID
 		}, func(s *Service, id string, at time.Time) error {
 			_, err := s.MarkActive(id, "c9f8v7q0", at)

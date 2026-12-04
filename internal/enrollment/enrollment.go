@@ -1,6 +1,7 @@
 package enrollment
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"filippo.io/edwards25519"
 )
 
 var (
@@ -24,6 +27,9 @@ var (
 	ErrInvalidSignature    = errors.New("invalid enrollment signature")
 	ErrInvalidInput        = errors.New("invalid enrollment input")
 	ErrCleanupFailed       = errors.New("substrate cleanup failed")
+	// ErrSetupKeyBindingUnknown means a bind could not be verified. The caller must
+	// reconcile that key ID, not delete it as a losing candidate or proceed with it.
+	ErrSetupKeyBindingUnknown = errors.New("setup key binding outcome could not be verified")
 )
 
 type Status string
@@ -38,6 +44,10 @@ const (
 	StatusRejected     Status = "REJECTED"
 	StatusExpired      Status = "EXPIRED"
 	StatusRevoked      Status = "REVOKED"
+
+	// StatusLegacyReconciliation preserves historical references, not authorization
+	// or trusted substrate IDs. No automated enrollment operation acts on it.
+	StatusLegacyReconciliation Status = "LEGACY_RECONCILIATION"
 )
 
 type Request struct {
@@ -81,12 +91,14 @@ type Ticket struct {
 // atomic across processes in every production implementation.
 type Store interface {
 	Create(Request) error
+	// Get reads authoritative state, including any binding preserved by CompareAndSwap.
 	Get(string) (Request, error)
 	CompareAndSwap(id string, expected Status, next Request) error
 	// BindSetupKey records keyID on the request in status expected that has no setup key
-	// yet. The first key recorded wins: the same key again is a no-op, any other key
-	// returns ErrConflict, so the caller of a losing bind knows it must delete its key.
-	// The swap never changes the binding.
+	// yet. The first key recorded wins, the same key again is a no-op even after a status
+	// change, and CompareAndSwap never changes a binding. ErrConflict means the store
+	// confirmed that this key lost the conditional bind; read or write failures must not
+	// be reported as a conflict.
 	BindSetupKey(id string, expected Status, keyID string) error
 }
 
@@ -123,12 +135,30 @@ func NewService(store Store, opts ...Option) (*Service, error) {
 // substrate: they end up in owner-facing lists, audit records and substrate URLs.
 var idPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 
+func validDevicePublicKey(key []byte) bool {
+	// SetBytes accepts non-canonical encodings, so require its canonical round trip.
+	point, err := new(edwards25519.Point).SetBytes(key)
+	if err != nil || !bytes.Equal(key, point.Bytes()) {
+		return false
+	}
+	// The small-order subgroup is exactly the set that the cofactor maps to the identity.
+	return new(edwards25519.Point).MultByCofactor(point).Equal(edwards25519.NewIdentityPoint()) != 1
+}
+
 func (s *Service) Issue(in Input, now time.Time) (Ticket, error) {
 	if !idPattern.MatchString(in.DeviceID) {
 		return Ticket{}, fmt.Errorf("%w: device ID must match %s", ErrInvalidInput, idPattern)
 	}
-	if strings.TrimSpace(in.Label) == "" || strings.TrimSpace(in.Region) == "" || strings.TrimSpace(in.OS) == "" || len(in.DevicePublicKey) != ed25519.PublicKeySize {
-		return Ticket{}, fmt.Errorf("%w: label, region, OS and a 32-byte Ed25519 public key required", ErrInvalidInput)
+	if strings.TrimSpace(in.Label) == "" || strings.TrimSpace(in.Region) == "" || strings.TrimSpace(in.OS) == "" {
+		return Ticket{}, fmt.Errorf("%w: label, region and OS required", ErrInvalidInput)
+	}
+	var key [ed25519.PublicKeySize]byte
+	if len(in.DevicePublicKey) != len(key) {
+		return Ticket{}, fmt.Errorf("%w: 32-byte Ed25519 public key required", ErrInvalidInput)
+	}
+	copy(key[:], in.DevicePublicKey)
+	if !validDevicePublicKey(key[:]) {
+		return Ticket{}, fmt.Errorf("%w: invalid Ed25519 device public key", ErrInvalidInput)
 	}
 	if in.TTL < time.Minute || in.TTL > 24*time.Hour {
 		return Ticket{}, fmt.Errorf("%w: TTL must be 1 minute to 24 hours", ErrInvalidInput)
@@ -149,8 +179,6 @@ func (s *Service) Issue(in Input, now time.Time) (Ticket, error) {
 		return Ticket{}, err
 	}
 	token := hex.EncodeToString(raw)
-	var key [ed25519.PublicKeySize]byte
-	copy(key[:], in.DevicePublicKey)
 	kh := sha256.Sum256(key[:])
 	req := Request{ID: id, DeviceID: in.DeviceID, Label: strings.TrimSpace(in.Label), Region: strings.TrimSpace(in.Region), OS: strings.TrimSpace(in.OS), DevicePublicKey: key, DeviceKeyFingerprint: hex.EncodeToString(kh[:]), RequestedRoles: roles, Status: StatusPending, CreatedAt: now.UTC(), ExpiresAt: now.Add(in.TTL).UTC(), TokenHash: sha256.Sum256([]byte(token))}
 	if err = s.store.Create(req); err != nil {
@@ -267,7 +295,15 @@ func (s *Service) Consume(id, token string, signature []byte, now time.Time) (Re
 	if subtle.ConstantTimeCompare(got[:], r.TokenHash[:]) != 1 {
 		return Request{}, ErrInvalidToken
 	}
-	if !ed25519.Verify(ed25519.PublicKey(r.DevicePublicKey[:]), ConsumeMessage(id, token), signature) {
+	key := r.DevicePublicKey[:]
+	if !validDevicePublicKey(key) {
+		return Request{}, fmt.Errorf("%w: invalid stored Ed25519 device public key", ErrInvalidInput)
+	}
+	fingerprint := sha256.Sum256(key)
+	if subtle.ConstantTimeCompare([]byte(hex.EncodeToString(fingerprint[:])), []byte(r.DeviceKeyFingerprint)) != 1 {
+		return Request{}, ErrFingerprintMismatch
+	}
+	if !ed25519.Verify(ed25519.PublicKey(key), ConsumeMessage(id, token), signature) {
 		return Request{}, ErrInvalidSignature
 	}
 	t := now.UTC()
@@ -279,22 +315,43 @@ func (s *Service) Consume(id, token string, signature []byte, now time.Time) (Re
 	return clone(r), nil
 }
 
-// SetSetupKey records the substrate setup key the orchestrator created for a request that
-// has proved possession of its key, so that the cleanup can delete it. The store decides
-// atomically which key is the one on record: ErrConflict means another key is already
-// bound and the caller must delete the key it created.
+// SetSetupKey records the setup key so cleanup can find it. Only ErrConflict from the
+// conditional bind confirms that the candidate lost. On ErrSetupKeyBindingUnknown,
+// retain the candidate ID for reconciliation and retry with that same ID. On success,
+// the returned record can already be beyond PROVISIONING; do not proceed in that case.
 func (s *Service) SetSetupKey(id, keyID string) (Request, error) {
 	if !idPattern.MatchString(keyID) {
 		return Request{}, fmt.Errorf("%w: invalid substrate setup key ID", ErrInvalidInput)
 	}
 	if err := s.store.BindSetupKey(id, StatusProvisioning, keyID); err != nil {
-		return Request{}, err
+		if errors.Is(err, ErrConflict) || errors.Is(err, ErrNotFound) {
+			return Request{}, err
+		}
+		return Request{}, fmt.Errorf("%w: bind setup key: %w", ErrSetupKeyBindingUnknown, err)
 	}
-	return s.store.Get(id)
+	r, err := s.store.Get(id)
+	if err != nil {
+		// A read error must never look like a losing write, even if it uses the same sentinel.
+		if errors.Is(err, ErrConflict) || errors.Is(err, ErrNotFound) {
+			return Request{}, fmt.Errorf("%w: read after bind: %v", ErrSetupKeyBindingUnknown, err)
+		}
+		return Request{}, fmt.Errorf("%w: read after bind: %w", ErrSetupKeyBindingUnknown, err)
+	}
+	if r.ID != id || r.SubstrateSetupKeyID != keyID {
+		return Request{}, fmt.Errorf("%w: stored binding does not match the successful write", ErrSetupKeyBindingUnknown)
+	}
+	switch r.Status {
+	case StatusProvisioning, StatusActive, StatusRevoked:
+		return r, nil
+	case StatusLegacyReconciliation:
+		return Request{}, fmt.Errorf("%w: legacy request requires owner-assisted reconciliation", ErrSetupKeyBindingUnknown)
+	default:
+		return Request{}, fmt.Errorf("%w: unexpected state for a recorded binding", ErrSetupKeyBindingUnknown)
+	}
 }
 
-// MarkActive records the peer that registered with the request's setup key, as observed
-// on the substrate. The orchestrator supplies the peer ID, never the device.
+// MarkActive commits the observed peer only after the orchestrator verifies key removal
+// and the approved peer effects. The orchestrator supplies the peer ID, never the device.
 func (s *Service) MarkActive(id, peerID string, now time.Time) (Request, error) {
 	if !idPattern.MatchString(peerID) {
 		return Request{}, fmt.Errorf("%w: invalid substrate peer ID", ErrInvalidInput)
@@ -303,7 +360,13 @@ func (s *Service) MarkActive(id, peerID string, now time.Time) (Request, error) 
 	if err != nil {
 		return Request{}, err
 	}
-	active := func(cur Request) bool { return cur.Status == StatusActive && cur.SubstratePeerID == peerID }
+	boundKeyID := r.SubstrateSetupKeyID
+	if !idPattern.MatchString(boundKeyID) {
+		return Request{}, ErrConflict
+	}
+	active := func(cur Request) bool {
+		return cur.Status == StatusActive && cur.SubstratePeerID == peerID && cur.SubstrateSetupKeyID == boundKeyID
+	}
 	if !active(r) {
 		if r.Status != StatusProvisioning {
 			return Request{}, ErrConflict
@@ -442,6 +505,19 @@ func (s *Service) runCleaner(r Request, now time.Time) (Request, error) {
 func (s *Service) apply(id string, from Status, next Request, done func(Request) bool) (Request, error) {
 	err := s.store.CompareAndSwap(id, from, next)
 	if err == nil {
+		// A first setup-key bind can win between Revoke's initial read and its CAS
+		// without changing status. After the terminal CAS no first bind can succeed,
+		// so only the stored row is safe to use for deciding what to clean up.
+		if from == StatusProvisioning && next.Status == StatusRevoked {
+			cur, readErr := s.store.Get(id)
+			if readErr != nil {
+				return Request{}, fmt.Errorf("read revoked request before cleanup: %w", readErr)
+			}
+			if !done(cur) {
+				return Request{}, fmt.Errorf("%w: expected a revoked request before cleanup", ErrConflict)
+			}
+			return cur, nil
+		}
 		return clone(next), nil
 	}
 	if cur, getErr := s.store.Get(id); getErr == nil && done(cur) {
