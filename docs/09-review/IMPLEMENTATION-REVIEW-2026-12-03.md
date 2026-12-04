@@ -1,7 +1,7 @@
 # MRSN Implementation Review — 2026-12-03
 
 ## Current status (2026-12-04)
-The [independent code review](INDEPENDENT-CODE-REVIEW-2026-12-03.md) identified CR-01 through CR-25. The first repair pass ended at `83e6f2f` on the local branch `fix/code-review-2026-12-04`. A read-only Codex review of that commit recommended holding the merge: some original cases were fixed but several variants, integration boundaries and test gaps remained. The first repair pass is not a sign-off.
+The [independent code review](INDEPENDENT-CODE-REVIEW-2026-12-03.md) identified CR-01 through CR-25. The first repair pass ended at `83e6f2f` on the local branch `fix/code-review-2026-12-04`. Five further read-only Codex reviews each led to fixes; the sixth, of `cd63e12`, recommended merging the local code with no high- or medium-priority blockers outstanding. None of the reviews executed tests, and none covered live integration. See the review sections below for what each pass found and what remains a release gate.
 
 This section tracks implementation and verification separately. The original review follows below the history line, unchanged.
 
@@ -55,6 +55,17 @@ Codex's read-only source review recommended holding the merge because historical
 | `6364b3c` | Use a case-folded set for duplicate-key checks, bound container nesting to 64, and build diagnosis paths only when needed. |
 
 Before upgrading a deployment, stop older writers and back up the database. Owners must reconcile quarantined resource records against independently verified data. Real NetBird integration and live firewall changes and rollback remain release gates; the local planner does not apply changes.
+
+### Fourth and fifth Codex reviews (`212adac`, `b94f88b`)
+Each read-only review found two remaining medium-priority blockers, which were fixed before the next pass: a request-table rebuild could drop a connection-local TEMP trigger, the trigger check ran after the audit table was created, a trailing JSON value was decoded before being rejected, and non-JSON whitespace after a value was accepted.
+
+| Commit | Follow-up |
+| --- | --- |
+| `16310f0`, `b94f88b` | Refuse TEMP triggers on the request table; reject trailing JSON values from the remaining bytes. |
+| `a0f1372`, `cd63e12` | Accept only the four JSON whitespace characters after a value; check request-table triggers before creating any table. |
+
+### Sixth Codex review (`cd63e12`)
+Codex recommended merging `cd63e12`: its read-only source review found no high- or medium-priority blockers and no regression in previously closed items. The review did not execute tests. A separate clean-checkout verification of `cd63e12` on Windows passed gofmt, module verification, build, vet, race tests, staticcheck, actionlint, the strict policy examples and the pinned govulncheck on Go 1.26.11, plus compatibility tests on Go 1.26.0 and cgo-free builds for Windows and Linux/amd64. Hosted CI has not run on this branch, and Linux was only cross-built. This recommendation covers the local code only. Real NetBird integration, live firewall changes and rollback, the external provisioning orchestrator, and deployment backup and restore remain unverified release gates.
 
 ### First-pass implementation notes
 The entries below describe `83e6f2f` unless they cite a later commit. They are not a substitute for the follow-up review.
