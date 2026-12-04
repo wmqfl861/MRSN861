@@ -303,11 +303,14 @@ func TestCreateSetupKeyDecodesRecordedResponse(t *testing.T) {
 	}
 	name := attempt.Name() // safe to persist before calling the client
 	groups[0] = "caller-updated-group"
-	c, sentLog := newReplayClient(t, map[string]replayReply{
-		"GET /api/setup-keys":  {body: `[]`},
-		"POST /api/setup-keys": {body: strings.Replace(recordedCreatedSetupKey, "mrsn-enroll-req-7f3a", name, 1)},
-	})
-	key, err := c.CreateOneOffSetupKeyAttempt(context.Background(), attempt)
+	created := strings.Replace(recordedCreatedSetupKey, "mrsn-enroll-req-7f3a", name, 1)
+	s := &keyServer{
+		afterStore: func(_ *keyServer, key map[string]any) {
+			key["id"] = "chacbco6lnnbn6cg5s95"
+		},
+		postReply: created,
+	}
+	key, err := newKeyServer(t, s).CreateOneOffSetupKeyAttempt(context.Background(), attempt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -320,9 +323,12 @@ func TestCreateSetupKeyDecodesRecordedResponse(t *testing.T) {
 	if !reflect.DeepEqual(key, want) {
 		t.Errorf("decoded\n%+v\nwant\n%+v", setupKeyFields(key), setupKeyFields(want))
 	}
-	recorded := sentLog()
-	if len(recorded) != 2 || recorded[1].body != `{"name":"`+name+`","type":"one-off","expires_in":86400,"auto_groups":["chacbco6lnnbn6cg5s92"],"usage_limit":1,"ephemeral":false,"allow_extra_dns_labels":false}` {
-		t.Errorf("adapter sent %+v", recorded)
+	if gets := s.requestsTo(http.MethodGet); !reflect.DeepEqual(gets, []string{"GET /api/setup-keys", "GET /api/setup-keys"}) {
+		t.Errorf("adapter did not check inventory before and after creating: %v", gets)
+	}
+	stored := s.remaining()
+	if len(stored) != 1 || stored[0]["name"] != name || !reflect.DeepEqual(stored[0]["auto_groups"], []string{"chacbco6lnnbn6cg5s92"}) {
+		t.Error("request did not use the prepared attempt name and original group")
 	}
 }
 
@@ -368,19 +374,27 @@ func TestDeleteOperationsConfirmAbsenceByID(t *testing.T) {
 				wantAbsent bool
 			}{
 				{"confirmed delete", replayReply{body: `{}`}, absent, true},
+				{"absence with response extension", replayReply{body: `{}`}, replayReply{status: http.StatusNotFound, body: `{"message":"` + operation.notFound + `","code":404,"metadata":{"request_id":"fixture"}}`}, true},
 				{"idempotent retry", absent, absent, true},
 				{"missing delete route", replayReply{status: http.StatusNotFound, body: `404 page not found`}, absent, true},
+				{"repeated response field", replayReply{body: `{}`}, replayReply{status: http.StatusNotFound, body: `{"message":"` + operation.notFound + `","code":404,"code":404}`}, false},
+				{"case-variant response field", replayReply{body: `{}`}, replayReply{status: http.StatusNotFound, body: `{"message":"` + operation.notFound + `","Message":"` + operation.notFound + `","code":404}`}, false},
 				{"misleading success", replayReply{body: `<html>login</html>`}, replayReply{body: `{"id":"` + id + `"}`}, false},
 				{"no content", replayReply{status: http.StatusNoContent}, replayReply{body: `{"id":"` + id + `"}`}, false},
 				{"resource still exists", replayReply{body: `{}`}, replayReply{body: `{"id":"` + id + `"}`}, false},
 				{"unproven read 404", absent, replayReply{status: http.StatusNotFound, body: `404 page not found`}, false},
 				{"read denied", replayReply{body: `{}`}, replayReply{status: http.StatusForbidden}, false},
 				{"read wrong ID", replayReply{body: `{}`}, replayReply{body: `{"id":"other-id"}`}, false},
+				{"read ambiguous ID", replayReply{body: `{}`}, replayReply{body: `{"id":"` + id + `","ID":"` + id + `"}`}, false},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					c, sentLog := newReplayClient(t, map[string]replayReply{"DELETE " + path: tc.del, "GET " + path: tc.get})
-					if err := operation.delete(c); (err == nil) != tc.wantAbsent {
+					err := operation.delete(c)
+					if tc.wantAbsent && err != nil || !tc.wantAbsent && !errors.Is(err, ErrDeleteUnconfirmed) {
 						t.Errorf("delete error=%v, want confirmed absence=%t", err, tc.wantAbsent)
+					}
+					if tc.name == "read ambiguous ID" && err != nil && strings.Contains(err.Error(), "target still present") {
+						t.Errorf("ambiguous identity does not establish presence: %v", err)
 					}
 					want := []sent{{method: http.MethodDelete, path: path, auth: "Token test-secret"}, {method: http.MethodGet, path: path, auth: "Token test-secret"}}
 					if recorded := sentLog(); !reflect.DeepEqual(recorded, want) {

@@ -62,7 +62,11 @@ func (c *Client) CheckHealth(ctx context.Context) HealthReport {
 	ctx = directRead(ctx)
 	version := c.versionCheck(ctx)
 	groups, groupsErr := c.ListGroups(ctx)
-	policies, policiesErr := c.ListPolicies(ctx)
+	policies, policiesErr := c.readPolicies(ctx)
+	policyValidationErr := policiesErr
+	if policyValidationErr == nil {
+		policyValidationErr = validatePolicies(policies)
+	}
 	keys, keysErr := c.ListSetupKeys(ctx)
 	report := HealthReport{
 		CheckedAt:     time.Now().UTC(),
@@ -70,8 +74,8 @@ func (c *Client) CheckHealth(ctx context.Context) HealthReport {
 		PinnedVersion: PinnedVersion,
 		Checks: []Check{
 			version,
-			noDefaultPolicyCheck(policies, policiesErr),
-			allGroupUnreferencedCheck(groups, groupsErr, policies, policiesErr),
+			noDefaultPolicyCheck(policies, policyValidationErr),
+			allGroupUnreferencedCheck(groups, groupsErr, policies, policyValidationErr),
 			noSetupKeysCheck(keys, keysErr),
 		},
 	}
@@ -123,45 +127,57 @@ func allGroupUnreferencedCheck(groups []Group, groupsErr error, policies []Polic
 	if groupsErr != nil {
 		return unknownCheck(name, "groups", groupsErr)
 	}
-	if policiesErr != nil {
+	if policies == nil && policiesErr != nil {
 		return unknownCheck(name, "policies", policiesErr)
 	}
-	allIDs := make(map[string]bool)
+	groupNames := make(map[string]string, len(groups))
+	hasAll := false
 	for _, group := range groups {
+		groupNames[group.ID] = group.Name
 		// An IdP-issued group name may duplicate All; compare all corresponding IDs.
-		if group.Name == allGroupName {
-			allIDs[group.ID] = true
-		}
+		hasAll = hasAll || group.Name == allGroupName
 	}
-	if len(allIDs) == 0 {
+	if !hasAll {
 		return Check{Name: name, Status: CheckUnknown, Detail: "no group is named All. NetBird does not allow removing that group, so the account or the token is not the expected one"}
 	}
+	inconsistent := false
 	for _, policy := range policies {
+		if !usablePolicyIdentity(policy) {
+			continue // Validation already made this inventory inconclusive.
+		}
 		for _, rule := range policy.Rules {
-			// A switched-off reference is still one edit away from granting access.
-			if referencesAll(rule.Sources, allIDs) || referencesAll(rule.Destinations, allIDs) {
-				return Check{Name: name, Status: CheckFail, Detail: "a policy rule references the All group as a source or destination"}
+			if !resourceID.MatchString(rule.ID) {
+				continue
+			}
+			for _, side := range [][]GroupMinimum{rule.Sources, rule.Destinations} {
+				for _, ref := range side {
+					groupName, ok := groupNames[ref.ID]
+					// A switched-off reference is still one edit away from granting access.
+					if ok && groupName == allGroupName {
+						return Check{Name: name, Status: CheckFail, Detail: "a policy rule references the All group as a source or destination"}
+					}
+					inconsistent = inconsistent || !ok || ref.Name != groupName
+				}
 			}
 			if rule.Protocol == netbirdSSHProtocol {
 				// The map values are local usernames, not group references.
 				for id := range rule.AuthorizedGroups {
-					if allIDs[id] {
+					groupName, ok := groupNames[id]
+					if ok && groupName == allGroupName {
 						return Check{Name: name, Status: CheckFail, Detail: "a NetBird SSH policy rule references the All group in SSH authorization"}
 					}
+					inconsistent = inconsistent || !ok
 				}
 			}
 		}
 	}
-	return Check{Name: name, Status: CheckPass, Detail: "no policy rule references the All group"}
-}
-
-func referencesAll(groups []GroupMinimum, allIDs map[string]bool) bool {
-	for _, group := range groups {
-		if allIDs[group.ID] {
-			return true
-		}
+	if policiesErr != nil {
+		return unknownCheck(name, "policies", policiesErr)
 	}
-	return false
+	if inconsistent {
+		return Check{Name: name, Status: CheckUnknown, Detail: "policy group references could not be reconciled with the group inventory"}
+	}
+	return Check{Name: name, Status: CheckPass, Detail: "no policy rule references the All group"}
 }
 
 // noSetupKeysCheck treats every setup key as a leftover. A valid one registers a peer

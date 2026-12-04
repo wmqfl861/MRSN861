@@ -45,12 +45,17 @@ func TestListPeersUsesTokenAuth(t *testing.T) {
 	}
 }
 func TestCreateSetupKeyIsOneOffAndSingleUse(t *testing.T) {
+	var stored atomic.Pointer[SetupKeyRequest]
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/setup-keys" {
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 		}
 		if r.Method == http.MethodGet {
-			_, _ = w.Write([]byte(`[]`))
+			if body := stored.Load(); body != nil {
+				_ = json.NewEncoder(w).Encode([]any{keyFixture("123", body.Name, body.AutoGroups)})
+			} else {
+				_, _ = w.Write([]byte(`[]`))
+			}
 			return
 		}
 		if r.Method != http.MethodPost {
@@ -64,6 +69,7 @@ func TestCreateSetupKeyIsOneOffAndSingleUse(t *testing.T) {
 			t.Errorf("unexpected request body %+v", body)
 		}
 		w.Header().Set("Content-Type", "application/json")
+		stored.Store(&body)
 		created := keyFixture("123", body.Name, body.AutoGroups)
 		created["key"] = fakePlainKey
 		_ = json.NewEncoder(w).Encode(created)

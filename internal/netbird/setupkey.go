@@ -200,6 +200,15 @@ func (c *Client) CreateOneOffSetupKeyAttempt(ctx context.Context, attempt SetupK
 		return SetupKey{}, c.rollbackSetupKey(ctx, attempt.Name(), err)
 	}
 	key := out.SetupKey
+	if resourceID.MatchString(string(key.ID)) && key.Name == attempt.Name() {
+		id, err := c.setupKeyAttemptID(ctx, attempt.Name())
+		if err != nil {
+			return SetupKey{}, unknownSetupKeyOutcome(attempt.Name(), err)
+		}
+		if id != key.ID {
+			return SetupKey{}, unknownSetupKeyOutcome(attempt.Name(), errors.New("response and inventory identify different keys"))
+		}
+	}
 	var problem string
 	switch {
 	case !resourceID.MatchString(string(key.ID)) || key.Name != a.request.Name:
@@ -243,12 +252,24 @@ func sameGroups(returned, requested []string) bool {
 func (c *Client) rollbackSetupKey(ctx context.Context, attemptName string, cause error) error {
 	rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
 	defer cancel()
-	unknown := func(reason error) error {
-		return &SetupKeyOutcomeUnknownError{attemptName: attemptName, cause: errors.Join(cause, ErrSetupKeyCleanup, reason)}
-	}
-	keys, err := c.ListSetupKeys(rollbackCtx)
+	id, err := c.setupKeyAttemptID(rollbackCtx, attemptName)
 	if err != nil {
-		return unknown(fmt.Errorf("cannot read setup key inventory: %w", err))
+		return unknownSetupKeyOutcome(attemptName, cause, err)
+	}
+	if err := c.DeleteSetupKey(rollbackCtx, id); err != nil {
+		return unknownSetupKeyOutcome(attemptName, cause, fmt.Errorf("cannot confirm cleanup of the exact attempt: %w", err))
+	}
+	return fmt.Errorf("%w; confirmed setup key for attempt %q is absent after cleanup", cause, attemptName)
+}
+
+func unknownSetupKeyOutcome(attemptName string, causes ...error) error {
+	return &SetupKeyOutcomeUnknownError{attemptName: attemptName, cause: errors.Join(ErrSetupKeyCleanup, errors.Join(causes...))}
+}
+
+func (c *Client) setupKeyAttemptID(ctx context.Context, attemptName string) (SetupKeyID, error) {
+	keys, err := c.ListSetupKeys(ctx)
+	if err != nil {
+		return "", fmt.Errorf("cannot read setup key inventory: %w", err)
 	}
 	var id SetupKeyID
 	for _, key := range keys {
@@ -256,17 +277,14 @@ func (c *Client) rollbackSetupKey(ctx context.Context, attemptName string, cause
 			continue
 		}
 		if id != "" {
-			return unknown(errors.New("multiple exact attempt matches; none deleted"))
+			return "", errors.New("multiple exact attempt matches; none deleted")
 		}
 		id = key.ID
 	}
 	if id == "" {
-		return unknown(errors.New("no exact attempt match visible yet; this does not prove non-commit"))
+		return "", errors.New("no exact attempt match visible yet; this does not prove non-commit")
 	}
-	if err := c.DeleteSetupKey(rollbackCtx, id); err != nil {
-		return unknown(fmt.Errorf("cannot confirm cleanup of the exact attempt: %w", err))
-	}
-	return fmt.Errorf("%w; confirmed setup key for attempt %q is absent after cleanup", cause, attemptName)
+	return id, nil
 }
 
 // ListSetupKeys returns the inventory; the pinned server masks the Key field in listings.

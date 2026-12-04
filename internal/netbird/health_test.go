@@ -334,6 +334,70 @@ func TestCheckHealthRequiresUsableCollections(t *testing.T) {
 	}
 }
 
+func TestCheckHealthRejectsRepeatedResponseFields(t *testing.T) {
+	const metadata = "fixture-private-metadata"
+	for _, tc := range []struct {
+		path, body string
+		unknown    []string
+	}{
+		{"/api/instance/version", `{"management_current_version":"0.84.1","Management_Current_Version":"0.84.1"}`, []string{"pinned_server_version"}},
+		{"/api/groups", strings.Replace(groupsBody(false), `"name":"mrsn-admins"`, `"name":"mrsn-admins","name":"mrsn-admins"`, 1), []string{"all_group_unreferenced"}},
+		{"/api/policies", `[` + strings.Replace(adminsToServersPolicy, `"name":"mrsn-admins"`, `"name":"mrsn-admins","Name":"mrsn-admins"`, 1) + `]`, []string{"no_default_policy", "all_group_unreferenced"}},
+		{"/api/setup-keys", `[` + strings.Replace(leftoverSetupKey, `"key":"D0E12****"`, `"key":"`+metadata+`","key":"`+metadata+`"`, 1) + `]`, []string{"no_setup_keys"}},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			replies := hardenedReplies()
+			replies["GET "+tc.path] = replayReply{body: tc.body}
+			c, _ := newReplayClient(t, replies)
+			report := c.CheckHealth(context.Background())
+			for _, check := range report.Checks {
+				want := CheckPass
+				if slices.Contains(tc.unknown, check.Name) {
+					want = CheckUnknown
+				}
+				if check.Status != want || strings.Contains(check.Detail, metadata) {
+					t.Errorf("got %+v, want %s with redacted details", check, want)
+				}
+			}
+			if report.OK {
+				t.Error("an ambiguous response must not pass the doctor")
+			}
+		})
+	}
+}
+
+func TestCheckHealthReconcilesPolicyGroupReferences(t *testing.T) {
+	const unknownID = "unlisted-fixture-group"
+	missingSource := strings.Replace(adminsToServersPolicy, adminsGroupID, unknownID, 1)
+	for _, tc := range []struct {
+		name, policies       string
+		wantAll, wantDefault CheckStatus
+	}{
+		{"source missing from inventory", missingSource, CheckUnknown, CheckPass},
+		{"destination missing from inventory", strings.Replace(adminsToServersPolicy, serversGroupID, unknownID, 1), CheckUnknown, CheckPass},
+		{"source name disagrees with inventory", strings.Replace(adminsToServersPolicy, `"name":"mrsn-admins"`, `"name":"unlisted-fixture-group"`, 1), CheckUnknown, CheckPass},
+		{"All label disagrees with resolved ID", strings.Replace(adminsToServersPolicy, `"name":"mrsn-servers"`, `"name":"All"`, 1), CheckUnknown, CheckPass},
+		{"confirmed All overrides an unresolved reference", missingSource + `,` + policyBody("policy-2", "fixture", true, "rule", true, allGroupID, allGroupID), CheckFail, CheckPass},
+		{"confirmed All overrides an unusable rule side", strings.Replace(adminsToServersPolicy, `"destinations":[`, `"unused_destinations":[`, 1) + `,` + policyBody("policy-2", "fixture", true, "rule", true, allGroupID, allGroupID), CheckFail, CheckUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			replies := hardenedReplies()
+			replies["GET /api/policies"] = replayReply{body: `[` + tc.policies + `]`}
+			c, _ := newReplayClient(t, replies)
+			report := c.CheckHealth(context.Background())
+			if check := checkNamed(t, report, "all_group_unreferenced"); check.Status != tc.wantAll || strings.Contains(check.Detail, unknownID) {
+				t.Errorf("got %+v, want %s with redacted details", check, tc.wantAll)
+			}
+			if check := checkNamed(t, report, "no_default_policy"); check.Status != tc.wantDefault {
+				t.Errorf("got %+v, want %s", check, tc.wantDefault)
+			}
+			if report.OK {
+				t.Error("uncertain or All group references must not pass the doctor")
+			}
+		})
+	}
+}
+
 func TestCheckHealthUsesSSHAuthorizationMapKeysNotUsernames(t *testing.T) {
 	for _, tc := range []struct {
 		name, protocol, authorizedGroups string
@@ -342,6 +406,7 @@ func TestCheckHealthUsesSSHAuthorizationMapKeysNotUsernames(t *testing.T) {
 		{"All used as a map key", "netbird-ssh", `{"` + adminsGroupID + `":["admin"],"` + allGroupID + `":["auditor"]}`, CheckFail},
 		{"All only used as a local account name", "netbird-ssh", `{"` + adminsGroupID + `":["All","` + allGroupID + `"]}`, CheckPass},
 		{"SSH map absent", "netbird-ssh", `{}`, CheckPass},
+		{"SSH group missing from inventory", "netbird-ssh", `{"fixture-missing-group":["admin"]}`, CheckUnknown},
 		{"unusable group ID in SSH map", "netbird-ssh", `{" ":["admin"]}`, CheckUnknown},
 		{"non SSH rule", "tcp", `{"` + allGroupID + `":["admin"]}`, CheckPass},
 	} {

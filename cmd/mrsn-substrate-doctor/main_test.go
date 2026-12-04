@@ -21,7 +21,8 @@ const (
 	versionBody = `{"management_current_version":"0.84.1","dashboard_available_version":"2.15.0","management_available_version":"0.84.1","management_update_available":false}`
 	groupsBody  = `[
   {"id": "chacbco6lnnbn6cg5s91", "name": "All", "issued": "api", "peers": [], "peers_count": 2, "resources": null, "resources_count": 0},
-  {"id": "chacbco6lnnbn6cg5sa3", "name": "mrsn-admins", "issued": "api", "peers": [], "peers_count": 1, "resources": null, "resources_count": 0}
+  {"id": "chacbco6lnnbn6cg5sa3", "name": "mrsn-admins", "issued": "api", "peers": [], "peers_count": 1, "resources": null, "resources_count": 0},
+  {"id": "chacbco6lnnbn6cg5sa4", "name": "mrsn-servers", "issued": "api", "peers": [], "peers_count": 4, "resources": null, "resources_count": 0}
 ]`
 	narrowPolicyBody = `[{
   "id": "chacbco6lnnbn6cg5sa1", "name": "mrsn-admin-ssh", "description": "", "enabled": true, "source_posture_checks": null,
@@ -188,6 +189,11 @@ func TestDoctorExitsNonZeroWhenACheckDoesNotPass(t *testing.T) {
 		{
 			name: "server without the version endpoint", endpoint: "GET /api/instance/version",
 			wantStatus: map[string]string{"pinned_server_version": "unknown"},
+		},
+		{
+			name: "policy group missing from inventory", endpoint: "GET /api/policies",
+			body:       strings.Replace(narrowPolicyBody, "chacbco6lnnbn6cg5sa4", "missing-fixture-group", 1),
+			wantStatus: map[string]string{"all_group_unreferenced": "unknown"},
 		},
 		{
 			name: "null setup key inventory", endpoint: "GET /api/setup-keys", body: `null`,

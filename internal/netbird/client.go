@@ -14,6 +14,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/wmqfl861/MRSN861/internal/strictjson"
 )
 
 const (
@@ -262,23 +264,42 @@ func (c *Client) CreateGroup(ctx context.Context, in CreateGroupRequest) (Group,
 const netbirdSSHProtocol = "netbird-ssh"
 
 func (c *Client) ListPolicies(ctx context.Context) ([]Policy, error) {
+	policies, err := c.readPolicies(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := validatePolicies(policies); err != nil {
+		return nil, err
+	}
+	return policies, nil
+}
+
+func (c *Client) readPolicies(ctx context.Context) ([]Policy, error) {
 	var out []Policy
 	if err := c.do(ctx, http.MethodGet, "/api/policies", nil, &out); err != nil {
 		return nil, err
 	}
-	seen := make(map[string]bool, len(out))
-	for _, policy := range out {
-		if !resourceID.MatchString(policy.ID) || strings.TrimSpace(policy.Name) == "" || seen[policy.ID] || len(policy.Rules) == 0 {
-			return nil, errors.New("NetBird API GET policies returned an invalid policy identity or missing rules")
+	return out, nil
+}
+
+func validatePolicies(policies []Policy) error {
+	seen := make(map[string]bool, len(policies))
+	for _, policy := range policies {
+		if !usablePolicyIdentity(policy) || seen[policy.ID] || len(policy.Rules) == 0 {
+			return errors.New("NetBird API GET policies returned an invalid policy identity or missing rules")
 		}
 		seen[policy.ID] = true
 		for _, rule := range policy.Rules {
 			if !usablePolicyRule(rule) {
-				return nil, errors.New("NetBird API GET policies returned an unusable rule")
+				return errors.New("NetBird API GET policies returned an unusable rule")
 			}
 		}
 	}
-	return out, nil
+	return nil
+}
+
+func usablePolicyIdentity(policy Policy) bool {
+	return resourceID.MatchString(policy.ID) && strings.TrimSpace(policy.Name) != ""
 }
 
 func usablePolicyRule(rule PolicyRule) bool {
@@ -362,7 +383,7 @@ func (c *Client) deleteResource(ctx context.Context, collection, id, notFoundMes
 			Code    int    `json:"code"`
 			Message string `json:"message"`
 		}
-		if json.Unmarshal(data, &reply) == nil && reply.Code == http.StatusNotFound && reply.Message == notFoundMessage {
+		if strictjson.DecodeExtensible(data, &reply) == nil && reply.Code == http.StatusNotFound && reply.Message == notFoundMessage {
 			return nil // idempotent: only the observed absence is guaranteed
 		}
 	}
@@ -371,7 +392,7 @@ func (c *Client) deleteResource(ctx context.Context, collection, id, notFoundMes
 			var reply struct {
 				ID SetupKeyID `json:"id"`
 			}
-			if json.Unmarshal(data, &reply) == nil && string(reply.ID) == id {
+			if strictjson.DecodeExtensible(data, &reply) == nil && string(reply.ID) == id {
 				return errors.Join(fmt.Errorf("%w: %s target still present", ErrDeleteUnconfirmed, collection), deleteErr)
 			}
 			readErr = fmt.Errorf("NetBird API GET %s did not identify the target", collection)
@@ -384,7 +405,7 @@ func (c *Client) deleteResource(ctx context.Context, collection, id, notFoundMes
 
 func emptyJSONObject(data []byte) bool {
 	var obj map[string]json.RawMessage
-	return json.Unmarshal(data, &obj) == nil && obj != nil && len(obj) == 0
+	return strictjson.DecodeExtensible(data, &obj) == nil && obj != nil && len(obj) == 0
 }
 
 // resourcePath accepts plain identifiers only, so nothing in an ID can change the path
@@ -406,7 +427,7 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 		return responseStatus(method, operation, status)
 	}
 	// The pinned endpoints return JSON, not an empty body or JSON null.
-	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) || json.Unmarshal(data, out) != nil {
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) || strictjson.DecodeExtensible(data, out) != nil {
 		return fmt.Errorf("NetBird API %s %s returned invalid JSON or an unexpected response shape", method, operation)
 	}
 	return nil

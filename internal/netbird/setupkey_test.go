@@ -168,7 +168,10 @@ func TestCreateSetupKeyAcceptsBothIDEncodings(t *testing.T) {
 		{"number", json.Number("2531583362")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := &keyServer{changeReply: func(key map[string]any) { key["id"] = tc.id }}
+			s := &keyServer{
+				afterStore:  func(_ *keyServer, key map[string]any) { key["id"] = "2531583362" },
+				changeReply: func(key map[string]any) { key["id"] = tc.id },
+			}
 			c := newKeyServer(t, s)
 			key, err := c.CreateOneOffSetupKey(context.Background(), enrollmentName, 86400, []string{adminsGroupID})
 			if err != nil || key.ID != "2531583362" || key.Key != fakePlainKey {
@@ -183,6 +186,62 @@ func TestCreateSetupKeyAcceptsBothIDEncodings(t *testing.T) {
 				t.Fatalf("a successful create must not delete anything: %v", deletes)
 			}
 		})
+	}
+}
+
+func TestCreateSetupKeyKeepsInconclusiveOwnershipForReconciliation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		s    *keyServer
+	}{
+		{"different POST ID", &keyServer{changeReply: func(key map[string]any) { key["id"] = "other-fixture-id" }}},
+		{"different POST ID with unusable key", &keyServer{changeReply: func(key map[string]any) {
+			key["id"], key["key"] = "other-fixture-id", ""
+		}}},
+		{"inventory unavailable", &keyServer{afterStore: func(s *keyServer, _ map[string]any) {
+			s.listStatus = http.StatusServiceUnavailable
+		}}},
+		{"no exact name in inventory", &keyServer{afterStore: func(s *keyServer, key map[string]any) {
+			s.stored = []map[string]any{keyFixture(createdKeyID, key["name"].(string)+"-other", []string{adminsGroupID})}
+		}}},
+		{"duplicate exact names", &keyServer{afterStore: func(s *keyServer, key map[string]any) {
+			s.stored = append(s.stored, keyFixture("other-fixture-id", key["name"].(string), []string{adminsGroupID}))
+		}}},
+		{"case-variant inventory field", &keyServer{
+			afterStore:  func(_ *keyServer, key map[string]any) { key["ID"] = key["id"] },
+			changeReply: func(key map[string]any) { delete(key, "ID") },
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			attempt, err := PrepareOneOffSetupKey(enrollmentName, 86400, []string{adminsGroupID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := newKeyServer(t, tc.s)
+			key, err := c.CreateOneOffSetupKeyAttempt(context.Background(), attempt)
+			var unknown *SetupKeyOutcomeUnknownError
+			if !errors.Is(err, ErrSetupKeyCleanup) || !errors.As(err, &unknown) || unknown.AttemptName() != attempt.Name() {
+				t.Errorf("want unknown for the prepared attempt, got %v", err)
+			}
+			if !reflect.DeepEqual(key, SetupKey{}) || (err != nil && strings.Contains(err.Error(), fakePlainKey)) {
+				t.Error("inconclusive create must not disclose a key")
+			}
+			if got := tc.s.requestsTo(http.MethodDelete); len(got) != 0 {
+				t.Errorf("inconclusive ownership must not cause deletion: %v", got)
+			}
+			if got := tc.s.requestsTo(http.MethodGet); len(got) != 2 {
+				t.Errorf("want preflight and one independent inventory check, got %v", got)
+			}
+		})
+	}
+}
+
+func TestCreateSetupKeyRejectsAmbiguousPOSTFields(t *testing.T) {
+	s := &keyServer{changeReply: func(key map[string]any) { key["Valid"] = key["valid"] }}
+	c := newKeyServer(t, s)
+	key, err := c.CreateOneOffSetupKey(context.Background(), enrollmentName, 86400, []string{adminsGroupID})
+	if err == nil || !reflect.DeepEqual(key, SetupKey{}) {
+		t.Error("ambiguous create report must not deliver a key")
 	}
 }
 
@@ -383,7 +442,7 @@ func TestCreateSetupKeyCannotCompensateAnotherConcurrentAttempt(t *testing.T) {
 	if err := <-success; err != nil {
 		t.Fatalf("other attempt did not finish: %v", err)
 	}
-	if !errors.Is(failedErr, ErrSetupKeyCleanup) || reads.Load() != 3 || deletes.Load() != 0 {
+	if !errors.Is(failedErr, ErrSetupKeyCleanup) || reads.Load() != 4 || deletes.Load() != 0 {
 		t.Fatalf("failed POST result=%v, GETs=%d, DELETEs=%d", failedErr, reads.Load(), deletes.Load())
 	}
 }
