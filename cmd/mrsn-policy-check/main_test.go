@@ -406,6 +406,82 @@ func TestStrictJSONRejectsDuplicateKeys(t *testing.T) {
 	}
 }
 
+// A flag that is passed with an empty value is not a flag that was left out. An automation that
+// passes an empty variable must get an error, not the permissive mode and its exit status 0 for
+// a policy nobody checked.
+func TestAnEmptyPathFlagIsAnError(t *testing.T) {
+	policyPath := filepath.Join(examples, "policy.json")
+	cases := map[string]struct {
+		args    []string
+		wantErr string
+	}{
+		"an empty inventory path":                   {[]string{"validate", "--inventory", "", policyPath}, "--inventory needs a path"},
+		"an empty regions path":                     {[]string{"validate", "--regions", "", policyPath}, "--regions needs a path"},
+		"an inventory path that is only a blank":    {[]string{"validate", "--inventory", " ", "--regions", regionsFile, policyPath}, "--inventory needs a path"},
+		"both paths empty":                          {[]string{"validate", "--inventory=", "--regions=", policyPath}, "--inventory needs a path"},
+		"an empty regions path beside an inventory": {[]string{"validate", "--inventory", filepath.Join(examples, "inventory.json"), "--regions", "", policyPath}, "--regions needs a path"},
+	}
+	for name, tc := range cases {
+		code, stdout, stderr := cli(t, tc.args...)
+		if code != 2 || stdout != "" || !strings.Contains(stderr, tc.wantErr) {
+			t.Errorf("%s: want exit 2 and stderr containing %q, got exit %d, stdout %q, stderr %q", name, tc.wantErr, code, stdout, stderr)
+		}
+		if strings.Contains(stderr, noticeLine) {
+			t.Errorf("%s: nothing was compiled, so the notice must not appear: %q", name, stderr)
+		}
+	}
+}
+
+// A document that is JSON null is not an empty document: it decodes into a struct without an
+// error and leaves it zero. A context written as null, by an upstream lookup that found no
+// device, would have been evaluated as a context of no scope, in the strict mode too. An array, a
+// string or a number never decoded into these structs; they are in the test to show that every
+// input document has to be an object.
+func TestADocumentThatIsNotAnObjectIsAnError(t *testing.T) {
+	destination := filepath.Join(examples, "destination.json")
+	// wants is the error of a document that is not an object: the object error for null, and
+	// any parse error for the documents the decoder refused before this check existed.
+	wants := func(doc, path string) func(string) bool {
+		if strings.TrimSpace(doc) == "null" {
+			return func(stderr string) bool {
+				return strings.Contains(stderr, "parse "+path+": the document must be a JSON object")
+			}
+		}
+		return func(stderr string) bool { return strings.HasPrefix(stderr, "parse "+path+": ") }
+	}
+	for _, doc := range []string{"null", " null\n", "[]", `"hk-server-02"`, "123"} {
+		// A context, in the permissive and in the strict mode.
+		context := writeFile(t, "context.json", doc)
+		for _, strict := range []bool{false, true} {
+			args := []string{"eval"}
+			policyPath := policyWithoutSet(t)
+			if strict {
+				args = append(args, inventoryFlags...)
+				policyPath = filepath.Join(examples, "policy.json")
+			}
+			code, stdout, stderr := cli(t, append(append(args, policyPath, context), destination)...)
+			if code != 2 || stdout != "" || !wants(doc, context)(stderr) {
+				t.Errorf("context %q, strict %v: want exit 2 and a parse error, got exit %d, stdout %q, stderr %q", doc, strict, code, stdout, stderr)
+			}
+		}
+		// A policy, and a destination.
+		policyPath := writeFile(t, "policy.json", doc)
+		if code, stdout, stderr := cli(t, "validate", policyPath); code != 2 || stdout != "" || !wants(doc, policyPath)(stderr) {
+			t.Errorf("policy %q: want exit 2 and a parse error, got exit %d, stdout %q, stderr %q", doc, code, stdout, stderr)
+		}
+		destinationPath := writeFile(t, "destination.json", doc)
+		code, stdout, stderr := cli(t, append(append([]string{"eval"}, inventoryFlags...), filepath.Join(examples, "policy.json"), filepath.Join(examples, "context.json"), destinationPath)...)
+		if code != 2 || stdout != "" || !wants(doc, destinationPath)(stderr) {
+			t.Errorf("destination %q: want exit 2 and a parse error, got exit %d, stdout %q, stderr %q", doc, code, stdout, stderr)
+		}
+	}
+	// The empty object stays what it was: a context of no scope.
+	empty := writeFile(t, "context.json", `{}`)
+	if code, stdout, stderr := cli(t, append(append([]string{"eval"}, inventoryFlags...), filepath.Join(examples, "policy.json"), empty, destination)...); code != 0 || stdout == "" {
+		t.Errorf("an empty context object: want exit 0 and a decision, got exit %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+}
+
 func TestUsageErrors(t *testing.T) {
 	policyPath := filepath.Join(examples, "policy.json")
 	cases := map[string]struct {

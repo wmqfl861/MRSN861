@@ -100,8 +100,10 @@ mrsn-policy-check eval [--inventory inventory.json --regions regions.json] <poli
 - Flags come before the files.
 - `--inventory` is the fleet inventory, see [INVENTORY](INVENTORY.md) and `examples/inventory.json`: every device with its region, groups and roles, the egress gateways and their constraints, the grants, and the destination sets. `--regions` is the region registry, `configs/regions.json`; its region codes are the known region scopes.
 - `--inventory` requires `--regions`, otherwise region scopes and device regions would go unchecked. `--regions` alone is an error too.
+- A flag that is passed with an empty value is not a flag that was left out: `--inventory ""` or `--regions ""` is an error. An automation with an empty variable must not end up in the permissive mode with exit status 0 for a policy nobody checked.
 - Without `--inventory` both subcommands compile permissively: scope IDs are not checked, neither in the rules nor in the context. Each of them then prints exactly one line to stderr that says so and names the flags to use. stdout does not change. The line appears once the policy has been compiled, also when that compile reports an error. A command that fails before that prints only its own error.
 - Every input file is decoded strictly: unknown fields, trailing content, and duplicate keys (including case variants) in any object are errors. The CLI uses `regions.Load` for `--regions` and `inventory.Parse` for `--inventory`, so direct loads enforce the same JSON rules.
+- Every policy, context and destination document has to be a JSON object. JSON `null` decodes into an empty context without an error; evaluated, that is a context of no scope, which answers from the global rules and the default as if the device had none. An upstream lookup that finds no device may well write `null`. The empty object `{}` stays the way to preview the scopes of no device.
 
 ## Boundary
 Route selection never grants access. Substrate ACL and service authorization remain separate.

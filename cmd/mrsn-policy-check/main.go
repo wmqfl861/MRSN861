@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"github.com/wmqfl861/MRSN861/internal/inventory"
 	"github.com/wmqfl861/MRSN861/internal/policy"
@@ -38,6 +40,12 @@ func readJSON(path string, v any) error {
 	}
 	if err := strictjson.Decode(b, v); err != nil {
 		return fmt.Errorf("parse %s: %w", path, err)
+	}
+	// JSON null decodes into any struct without an error and leaves it zero. A context written
+	// as null, by an upstream lookup that found no device, would then be a context of no scope
+	// and be evaluated as if the device had none. Every input of these commands is an object.
+	if !bytes.HasPrefix(bytes.TrimSpace(b), []byte("{")) {
+		return fmt.Errorf("parse %s: the document must be a JSON object", path)
 	}
 	return nil
 }
@@ -93,6 +101,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return 0
 		}
 		return 2
+	}
+	// A flag that was passed with an empty value is not a flag that was left out. An automation
+	// with an empty variable must get an error, not the permissive mode and its exit status 0
+	// for a policy nobody checked.
+	given := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
+	for _, f := range []struct{ name, path string }{{"inventory", *inventoryPath}, {"regions", *regionsPath}} {
+		if given[f.name] && strings.TrimSpace(f.path) == "" {
+			return fail(stderr, "--%s needs a path", f.name)
+		}
 	}
 	inv, err := loadInventory(*inventoryPath, *regionsPath)
 	if err != nil {
