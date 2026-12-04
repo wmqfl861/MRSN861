@@ -18,6 +18,8 @@ Evaluate in this order:
 
 Within a scope, destination specificity is exact domain > longest domain suffix > longest CIDR prefix > any. Wildcard *.example.com matches subdomains but not apex example.com. Protocol and port are predicates, not independent precedence dimensions.
 
+An `any` rule without a protocol or port predicate is the default egress of its scope (step 3). An `any` rule with a protocol or port predicate is a destination rule of the lowest specificity (step 2), not a scoped default.
+
 Test vectors:
 - HK region suffix rule routes example.com subdomains to US; device hk-07 default is SG: matching subdomain uses US, unmatched traffic SG.
 - Same, device hk-07 has same suffix to JP: device rule wins.

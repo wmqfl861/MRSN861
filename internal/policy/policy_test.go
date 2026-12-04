@@ -4,8 +4,8 @@ import "testing"
 
 func TestDeviceScopeBeatsRegionSpecificity(t *testing.T) {
 	p := Policy{Version: 1, Default: Action{Kind: "direct"}, ApprovedGateways: []string{"us", "jp"}, Rules: []Rule{
-		{ID: "region-exact", Effect: "allow", Scope: Scope{Kind: "region", ID: "HK"}, Match: Matcher{Kind: "domain_exact", Value: "api.example.com"}, Action: Action{Kind: "egress", Gateway: "us"}},
-		{ID: "device-wildcard", Effect: "allow", Scope: Scope{Kind: "device", ID: "hk-07"}, Match: Matcher{Kind: "domain_suffix", Value: "*.example.com"}, Action: Action{Kind: "egress", Gateway: "jp"}},
+		scoped("region-exact", "region", "HK", Matcher{Kind: "domain_exact", Value: "api.example.com"}, "us"),
+		scoped("device-wildcard", "device", "hk-07", Matcher{Kind: "domain_suffix", Value: "*.example.com"}, "jp"),
 	}}
 	c, err := Compile(p)
 	if err != nil {
@@ -21,7 +21,7 @@ func TestDeviceScopeBeatsRegionSpecificity(t *testing.T) {
 }
 func TestGlobalDenyOverridesDeviceAllow(t *testing.T) {
 	p := Policy{Version: 1, Default: Action{Kind: "direct"}, ApprovedGateways: []string{"us"}, Rules: []Rule{
-		{ID: "device-allow", Effect: "allow", Scope: Scope{Kind: "device", ID: "node-a"}, Match: Matcher{Kind: "any"}, Action: Action{Kind: "egress", Gateway: "us"}},
+		scoped("device-allow", "device", "node-a", Matcher{Kind: "any"}, "us"),
 		{ID: "global-deny", Effect: "deny", Scope: Scope{Kind: "global"}, Match: Matcher{Kind: "domain_suffix", Value: "*.blocked.test"}},
 	}}
 	c, err := Compile(p)
@@ -38,20 +38,17 @@ func TestGlobalDenyOverridesDeviceAllow(t *testing.T) {
 }
 func TestEqualPrecedenceConflict(t *testing.T) {
 	p := Policy{Version: 1, Default: Action{Kind: "direct"}, ApprovedGateways: []string{"us", "jp"}, Rules: []Rule{
-		{ID: "a", Effect: "allow", Scope: Scope{Kind: "region", ID: "HK"}, Match: Matcher{Kind: "domain_suffix", Value: "*.example.com"}, Action: Action{Kind: "egress", Gateway: "us"}},
-		{ID: "b", Effect: "allow", Scope: Scope{Kind: "region", ID: "HK"}, Match: Matcher{Kind: "domain_suffix", Value: "*.example.com"}, Action: Action{Kind: "egress", Gateway: "jp"}},
+		scoped("a", "region", "HK", Matcher{Kind: "domain_suffix", Value: "*.example.com"}, "us"),
+		scoped("b", "region", "HK", Matcher{Kind: "domain_suffix", Value: "*.example.com"}, "jp"),
 	}}
-	c, err := Compile(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = c.Evaluate(Context{Region: "HK"}, Destination{Domain: "api.example.com"}); err == nil {
-		t.Fatal("expected conflict")
+	// ROUTING-AND-EGRESS.md §4 step 4: a conflict is a validation failure, not an evaluation surprise.
+	if _, err := Compile(p); err == nil {
+		t.Fatal("expected same-scope conflict to be rejected at compile time")
 	}
 }
 func TestWildcardDoesNotMatchApex(t *testing.T) {
 	p := Policy{Version: 1, Default: Action{Kind: "direct"}, ApprovedGateways: []string{"us"}, Rules: []Rule{
-		{ID: "suffix", Effect: "allow", Scope: Scope{Kind: "global"}, Match: Matcher{Kind: "domain_suffix", Value: "*.example.com"}, Action: Action{Kind: "egress", Gateway: "us"}},
+		scoped("suffix", "global", "", Matcher{Kind: "domain_suffix", Value: "*.example.com"}, "us"),
 	}}
 	c, err := Compile(p)
 	if err != nil {
@@ -67,8 +64,8 @@ func TestWildcardDoesNotMatchApex(t *testing.T) {
 }
 func TestCIDRLongestPrefixWins(t *testing.T) {
 	p := Policy{Version: 1, Default: Action{Kind: "direct"}, ApprovedGateways: []string{"us", "jp"}, Rules: []Rule{
-		{ID: "broad", Effect: "allow", Scope: Scope{Kind: "global"}, Match: Matcher{Kind: "cidr", Value: "10.0.0.0/8"}, Action: Action{Kind: "egress", Gateway: "us"}},
-		{ID: "specific", Effect: "allow", Scope: Scope{Kind: "global"}, Match: Matcher{Kind: "cidr", Value: "10.1.0.0/16"}, Action: Action{Kind: "egress", Gateway: "jp"}},
+		scoped("broad", "global", "", Matcher{Kind: "cidr", Value: "10.0.0.0/8"}, "us"),
+		scoped("specific", "global", "", Matcher{Kind: "cidr", Value: "10.1.0.0/16"}, "jp"),
 	}}
 	c, err := Compile(p)
 	if err != nil {
@@ -84,7 +81,7 @@ func TestCIDRLongestPrefixWins(t *testing.T) {
 }
 func TestDomainNormalization(t *testing.T) {
 	p := Policy{Version: 1, Default: Action{Kind: "direct"}, ApprovedGateways: []string{"us"}, Rules: []Rule{
-		{ID: "exact", Effect: "allow", Scope: Scope{Kind: "global"}, Match: Matcher{Kind: "domain_exact", Value: "API.Example.COM."}, Action: Action{Kind: "egress", Gateway: "us"}},
+		scoped("exact", "global", "", Matcher{Kind: "domain_exact", Value: "API.Example.COM."}, "us"),
 	}}
 	c, err := Compile(p)
 	if err != nil {

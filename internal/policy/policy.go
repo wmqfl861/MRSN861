@@ -3,7 +3,6 @@ package policy
 import (
 	"fmt"
 	"net/netip"
-	"sort"
 	"strings"
 )
 
@@ -18,15 +17,19 @@ type Matcher struct {
 	Port     uint16 `json:"port,omitempty"`
 }
 type Action struct {
-	Kind    string `json:"kind"`
-	Gateway string `json:"gateway,omitempty"`
+	Kind          string `json:"kind"`
+	Gateway       string `json:"gateway,omitempty"`
+	BackupGateway string `json:"backup_gateway,omitempty"`
+	FailureMode   string `json:"failure_mode,omitempty"`
+	IPv6Mode      string `json:"ipv6_mode,omitempty"`
 }
 type Rule struct {
-	ID     string  `json:"id"`
-	Effect string  `json:"effect"`
-	Scope  Scope   `json:"scope"`
-	Match  Matcher `json:"match"`
-	Action Action  `json:"action"`
+	ID            string  `json:"id"`
+	Effect        string  `json:"effect"`
+	Scope         Scope   `json:"scope"`
+	Match         Matcher `json:"match"`
+	Action        Action  `json:"action"`
+	ComplianceRef string  `json:"compliance_ref,omitempty"`
 }
 type Policy struct {
 	Version          int      `json:"version"`
@@ -51,6 +54,15 @@ type Decision struct {
 	Reason    string   `json:"reason"`
 	ScopeKind string   `json:"scope_kind,omitempty"`
 }
+
+// Inventory is the owner-maintained inventory and the only source of known scope IDs and of
+// approved egress gateways. Regions holds region codes (CN-MAINLAND, HK, ...), not policy classes.
+type Inventory struct {
+	Regions        []string
+	Groups         []string
+	Devices        []string
+	EgressGateways []string
+}
 type compiledRule struct {
 	Rule
 	rank, specificity int
@@ -59,23 +71,52 @@ type compiledRule struct {
 type Compiled struct {
 	policy Policy
 	rules  []compiledRule
+	usesL4 bool
 }
 
+// Compile is the permissive form: scope IDs are not checked, so a rule that names a region, group
+// or device that does not exist compiles and can never match. CompileWithInventory rejects it.
 func Compile(p Policy) (*Compiled, error) {
+	return compile(p, nil)
+}
+
+// CompileWithInventory compiles strictly: every scope ID of every rule must be known to inv,
+// and the approved egress gateways are those of inv.
+func CompileWithInventory(p Policy, inv *Inventory) (*Compiled, error) {
+	if inv == nil {
+		return nil, fmt.Errorf("inventory is required")
+	}
+	return compile(p, inv)
+}
+func compile(p Policy, inv *Inventory) (*Compiled, error) {
 	if p.Version != 1 {
 		return nil, fmt.Errorf("unsupported policy version %d", p.Version)
 	}
 	gateways := map[string]bool{}
-	for _, id := range p.ApprovedGateways {
-		if strings.TrimSpace(id) == "" || gateways[id] {
-			return nil, fmt.Errorf("invalid or duplicate gateway %q", id)
+	if inv != nil {
+		if err := inv.validate(); err != nil {
+			return nil, err
 		}
+		// The inventory is the only source of approved egress gateways; the policy may list a subset.
+		for _, id := range inv.EgressGateways {
+			gateways[id] = true
+		}
+	}
+	listed := map[string]bool{}
+	for _, id := range p.ApprovedGateways {
+		switch {
+		case strings.TrimSpace(id) == "" || listed[id]:
+			return nil, fmt.Errorf("invalid or duplicate gateway %q", id)
+		case inv != nil && !gateways[id]:
+			return nil, fmt.Errorf("approved gateway %q is not an egress gateway in the inventory", id)
+		}
+		listed[id] = true
 		gateways[id] = true
 	}
 	if p.Default.Kind == "egress" {
 		return nil, fmt.Errorf("default egress is forbidden; use an explicit approved rule")
 	}
-	if err := validateAction(p.Default, gateways); err != nil {
+	if err := validateAction(&p.Default, gateways); err != nil {
 		return nil, fmt.Errorf("default action: %w", err)
 	}
 	out := &Compiled{policy: p}
@@ -92,8 +133,12 @@ func Compile(p Policy) (*Compiled, error) {
 		if err != nil {
 			return nil, fmt.Errorf("rule %s: %w", r.ID, err)
 		}
+		// A rule scoped to something that does not exist can never match; a deny among them would be silently absent.
+		if inv != nil && !inv.knows(r.Scope) {
+			return nil, fmt.Errorf("rule %s: %s scope ID %q is not in the inventory", r.ID, r.Scope.Kind, r.Scope.ID)
+		}
 		if r.Effect == "deny" {
-			if r.Action.Kind != "" && (r.Action.Kind != "deny" || r.Action.Gateway != "") {
+			if r.Action != (Action{}) && r.Action != (Action{Kind: "deny"}) {
 				return nil, fmt.Errorf("rule %s: deny effect cannot have routing action", r.ID)
 			}
 			r.Action = Action{Kind: "deny"}
@@ -101,8 +146,12 @@ func Compile(p Policy) (*Compiled, error) {
 			if r.Action.Kind == "deny" {
 				return nil, fmt.Errorf("rule %s: allow effect cannot use deny action", r.ID)
 			}
-			if err := validateAction(r.Action, gateways); err != nil {
+			if err := validateAction(&r.Action, gateways); err != nil {
 				return nil, fmt.Errorf("rule %s: %w", r.ID, err)
+			}
+			// ROUTING-AND-EGRESS.md §10: the owner confirms a destination before egress is enabled to it.
+			if r.Action.Kind == "egress" && strings.TrimSpace(r.ComplianceRef) == "" {
+				return nil, fmt.Errorf("rule %s: an egress rule needs compliance_ref, the owner's confirmation of the destination", r.ID)
 			}
 		}
 		spec, prefix, err := compileMatcher(&r.Match)
@@ -116,19 +165,49 @@ func Compile(p Policy) (*Compiled, error) {
 			}
 		}
 		out.rules = append(out.rules, compiledRule{Rule: r, rank: rank, specificity: spec, prefix: prefix})
+		if r.Match.Protocol != "" || r.Match.Port != 0 {
+			out.usesL4 = true
+		}
+	}
+	if err := checkStaticConflicts(out.rules); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
 
-func validateAction(a Action, approved map[string]bool) error {
+// validateAction checks an action against the approved gateways and fills in the defaults of an
+// egress action, so that every decision carries what the egress selector needs.
+func validateAction(a *Action, approved map[string]bool) error {
 	switch a.Kind {
 	case "direct", "deny":
-		if a.Gateway != "" {
-			return fmt.Errorf("%s action must not specify gateway", a.Kind)
+		if *a != (Action{Kind: a.Kind}) {
+			return fmt.Errorf("%s action takes no gateway, backup_gateway, failure_mode or ipv6_mode", a.Kind)
 		}
 	case "egress":
 		if a.Gateway == "" || !approved[a.Gateway] {
 			return fmt.Errorf("egress gateway %q is not approved", a.Gateway)
+		}
+		if a.BackupGateway != "" {
+			if a.BackupGateway == a.Gateway {
+				return fmt.Errorf("backup gateway must differ from the primary gateway %q", a.Gateway)
+			}
+			if !approved[a.BackupGateway] {
+				return fmt.Errorf("backup gateway %q is not approved", a.BackupGateway)
+			}
+		}
+		switch a.FailureMode {
+		case "":
+			a.FailureMode = "FAIL_CLOSED"
+		case "FAIL_CLOSED", "FAIL_OPEN":
+		default:
+			return fmt.Errorf("failure mode %q must be FAIL_CLOSED or FAIL_OPEN", a.FailureMode)
+		}
+		switch a.IPv6Mode {
+		case "":
+			a.IPv6Mode = "BLOCK" // ROUTING-AND-EGRESS.md §8: no native IPv6 escape unless explicitly allowed
+		case "BLOCK", "TUNNEL", "DIRECT":
+		default:
+			return fmt.Errorf("IPv6 mode %q must be BLOCK, TUNNEL or DIRECT", a.IPv6Mode)
 		}
 	default:
 		return fmt.Errorf("action must be direct, egress or deny")
@@ -195,6 +274,10 @@ func compileMatcher(m *Matcher) (int, netip.Prefix, error) {
 		if e != nil {
 			return 0, netip.Prefix{}, e
 		}
+		// A suffix of one label, such as *.com, covers a whole top-level domain.
+		if !strings.Contains(v, ".") {
+			return 0, netip.Prefix{}, fmt.Errorf("domain suffix *.%s must have at least two labels", v)
+		}
 		m.Value = "*." + v
 		return 5000 + len(v), netip.Prefix{}, nil
 	case "cidr":
@@ -203,56 +286,15 @@ func compileMatcher(m *Matcher) (int, netip.Prefix, error) {
 			return 0, netip.Prefix{}, fmt.Errorf("invalid CIDR %q", m.Value)
 		}
 		p = p.Masked()
+		// Destinations are unmapped before matching, so a rule must be too: ::ffff:10.0.0.0/104 is 10.0.0.0/8.
+		if p.Addr().Is4In6() && p.Bits() >= 96 {
+			p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+		}
 		m.Value = p.String()
 		return 1000 + p.Bits(), p, nil
 	default:
 		return 0, netip.Prefix{}, fmt.Errorf("unsupported matcher %q", m.Kind)
 	}
-}
-func (c *Compiled) Evaluate(ctx Context, d Destination) (Decision, error) {
-	var found []compiledRule
-	for _, r := range c.rules {
-		if !scopeMatches(r.Scope, ctx) {
-			continue
-		}
-		ok, err := matches(r, d)
-		if err != nil {
-			return Decision{}, err
-		}
-		if ok {
-			found = append(found, r)
-		}
-	}
-	for _, r := range found {
-		if r.Effect == "deny" {
-			return Decision{Action: Action{Kind: "deny"}, RuleIDs: []string{r.ID}, Reason: "security deny rule", ScopeKind: r.Scope.Kind}, nil
-		}
-	}
-	if len(found) == 0 {
-		return Decision{Action: c.policy.Default, Reason: "policy default"}, nil
-	}
-	sort.Slice(found, func(i, j int) bool {
-		if found[i].rank != found[j].rank {
-			return found[i].rank > found[j].rank
-		}
-		if found[i].specificity != found[j].specificity {
-			return found[i].specificity > found[j].specificity
-		}
-		return found[i].ID < found[j].ID
-	})
-	best := found[0]
-	ids := []string{best.ID}
-	for _, r := range found[1:] {
-		if r.rank != best.rank || r.specificity != best.specificity {
-			break
-		}
-		ids = append(ids, r.ID)
-		if r.Action != best.Action {
-			return Decision{}, fmt.Errorf("policy conflict: equal-precedence rules %s have different actions", strings.Join(ids, ", "))
-		}
-	}
-	sort.Strings(ids)
-	return Decision{Action: best.Action, RuleIDs: ids, Reason: "highest matching scope, then most specific destination", ScopeKind: best.Scope.Kind}, nil
 }
 func scopeMatches(s Scope, c Context) bool {
 	switch s.Kind {
@@ -271,44 +313,117 @@ func scopeMatches(s Scope, c Context) bool {
 	}
 	return false
 }
-func matches(r compiledRule, d Destination) (bool, error) {
-	if r.Match.Protocol != "" && !strings.EqualFold(r.Match.Protocol, d.Protocol) {
-		return false, nil
+
+// CheckContext rejects an evaluation context that names a device, region code or group the
+// inventory does not know. Evaluation would otherwise fall back to the broader scopes and report
+// a decision as if it were valid. An empty field means no scope of that kind and is allowed.
+func (inv *Inventory) CheckContext(c Context) error {
+	if inv == nil {
+		return fmt.Errorf("inventory is required")
 	}
-	if r.Match.Port != 0 && r.Match.Port != d.Port {
-		return false, nil
+	for _, s := range []Scope{{Kind: "device", ID: c.DeviceID}, {Kind: "region", ID: c.Region}} {
+		if s.ID != "" && !inv.knows(s) {
+			return fmt.Errorf("%s %q is not in the inventory", s.Kind, s.ID)
+		}
 	}
-	switch r.Match.Kind {
-	case "any":
-		return true, nil
-	case "domain_exact":
-		if d.Domain == "" {
-			return false, nil
+	for _, g := range c.Groups {
+		if !inv.knows(Scope{Kind: "group", ID: g}) {
+			return fmt.Errorf("group %q is not in the inventory", g)
 		}
-		v, e := normalizeDomain(d.Domain)
-		if e != nil {
-			return false, e
-		}
-		return v == r.Match.Value, nil
-	case "domain_suffix":
-		if d.Domain == "" {
-			return false, nil
-		}
-		v, e := normalizeDomain(d.Domain)
-		if e != nil {
-			return false, e
-		}
-		suffix := strings.TrimPrefix(r.Match.Value, "*.")
-		return v != suffix && strings.HasSuffix(v, "."+suffix), nil
-	case "cidr":
-		if d.IP == "" {
-			return false, nil
-		}
-		ip, e := netip.ParseAddr(d.IP)
-		if e != nil {
-			return false, fmt.Errorf("invalid destination IP %q", d.IP)
-		}
-		return r.prefix.Contains(ip), nil
 	}
-	return false, nil
+	return nil
+}
+
+// validate rejects IDs that could not be matched exactly, and duplicates.
+func (inv *Inventory) validate() error {
+	lists := []struct {
+		name string
+		ids  []string
+		fold bool
+	}{
+		{"region", inv.Regions, true},
+		{"group", inv.Groups, false},
+		{"device", inv.Devices, false},
+		{"egress gateway", inv.EgressGateways, false},
+	}
+	for _, l := range lists {
+		seen := map[string]bool{}
+		for _, id := range l.ids {
+			if id == "" || id != strings.TrimSpace(id) {
+				return fmt.Errorf("inventory %s ID %q is empty or has surrounding whitespace", l.name, id)
+			}
+			key := id
+			if l.fold {
+				key = strings.ToLower(key)
+			}
+			if seen[key] {
+				return fmt.Errorf("inventory lists %s %q more than once", l.name, id)
+			}
+			seen[key] = true
+		}
+	}
+	return nil
+}
+
+// knows reports whether a scope names an entry of the inventory, judged as scopeMatches judges it.
+func (inv *Inventory) knows(s Scope) bool {
+	var ids []string
+	switch s.Kind {
+	case "global":
+		return true
+	case "region":
+		ids = inv.Regions
+	case "group":
+		ids = inv.Groups
+	case "device":
+		ids = inv.Devices
+	}
+	for _, id := range ids {
+		if sameScope(s, Scope{Kind: s.Kind, ID: id}) {
+			return true
+		}
+	}
+	return false
+}
+
+// sameScope reports whether two rules have the same scope, judged as scopeMatches judges it.
+func sameScope(a, b Scope) bool {
+	if a.Kind != b.Kind {
+		return false
+	}
+	if a.Kind == "region" {
+		return strings.EqualFold(a.ID, b.ID)
+	}
+	return a.ID == b.ID
+}
+
+// checkStaticConflicts rejects, at compile time, two allow rules of one scope that can select
+// the same destination with different actions. Protocol and port are predicates, not precedence,
+// so a rule with a predicate overlaps the same rule without it. A bare any rule is a scoped
+// default and never competes with a destination rule. Rules of two different groups compete only
+// for a device in both groups; the inventory does not record memberships, so that conflict
+// stays an evaluation-time error.
+func checkStaticConflicts(rules []compiledRule) error {
+	for i := range rules {
+		a := rules[i]
+		for j := i + 1; j < len(rules); j++ {
+			b := rules[j]
+			if a.Effect != "allow" || b.Effect != "allow" || a.Action == b.Action || !sameScope(a.Scope, b.Scope) {
+				continue
+			}
+			if a.Match.Kind != b.Match.Kind || a.Match.Value != b.Match.Value || isScopedDefault(a) != isScopedDefault(b) {
+				continue
+			}
+			protoOverlap := a.Match.Protocol == "" || b.Match.Protocol == "" || a.Match.Protocol == b.Match.Protocol
+			portOverlap := a.Match.Port == 0 || b.Match.Port == 0 || a.Match.Port == b.Match.Port
+			if protoOverlap && portOverlap {
+				scope := a.Scope.Kind
+				if a.Scope.ID != "" {
+					scope = a.Scope.Kind + " " + a.Scope.ID
+				}
+				return fmt.Errorf("policy conflict: rules %s and %s select different actions for the same destinations in %s scope", a.ID, b.ID, scope)
+			}
+		}
+	}
+	return nil
 }
