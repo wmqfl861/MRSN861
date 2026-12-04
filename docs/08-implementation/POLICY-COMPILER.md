@@ -3,7 +3,7 @@
 ## Status
 A non-privileged Go implementation exists in internal/policy and CLI cmd/mrsn-policy-check. It validates/evaluates JSON routing policy. It does not change host routes/firewalls, call NetBird, authorize network access or proxy traffic.
 
-The compiler implements the local policy changes from CR-01, CR-02, CR-03, CR-07, CR-08, CR-09, CR-17, CR-18 and CR-23 of the independent review. CR-07's cross-group conflict check still depends on membership data; CR-09's runtime role-to-gateway authorization is not part of the compiler. See the limits below before relying on policy validation for deployment.
+The compiler implements the local policy changes from CR-01, CR-02, CR-03, CR-07, CR-08, CR-09, CR-17, CR-18 and CR-23 of the independent review. CR-07's conflict between two groups of one device is found at compile time against the memberships of the inventory. CR-09's authorization of a source to use a gateway is checked against the grants of the inventory when a policy is validated; wiring the grants into the running selector is not part of the compiler. See the limits below before relying on policy validation for deployment.
 
 ## Deterministic rules
 Evaluation follows ROUTING-AND-EGRESS §4, in this order:
@@ -16,8 +16,9 @@ Evaluation follows ROUTING-AND-EGRESS §4, in this order:
 - Protocol/port are predicates, not separate precedence dimensions. A rule with a predicate therefore overlaps the same rule without one.
 - Two allow rules of one scope with the same matcher kind and value and overlapping predicates but different actions are a compile-time error (§4 step 4). Actions differ when any field differs: kind, gateway, backup gateway, failure mode or IPv6 mode.
 - A bare `any` rule is a scoped default and a predicated `any` rule a destination rule. They never compete, so they are not a conflict.
-- Rules of two different groups compete only for a device that is in both groups. The inventory does not record memberships, so this conflict cannot be found at validation time. It is rejected at evaluation time instead.
-- Egress must reference an approved gateway (see below).
+- Rules of two different groups compete only for a device that is in both groups. With the memberships of the inventory that conflict is found at compile time; without an inventory it is rejected at evaluation time.
+- A rule may match a destination set by its ID (`kind: set`). It then matches every member of the set and has, within its scope, the specificity of the member that matches: an exact name of the set beats a suffix written on another rule. Its protocol and port are predicates of every member. An allow rule and a deny rule can match by set alike.
+- Egress must reference an approved gateway (see below), and a device of the rule's scope must be granted that gateway.
 - Default action can be direct or deny, not egress.
 
 Evaluation, the conflict check and the inventory compare scopes the same way: region codes case-insensitively, group and device IDs exactly.
@@ -52,18 +53,37 @@ Evaluate validates the destination once, before any rule is looked at. The resul
 ## Compliance reference
 Every allow rule with an egress action needs `compliance_ref`: a non-empty reference to the record of the owner's confirmation of the destination. ROUTING-AND-EGRESS §10 requires the owner to confirm that a destination is lawful, provider-permitted and within the service terms before egress is enabled to it. The field is mandatory for all egress rules, not only cross-border ones: §10 requires the confirmation for every destination, cross-border rules are a subset of that, and a rule that was only "cross-border conditional" would be trivially bypassable. On other rules the field is optional.
 
+A rule that matches by destination set refers to that confirmation through the set, so it needs no `compliance_ref` of its own. Every set has to carry one; a set without it makes the inventory invalid.
+
 **Migrating older v1 egress policies:** The version number does not change, but an older egress rule without `compliance_ref` now fails validation. Before deploying such a policy:
 1. Add the owner's recorded approval reference as `compliance_ref` to every allow rule with an egress action that lacks one. If there is no approval, obtain it or remove the egress rule; do not use a placeholder.
 2. Validate the migrated policy in strict mode: `mrsn-policy-check validate --inventory inventory.json --regions regions.json policy.json`.
 
 ## Inventory and approved gateways
-- `Compile(p)` is the permissive form and keeps working. The policy's `approved_gateways` is the set of approved egress gateways. Scope IDs are not checked: a rule that names a region, group or device that does not exist compiles and can never match.
-- `CompileWithInventory(p, inv)` is the strict form. The inventory lists the known region codes, groups, devices and the gateways that hold an approved EGRESS role.
+The inventory is the owner's record of the fleet; [INVENTORY](INVENTORY.md) defines the file. The compiler reads it as a `policy.Inventory`.
+
+- `Compile(p)` is the permissive form and keeps working. The policy's `approved_gateways` is the set of approved egress gateways. Scope IDs are not checked: a rule that names a region, group or device that does not exist compiles and can never match. A destination set cannot be resolved, because only the inventory defines sets.
+- `CompileWithInventory(p, inv)` is the strict form. The inventory lists the known region codes, groups, devices and the gateways that hold an approved EGRESS role. An egress gateway is a device of the inventory.
 - Every scope ID of every rule must be in the inventory. Otherwise the compile fails with an error that names the rule and the unknown ID. A deny rule scoped to something that does not exist would otherwise compile and never match.
-- `Inventory.CheckContext` belongs to the strict form. It rejects an evaluation context that names an unknown device, an unknown region code or an unknown group. An empty field means no scope of that kind and is allowed. Without this check a typo in the context would fall back to the broader scopes and still get a decision.
-- A device can appear in a context only if it is in `devices`. An egress gateway that is also evaluated as a device has to be listed there too.
+- The inventory records the region and the groups of every device. A device without a membership, or a membership that names an unknown region or group, makes the inventory invalid. It does not make the check weaker.
 - The approved egress gateways are the inventory's. `approved_gateways` in the policy must then be empty or a subset of that set. It grants nothing by itself.
 - A region scope names a region code (`CN-MAINLAND`, `HK`, `MY`, `US`), compared case-insensitively. A policy class (`MAINLAND_CHINA`, `HONG_KONG`, `OVERSEAS`) is not a region code and is rejected as a region scope. This is question 2 of the review, implemented as the reviewer recommended. A separate scope type can be added when a rule needs to name a policy class.
+
+### Contexts
+`Inventory.ResolveContext` belongs to the strict form. It checks an evaluation context and completes it.
+
+- A context must not name an unknown device, an unknown region code or an unknown group. Without this check a typo in the context would fall back to the broader scopes and still get a decision.
+- For a device the inventory knows, the context must agree with the device's membership. A region other than the device's region, or a group the device is not in, is rejected.
+- The returned context carries the whole membership of the device, also where the caller left a field out. A context without the region or a group of its device would skip the deny rules of that scope and could answer allow where the device is denied. `{"device_id": "hk-server-02"}` is therefore enough, and `mrsn-policy-check eval` evaluates with the completed context.
+- Without a device, an empty field means no scope of that kind and is allowed.
+
+### Egress rules against the inventory
+Validation applies the hard filters of ROUTING-AND-EGRESS §6 that it can decide for the whole fleet. Each is checked for the primary and for the backup gateway:
+
+- A device of the rule's scope must be granted the gateway. For a device scope that is the device itself. For a group, a region or the global scope it is enough that one device of the scope is granted; the others fail closed when they are selected. An inventory without grants authorizes nobody.
+- A rule that matches by destination set needs a gateway that accepts that set. A rule with explicit matchers names no set; its matchers are not compared with the sets of its gateway.
+
+A rule that fails either check could never be used by any device. It is reported before deployment instead of failing closed everywhere at run time. The scoped defaults (bare `any` rules with an egress action) are checked like any other egress rule.
 
 ## Command line
 ```
@@ -71,12 +91,13 @@ mrsn-policy-check validate [--inventory inventory.json --regions regions.json] <
 mrsn-policy-check eval [--inventory inventory.json --regions regions.json] <policy.json> <context.json> <destination.json>
 ```
 - `validate` prints `policy valid`. `eval` prints the decision as indented JSON. Every failure exits with status 2 and reports one error.
-- With `--inventory`, `eval` also checks the context against the inventory and exits with status 2 on an unknown device, region or group.
+- With `--inventory`, `eval` also checks the context against the inventory, completes it from the membership of its device, and exits with status 2 on an unknown device, region or group, or on a device that claims a region or a group it is not in.
+- A policy that matches by destination set needs `--inventory`. Without one the command reports the set it cannot resolve.
 - Flags come before the files.
-- `--inventory` is the owner's inventory: `version`, `groups`, `devices` and `egress_gateways`, see `examples/inventory.json`. `--regions` is the region registry, `configs/regions.json`; its region codes are the known region scopes.
-- `--inventory` requires `--regions`, otherwise region scopes would go unchecked. `--regions` alone is an error too.
+- `--inventory` is the fleet inventory, see [INVENTORY](INVENTORY.md) and `examples/inventory.json`: every device with its region, groups and roles, the egress gateways and their constraints, the grants, and the destination sets. `--regions` is the region registry, `configs/regions.json`; its region codes are the known region scopes.
+- `--inventory` requires `--regions`, otherwise region scopes and device regions would go unchecked. `--regions` alone is an error too.
 - Without `--inventory` both subcommands compile permissively: scope IDs are not checked, neither in the rules nor in the context. Each of them then prints exactly one line to stderr that says so and names the flags to use. stdout does not change. The line appears once the policy has been compiled, also when that compile reports an error. A command that fails before that prints only its own error.
-- Every input file is decoded strictly: unknown fields, trailing content, and duplicate keys (including case variants) in any object are errors. The CLI uses `regions.Load` for `--regions`, so direct registry loads enforce the same JSON rules.
+- Every input file is decoded strictly: unknown fields, trailing content, and duplicate keys (including case variants) in any object are errors. The CLI uses `regions.Load` for `--regions` and `inventory.Parse` for `--inventory`, so direct loads enforce the same JSON rules.
 
 ## Boundary
 Route selection never grants access. Substrate ACL and service authorization remain separate.
@@ -84,7 +105,9 @@ Route selection never grants access. Substrate ACL and service authorization rem
 ## Current limitations
 JSON only; no NetBird adapter; no DNS resolution; no route/firewall mutation; no OS protocol/port enforcement. The caller supplies the intended DNS name, IP address, or both. Shared CDN and encrypted DNS limitations remain.
 
-The inventory records no memberships: it does not know which region or which groups a device belongs to. A context can therefore name a known device with a region or a group it does not belong to, and a conflict between two groups is not found at validation time.
+Validation proves that an egress rule can be used by at least one device of its scope. It does not report the devices of that scope that are not granted the gateway; they fail closed when they are selected. A rule with explicit matchers is not compared with the destination sets of its gateway, because it names no set. The gateway's own enforcement of its sets, at run time, is not implemented: the inventory records what it should forward.
+
+The grants and the destination sets reach the running selector only through the snapshot and the candidates that a caller supplies from the inventory (see [EGRESS-SELECTOR](EGRESS-SELECTOR.md)). Nothing installs a route, configures a gateway or proxies traffic from them. Whole-fleet loop detection and destination probes remain release requirements.
 
 ## Verification
-go test ./..., go vet ./..., and both mrsn-policy-check commands on `examples/` are required, with and without `--inventory examples/inventory.json --regions configs/regions.json`. Integration tests against pinned NetBird and real networks remain separate G0/G1 requirements.
+go test ./..., go vet ./..., and both mrsn-policy-check commands on `examples/` are required, with `--inventory examples/inventory.json --regions configs/regions.json`. The permissive mode cannot read the shipped policy, which matches one rule by destination set; it is exercised on the same policy with that rule written out. Integration tests against pinned NetBird and real networks remain separate G0/G1 requirements.

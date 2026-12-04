@@ -4,7 +4,7 @@
 
 MRSN is a provider-agnostic zero-trust policy and management layer for 10–30 initial servers in mainland China, Hong Kong, Malaysia and the United States, with future regions configurable. Server OS: Windows 11 Pro, Ubuntu 24 LTS and Ubuntu 26 LTS. Current known dynamic-IP nodes are in mainland China. Administrator clients: Windows, Linux and mobile.
 
-**Status:** Route A selected. Non-privileged foundations are implemented: deterministic policy compiler, device enrollment state machine, SQLite store, NetBird REST client with a health check, multi-egress selector, firewall migration planner and region registry. A first repair pass addressed findings from the [independent code review](docs/09-review/INDEPENDENT-CODE-REVIEW-2026-12-03.md); the [implementation review](docs/09-review/IMPLEMENTATION-REVIEW-2026-12-03.md) tracks follow-up findings and verification. Real-host Phase 0, live NetBird integration and privileged route/firewall mutation remain pending. No production deployment or firewall lockdown is claimed.
+**Status:** Route A selected. Non-privileged foundations are implemented: deterministic policy compiler, fleet inventory, device enrollment state machine, SQLite store, NetBird REST client with a health check, multi-egress selector, firewall migration planner and region registry. A first repair pass addressed findings from the [independent code review](docs/09-review/INDEPENDENT-CODE-REVIEW-2026-12-03.md); the [implementation review](docs/09-review/IMPLEMENTATION-REVIEW-2026-12-03.md) tracks follow-up findings and verification. Real-host Phase 0, live NetBird integration and privileged route/firewall mutation remain pending. No production deployment or firewall lockdown is claimed.
 
 ## Responsibility split
 - NetBird CE: WireGuard overlay, peers, NAT traversal, Relay, client, core groups/policies and supported routing/DNS.
@@ -13,9 +13,10 @@ MRSN is a provider-agnostic zero-trust policy and management layer for 10–30 i
 MRSN core does not depend on a specific cloud vendor or proprietary provider API. Provider console is only an out-of-band recovery channel. Relay and Internet egress are separate roles.
 
 ## Implemented foundations
-- `internal/policy`: JSON policy compile/evaluate in layers (deny veto, destination rules by scope and specificity, scoped defaults), compile-time conflict detection, inventory-checked scope IDs, and egress actions that carry a backup gateway, a failure mode and an IPv6 mode.
+- `internal/policy`: JSON policy compile/evaluate in layers (deny veto, destination rules by scope and specificity, scoped defaults), compile-time conflict detection including between the groups of one device, destination sets that rules match by ID, inventory-checked scope IDs, and egress actions that carry a backup gateway, a failure mode and an IPv6 mode. In strict mode an egress rule needs a device of its scope that is granted its gateway.
+- `internal/inventory`: the reviewed record of the fleet, read by the policy compiler and the egress selector: every device with its region, groups and roles, the egress gateways and their constraints, which device may use which gateway, and the destination sets with the owner's compliance reference.
 - `internal/enrollment`: Ed25519 device-key binding and validation at token redemption, one-time tokens, role approval and atomic state transitions. The SQLite store includes a transactional legacy migration; unverified historical peer references are retained for owner review, not used for automatic cleanup.
-- `internal/netbird`: HTTPS REST client for peers, groups, policies and setup keys, with best-effort cleanup after failed setup-key creation and a read-only health check run by `cmd/mrsn-substrate-doctor`.
+- `internal/netbird`: HTTPS REST client for peers, groups, policies and setup keys. Cleanup after a failed setup-key creation acts only on the one attempt it can identify exactly and reports an outcome it cannot confirm; a read-only health check is run by `cmd/mrsn-substrate-doctor`.
 - `internal/egress`: candidate selector that requires fresh measurements and an explicit source-to-gateway grant, applies hysteresis and minimum dwell, and never falls back to native direct access in IPv6 TUNNEL mode.
 - `internal/firewall`: plan-only migration for explicitly inventoried local input paths, with verified absence of the managed table or rule group. Windows plans preserve the original state of individually inventoried public rules.
 - `internal/regions`: immutable, configuration-driven region registry (`configs/regions.json`).
@@ -35,6 +36,7 @@ These are foundations, not a complete network product. The NetBird REST client h
 - [Architecture decisions](docs/06-decisions/DECISIONS.md)
 - [External plan review](docs/07-review/PLAN-REVIEW-2026-12-03.md)
 - [Policy compiler contract](docs/08-implementation/POLICY-COMPILER.md)
+- [Fleet inventory](docs/08-implementation/INVENTORY.md)
 - [Enrollment state machine](docs/08-implementation/ENROLLMENT-STATE-MACHINE.md)
 - [Egress selector contract](docs/08-implementation/EGRESS-SELECTOR.md)
 - [Data-driven region registry](docs/08-implementation/REGION-REGISTRY.md)
@@ -51,7 +53,7 @@ go vet ./...
 go run ./cmd/mrsn-policy-check validate --inventory examples/inventory.json --regions configs/regions.json examples/policy.json
 go run ./cmd/mrsn-policy-check eval --inventory examples/inventory.json --regions configs/regions.json examples/policy.json examples/context.json examples/destination.json
 ```
-`--inventory` and `--regions` make both commands strict: every scope ID in the policy and in the evaluation context must be known. Without them an unknown ID compiles into a rule that never matches, and the commands say so on stderr.
+`--inventory` and `--regions` make both commands strict: every scope ID in the policy and in the evaluation context must be known, the context must agree with the region and the groups of its device, and every egress rule needs a device of its scope that is granted its gateway. Without them an unknown ID compiles into a rule that never matches, the commands say so on stderr, and a rule that matches by destination set cannot be resolved at all.
 
 To check a NetBird instance without changing anything on it (the token must belong to an admin or an owner):
 ```bash
