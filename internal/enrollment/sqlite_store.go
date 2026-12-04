@@ -230,6 +230,15 @@ func initEnrollmentSchema(ctx context.Context, conn *sql.Conn) error {
 		return createEnrollmentIndex(ctx, conn)
 	}
 
+	// An existing request table is about to be rebuilt. Refuse dependent
+	// triggers, in the durable and in the connection-local schema, before this
+	// transaction creates anything, so the caller learns the actual obstacle.
+	if ddl != "" {
+		if err := rejectEnrollmentTriggers(ctx, conn, enrollmentTable); err != nil {
+			return err
+		}
+	}
+
 	// A v2 database may already contain original records from its previous
 	// upgrade. Keep those records intact and archive the v2 rows separately.
 	archiveTable := auditTable
@@ -397,11 +406,6 @@ func createEnrollmentIndex(ctx context.Context, conn *sql.Conn) error {
 func migrateEnrollmentRows(ctx context.Context, conn *sql.Conn, withKey bool, archiveTable string) error {
 	// A rebuild drops dependent indexes/triggers; even an injected DB with foreign
 	// keys enabled could otherwise cascade deletes into unrelated tables.
-	// TEMP triggers live in the connection's own schema and are dropped with the
-	// table too, so they must be refused before anything is rebuilt.
-	if err := rejectEnrollmentTriggers(ctx, conn, enrollmentTable); err != nil {
-		return err
-	}
 	var unexpected int
 	if err := conn.QueryRowContext(ctx, `SELECT count(*) FROM main.sqlite_schema
 		WHERE tbl_name = ? AND type IN ('index','trigger') AND sql IS NOT NULL

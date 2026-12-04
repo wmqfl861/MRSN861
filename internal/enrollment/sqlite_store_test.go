@@ -970,6 +970,31 @@ func TestSQLiteStoreInitRefusesTemporaryTriggerOnRequests(t *testing.T) {
 	}
 }
 
+// The request-table trigger check must not depend on whether an unrelated
+// table name is free: a caller that already occupies the audit name must still
+// be told about the trigger, and nothing may be created before that check.
+func TestSQLiteStoreInitChecksRequestTriggersBeforeCreatingAnything(t *testing.T) {
+	db := openSQLite(t, sqlitePath(t))
+	db.SetMaxOpenConns(1)
+	version1SQLiteFixture(t, db, createTableSQL)
+	r := developmentEnrollmentRequest("original", StatusApproved)
+	original := seedDevelopmentSQLite(t, db, r, "", nil)
+	execSQLiteFixture(t, db, createAuditSQL) // occupy the audit table name
+	execSQLiteFixture(t, db, `CREATE TEMP TRIGGER temp_request_audit AFTER UPDATE ON mrsn_enrollment_requests BEGIN SELECT 1; END`)
+	store, err := NewSQLiteStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = store.Init()
+	if err == nil || !strings.Contains(err.Error(), "trigger") {
+		t.Fatalf("expected the request-table trigger to be reported, got %v", err)
+	}
+	var payload string
+	if err := db.QueryRow(`SELECT payload_json FROM mrsn_enrollment_requests WHERE id = ?`, r.ID).Scan(&payload); err != nil || payload != original {
+		t.Fatalf("failed migration changed the original payload: %v", err)
+	}
+}
+
 func TestSQLiteStoreInitRejectsUnknownVersion(t *testing.T) {
 	store, db := newSQLiteStore(t)
 	if err := store.Create(testRequest("r1", StatusPending)); err != nil {
