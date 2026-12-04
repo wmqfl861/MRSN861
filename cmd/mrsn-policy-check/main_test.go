@@ -482,6 +482,40 @@ func TestADocumentThatIsNotAnObjectIsAnError(t *testing.T) {
 	}
 }
 
+// A context object may keep its shape while a lookup inside it found nothing and wrote null.
+// JSON null decodes into a string field without an error and leaves it empty: the device was
+// dropped from the context without a word, and in the strict mode too the command answered from
+// the global rules and the default. A context contains no null at all. A scope is left out by
+// leaving its field out, which is what the empty object and the preview of no scope rely on.
+func TestANullInsideAContextIsAnError(t *testing.T) {
+	destination := filepath.Join(examples, "destination.json")
+	for _, doc := range []string{`{"device_id":null}`, `{ "device_id" : null , "region": "HK" }`, `{"region":null}`, `{"groups":null}`, `{"groups":["servers",null]}`} {
+		context := writeFile(t, "context.json", doc)
+		for _, strict := range []bool{false, true} {
+			args := []string{"eval"}
+			policyPath := policyWithoutSet(t)
+			if strict {
+				args = append(args, inventoryFlags...)
+				policyPath = filepath.Join(examples, "policy.json")
+			}
+			code, stdout, stderr := cli(t, append(append(args, policyPath, context), destination)...)
+			if code != 2 || stdout != "" || !strings.Contains(stderr, "parse "+context+": the context contains null") {
+				t.Errorf("%s, strict %v: want exit 2 and a null error, got exit %d, stdout %q, stderr %q", doc, strict, code, stdout, stderr)
+			}
+		}
+	}
+	// A device ID that merely spells the word is a string, and a context without the field is a
+	// context without the scope, as before.
+	if code, _, stderr := cli(t, append(append([]string{"eval"}, inventoryFlags...), filepath.Join(examples, "policy.json"), writeFile(t, "context.json", `{"device_id":"null"}`), destination)...); code != 2 || !strings.Contains(stderr, `device "null" is not in the inventory`) {
+		t.Errorf("a device ID of the word null is an unknown device, got exit %d, stderr %q", code, stderr)
+	}
+	for _, doc := range []string{`{}`, `{"region":"HK"}`} {
+		if code, stdout, stderr := cli(t, append(append([]string{"eval"}, inventoryFlags...), filepath.Join(examples, "policy.json"), writeFile(t, "context.json", doc), destination)...); code != 0 || stdout == "" {
+			t.Errorf("%s: want exit 0 and a decision, got exit %d, stdout %q, stderr %q", doc, code, stdout, stderr)
+		}
+	}
+}
+
 func TestUsageErrors(t *testing.T) {
 	policyPath := filepath.Join(examples, "policy.json")
 	cases := map[string]struct {

@@ -33,21 +33,57 @@ func fail(stderr io.Writer, format string, args ...any) int {
 	return 2
 }
 
-func readJSON(path string, v any) error {
+// readDocument reads an input document and checks what decoding into a struct cannot tell: the
+// document is one JSON object. JSON null decodes into any struct without an error and leaves it
+// zero. A context written as null, by an upstream lookup that found no device, would then be a
+// context of no scope and be evaluated as if the device had none.
+func readDocument(path string) ([]byte, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return fmt.Errorf("read %s: %w", path, err)
+		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	if !bytes.HasPrefix(bytes.TrimSpace(b), []byte("{")) {
+		return nil, fmt.Errorf("parse %s: the document must be a JSON object", path)
+	}
+	return b, nil
+}
+
+func readJSON(path string, v any) error {
+	b, err := readDocument(path)
+	if err != nil {
+		return err
 	}
 	if err := strictjson.Decode(b, v); err != nil {
 		return fmt.Errorf("parse %s: %w", path, err)
 	}
-	// JSON null decodes into any struct without an error and leaves it zero. A context written
-	// as null, by an upstream lookup that found no device, would then be a context of no scope
-	// and be evaluated as if the device had none. Every input of these commands is an object.
-	if !bytes.HasPrefix(bytes.TrimSpace(b), []byte("{")) {
-		return fmt.Errorf("parse %s: the document must be a JSON object", path)
-	}
 	return nil
+}
+
+// readContext reads the evaluation context. A context contains no null anywhere. Null inside the
+// object decodes without an error as well: into a string field as an empty string, and into a
+// list of groups as an empty name. A lookup that found no device and wrote null for device_id
+// dropped the device from the context without a word, and the evaluation answered from the global
+// rules and the default. A scope is left out by leaving its field out.
+func readContext(path string) (policy.Context, error) {
+	b, err := readDocument(path)
+	if err != nil {
+		return policy.Context{}, err
+	}
+	var c policy.Context
+	if err := strictjson.Decode(b, &c); err != nil {
+		return policy.Context{}, fmt.Errorf("parse %s: %w", path, err)
+	}
+	// The document has just been decoded, so the token scan reports no syntax error.
+	tokens := json.NewDecoder(bytes.NewReader(b))
+	for {
+		tok, err := tokens.Token()
+		if err == io.EOF {
+			return c, nil
+		}
+		if tok == nil {
+			return policy.Context{}, fmt.Errorf("parse %s: the context contains null; leave a field out instead of writing null", path)
+		}
+	}
 }
 
 // loadInventory returns nil when no inventory was requested, which keeps the non-strict compile.
@@ -151,11 +187,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "validate":
 		fmt.Fprintln(stdout, "policy valid")
 	case "eval":
-		var c policy.Context
-		var d policy.Destination
-		if err := readJSON(files[1], &c); err != nil {
+		c, err := readContext(files[1])
+		if err != nil {
 			return fail(stderr, "%v", err)
 		}
+		var d policy.Destination
 		// An unknown device, region or group would fall back to the broader scopes and still get a
 		// decision. The context must also agree with the membership of its device; the inventory
 		// then completes it, so that no scope of the device is left out of the evaluation.
