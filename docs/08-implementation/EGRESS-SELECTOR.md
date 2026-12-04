@@ -22,6 +22,8 @@ Gateway IDs must be unique in `Candidates`. A gateway listed twice is `ErrInvali
 
 `*` is never a destination. A `*` entry in an allowlist matches nothing, not even a destination tag of `*`, and a `*` destination tag is `ErrInvalidRequest` in every gateway mode (DIRECT never looks at the tag): a gateway must list the tags it is authorized for, and no request can ask for any destination, not even through FAIL_OPEN. Only the ASCII `*` has this meaning; lookalikes are ordinary tags.
 
+A destination tag is the ID of a destination set, and it compares exactly: case-sensitive and without trimming, on the side of the gateway and on the side of the request. Two sets that differ only in case are two sets, and the policy compiler compares the same IDs exactly when it validates a rule, so the selector never selects, for a rule's set, a gateway the compiler refused. A destination tag with surrounding whitespace is `ErrInvalidRequest` in every gateway mode.
+
 A candidate also needs a current measurement: `MeasuredAt` must be set and fall in `[Now - MaxMeasurementAge, Now]`, inclusive (`MaxMeasurementAge` defaults to 60 s). There is no future-clock tolerance. The caller must supply a reliable `Now` and use the same time basis for measurements. A missing, stale or future-dated measurement excludes the gateway from ranking, failover and dwell in every gateway mode. Set `MaxMeasurementAge` to several probe intervals; if no eligible gateway remains, the failure behavior below applies.
 
 ## Stability

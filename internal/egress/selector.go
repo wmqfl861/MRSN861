@@ -136,6 +136,10 @@ func Select(req Request) (Decision, error) {
 		if strings.TrimSpace(req.Destination) == "*" {
 			return Decision{}, fmt.Errorf("%w: destination tag must not be *", ErrInvalidRequest)
 		}
+		// A tag is the ID of a destination set, and IDs are exact. A padded tag is not a tag.
+		if req.Destination != strings.TrimSpace(req.Destination) {
+			return Decision{}, fmt.Errorf("%w: destination tag must not have surrounding whitespace", ErrInvalidRequest)
+		}
 		if strings.TrimSpace(req.SourceDevice) == "" {
 			return Decision{}, fmt.Errorf("%w: source device is required", ErrInvalidRequest)
 		}
@@ -336,10 +340,13 @@ func find(candidates []Candidate, id string) (Candidate, bool) {
 	return Candidate{}, false
 }
 func invalidMetric(v float64) bool { return math.IsNaN(v) || math.IsInf(v, 0) }
+
+// allows reports whether the gateway lists the destination tag. A tag is the ID of a destination
+// set, and IDs compare exactly: no case folding and no trimming, so two sets that differ only in
+// case stay two sets. "*" would grant every destination, so it matches nothing.
 func allows(allowed []string, destination string) bool {
 	for _, v := range allowed {
-		// "*" would grant every destination, so it matches nothing.
-		if tag := strings.TrimSpace(v); tag != "*" && strings.EqualFold(tag, strings.TrimSpace(destination)) {
+		if v != "*" && v == destination {
 			return true
 		}
 	}

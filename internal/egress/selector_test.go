@@ -669,6 +669,43 @@ func TestWildcardAllowlistEntryMatchesNothing(t *testing.T) {
 		t.Fatal("an explicit tag stopped matching")
 	}
 }
+
+// A destination tag is the ID of a destination set, and IDs are exact. Two sets that differ only
+// in case are two sets: a gateway that accepts one does not accept the other. The policy compiler
+// compares the same IDs exactly when it validates a rule, so a case-insensitive selector here
+// would send a rule's traffic to a gateway the compiler rightly refused.
+func TestDestinationTagsCompareExactly(t *testing.T) {
+	for _, mode := range []Mode{ModeAutomatic, ModePolicy, ModeFixed} {
+		gateway := candidate("us", 100)
+		req := gatewayRequest(mode, gateway)
+		if mode == ModeFixed {
+			req.PrimaryGateway = "us"
+		}
+		for name, tc := range map[string]struct {
+			allowed              []string
+			destination, wantErr string
+		}{
+			"a tag in another case":            {[]string{"ai-services"}, "AI-Services", "no eligible gateway"},
+			"a padded allowlist entry":         {[]string{" ai-services "}, "ai-services", "no eligible gateway"},
+			"an allowlist entry in upper case": {[]string{"AI-Services"}, "ai-services", "no eligible gateway"},
+		} {
+			req.Candidates[0].AllowedDestinations = tc.allowed
+			req.Destination = tc.destination
+			if got, err := Select(req); !errors.Is(err, ErrNoEligibleGateway) {
+				t.Errorf("%s, %s: want %s, got %+v, %v", mode, name, tc.wantErr, got, err)
+			}
+		}
+	}
+	// A padded destination is not an ID at all: it is an invalid request, not a tag that
+	// happens to match nothing.
+	req := gatewayRequest(ModeAutomatic, candidate("us", 100))
+	for _, destination := range []string{" ai-services", "ai-services ", "\tai-services"} {
+		req.Destination = destination
+		if _, err := Select(req); !errors.Is(err, ErrInvalidRequest) {
+			t.Errorf("%q: want an invalid request, got %v", destination, err)
+		}
+	}
+}
 func TestWildcardDestinationIsRejected(t *testing.T) {
 	for _, mode := range []Mode{ModeAutomatic, ModePolicy, ModeFixed} {
 		req := gatewayRequest(mode, candidate("hk", 20))

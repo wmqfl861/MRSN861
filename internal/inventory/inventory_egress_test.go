@@ -347,3 +347,43 @@ func TestPolicyInventoryCarriesTheEgressGraph(t *testing.T) {
 		t.Errorf("want the destination set error, got %v", err)
 	}
 }
+
+// Set IDs are exact. Two sets that differ only in case are two sets, each with its own members
+// and its own confirmation, and a gateway that accepts one does not accept the other. The
+// compiler and the selector have to agree on that, or the selector sends a rule's traffic to a
+// gateway the compiler refused.
+func TestSetsThatDifferOnlyInCaseAreTwoSets(t *testing.T) {
+	f := parse(t, egressFleet)
+	f.DestinationSets = append(f.DestinationSets, DestinationSet{
+		ID: "Docs", Version: 1, ComplianceRef: "approvals/destinations/upper-docs",
+		Matchers: []policy.Matcher{{Kind: "domain_exact", Value: "upper.example"}},
+	})
+	inv, err := New(f, testRegistry(t))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	// The compiler: hk-egress-01 accepts docs and corp, not Docs.
+	upper := policy.Policy{Version: 1, Default: policy.Action{Kind: "deny"}, Rules: []policy.Rule{{
+		ID: "r", Effect: "allow", Scope: policy.Scope{Kind: "device", ID: "hk-server-02"},
+		Match: policy.Matcher{Kind: "set", Value: "Docs"}, Action: policy.Action{Kind: "egress", Gateway: "hk-egress-01"},
+	}}}
+	if _, err := policy.CompileWithInventory(upper, inv.PolicyInventory()); err == nil || !strings.Contains(err.Error(), `rule r: egress gateway "hk-egress-01" does not accept destination set "Docs"`) {
+		t.Errorf("the compiler must refuse the set the gateway does not accept, got %v", err)
+	}
+	// The selector: for the tag Docs the same gateway is not eligible; for docs it is.
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	gateway, _ := inv.GatewayCandidate("hk-egress-01")
+	gateway.Healthy, gateway.Reachable, gateway.MeasuredAt, gateway.LatencyMS = true, true, now, 10
+	for tag, wantErr := range map[string]bool{"Docs": true, "docs": false} {
+		d, err := egress.Select(egress.Request{
+			Mode: egress.ModePolicy, SourceDevice: "hk-server-02", Destination: tag, Now: now,
+			Candidates: []egress.Candidate{gateway}, GatewayAuthorizations: inv.Authorizations(),
+		})
+		if wantErr && !errors.Is(err, egress.ErrNoEligibleGateway) {
+			t.Errorf("%s: want no eligible gateway, got %+v, %v", tag, d, err)
+		}
+		if !wantErr && (err != nil || d.GatewayID != "hk-egress-01") {
+			t.Errorf("%s: want hk-egress-01, got %+v, %v", tag, d, err)
+		}
+	}
+}
