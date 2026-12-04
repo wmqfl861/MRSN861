@@ -14,10 +14,15 @@ This template is provider-agnostic. A cloud vendor name is optional diagnostic m
 | Outbound UDP | verified / blocked / unknown |
 | Outbound TCP 443 | verified / blocked / unknown |
 | Overlay enrolled | yes / no |
+| Overlay interface | interface name, e.g. wt0 |
+| Overlay CIDRs | IPv4: TBD / IPv6: TBD (both required) |
+| Management ports to move behind the overlay | protocol/port, e.g. tcp/22, tcp/3389 |
+| Overlay connectivity verified | time / operator / evidence reference |
 | Provider console exists | owner confirms yes |
-| Console login/recovery tested | yes / no |
+| Console login/recovery tested | time / operator / evidence reference |
+| Existing public management firewall rule IDs | Windows hosts only; Linux hosts need none |
 | Emergency access method | TBD |
-| Firewall migration allowed | only after recovery test |
+| Firewall migration allowed | only after both checks above are recorded; a firewall plan rejects records older than 24 hours |
 
 ## Current confirmed fleet-level facts
 - 10–30 initial servers.
