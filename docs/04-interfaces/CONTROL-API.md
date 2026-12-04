@@ -26,7 +26,7 @@ Each operation needs an integration test, idempotency definition and permission 
 - mrsn policy plan/apply (apply disabled until integration and rollback gates pass)
 - mrsn audit export
 
-Current mrsn-policy-check implements validate/evaluate only.
+Current mrsn-policy-check implements validate/evaluate only. `mrsn substrate doctor` is provided by cmd/mrsn-substrate-doctor as a separate binary until the `mrsn` command exists.
 
 ## 4. Policy artifact
 JSON policy in Git. CI checks schema, approved gateway references, precedence conflicts, loops and destination allowlists. A release is an immutable revision with content hash/signature metadata. Rollback creates a new revision; history is not mutated.
@@ -63,18 +63,28 @@ The enrollment domain has a Store interface with atomic compare-and-swap semanti
 
 
 ## 11. NetBird Community REST adapter (initial implementation)
-Package: `internal/netbird`.
+Package: `internal/netbird`. Paths and JSON field names are checked against the NetBird source at tag `v0.84.1` (commit `c3cbccc`); details are in `docs/08-implementation/NETBIRD-ADAPTER.md`.
 
 Implemented operations:
 - GET `/api/peers`
 - GET `/api/groups`
 - POST `/api/groups`
+- GET `/api/policies`
+- DELETE `/api/policies/{id}`
+- GET `/api/setup-keys`
 - POST `/api/setup-keys` using one-off type, usage_limit=1 and explicit auto_groups
 - DELETE `/api/setup-keys/{id}`
 - DELETE `/api/peers/{id}`
+- GET `/api/instance/version` (read by the health check)
 
-Authentication follows the documented Personal Access Token form `Authorization: Token <token>`. The client requires an HTTPS base origin, applies request timeouts via the injected HTTP client, limits response size and rejects cross-origin redirects to avoid credential forwarding.
+An ID used in a path must match `^[A-Za-z0-9_-]{1,128}$` and is sent as is; anything else is rejected before a request is made.
+
+Authentication follows the documented Personal Access Token form `Authorization: Token <token>`. The client requires an HTTPS base origin, applies a 15 s timeout when the injected HTTP client has none, limits response size and rejects cross-origin redirects to avoid credential forwarding. The token is trimmed once, when the client is built. Printing a client or a config with `%v`, `%+v`, `%#v` or `%s` never shows the token; printing a setup key never shows the plain key.
 
 Setup-key creation is a privileged operation and must only be invoked by the enrollment orchestrator after MRSN approval and fingerprint verification. The adapter returns the one-time setup key once; callers must not log or persist the raw key. Group IDs must be pre-existing and approved.
+
+NetBird does not keep setup key names unique. The enrollment orchestrator must therefore put the enrollment request ID into every key name, so that a name belongs to one key: the adapter refuses a name that is already in use, and when a create fails it deletes the key left behind by looking that name up. Every error returns a zero key and states whether this rollback succeeded; `errors.Is(err, netbird.ErrSetupKeyCleanup)` is true when a usable key may still exist and has to be removed by hand.
+
+`Client.CheckHealth` backs `mrsn substrate doctor`. It only reads and verifies four properties: the management server runs the pinned version, no policy is named Default, no policy rule references the All group and no setup key exists. NetBird creates the All group and the Default policy with every account, which lets every peer reach every other peer, so default deny does not hold until that policy is deleted. A property the check cannot evaluate is reported as `unknown`, never as `pass`.
 
 This is an initial REST client, not yet a complete substrate adapter. API compatibility must be verified against the pinned self-hosted NetBird CE v0.84.1 instance. No live NetBird instance was available in this development step. No internal NetBird database is accessed.
