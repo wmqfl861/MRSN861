@@ -13,3 +13,5 @@ The registry validates unique codes, unambiguous aliases, country-code shape and
 `Load(data []byte)` decodes and validates a configuration and returns a `*Registry`; `New(File)` does the same for an already-decoded value. `Resolve(value)` matches a code, name or alias case-insensitively and returns the region; `List()` returns every region sorted by code. Both return copies, so changing a result never changes the registry.
 
 A registry is immutable once it has been built. There is no runtime `Add` (removed after CR-21, where `Add` racing with `Resolve` was reported as a data race): a new region is a change to `configs/regions.json`, picked up by loading a new registry. Concurrent `Resolve` and `List` calls are therefore race-free without a lock (CR-21).
+
+The registry is also the source of the region codes a policy may be scoped to: `mrsn-policy-check` loads it through `--regions`, so a region scope that names no region is rejected instead of compiling into a rule that never matches (CR-08).

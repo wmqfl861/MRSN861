@@ -13,6 +13,8 @@ MRSN: enrollment approval/fingerprint verification, extensible region registry, 
 
 Use supported NetBird Management APIs, CLI and configuration. Never write directly to its internal database. A versioned adapter isolates MRSN from substrate API changes.
 
+NetBird puts every peer into the `All` group and creates a `Default` policy that lets `All` reach `All`. Default deny therefore holds only after that policy is deleted and no rule references the `All` group; `mrsn substrate doctor` verifies both before MRSN relies on them.
+
 ## 4. Control plane
 NetBird Management/Signal/Relay remain substrate control services. MRSN controller/CLI stores desired MRSN policy, compiles and validates it, then invokes the adapter. NetBird dashboard is used for substrate functions in V1. MRSN UI is initially read-only plus approval/policy workflow.
 
@@ -23,9 +25,10 @@ NetBird peers use WireGuard. ICE/STUN/path discovery and Relay are provided by t
 
 ## 6. MRSN components
 - mrsn-policy-check: validate/evaluate JSON policy; no privileged networking.
+- mrsn-substrate-doctor: read-only check that the substrate is in the state MRSN relies on.
 - MRSN policy repository: reviewed, versioned desired state.
 - NetBird adapter: supported API/CLI boundary; capability/version detection.
-- Enrollment gate: one-time approval, fingerprint check and provisioning orchestration.
+- Enrollment gate: one-time approval, fingerprint check, device-key signature at token redemption and provisioning orchestration.
 - Egress selector/proxy: approved candidate selection and fail-closed destination proxy.
 - Host hardening tool: additive firewall rules, independent rollback timer and emergency route checks.
 - Audit collector: enrollment, policy changes, route decisions, revocation and connection metadata.

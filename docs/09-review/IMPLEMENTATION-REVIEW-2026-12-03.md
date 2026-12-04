@@ -1,5 +1,97 @@
 # MRSN Implementation Review — 2026-12-03
 
+## Current status (2026-12-04)
+**Internal second-pass review: completed 2026-12-03. Independent third-party code review: completed 2026-12-03.** Its report is [INDEPENDENT-CODE-REVIEW-2026-12-03.md](INDEPENDENT-CODE-REVIEW-2026-12-03.md), with 25 findings, CR-01 to CR-25. **All 25 were addressed on 2026-12-04** on the local branch `fix/code-review-2026-12-04`, one commit per step. A review of those fixes is the next gate.
+
+This part of the file is the current state of every conclusion. Each row names the commit that last changed it. The original review follows below the history line, unchanged; where the two disagree, this part is right.
+
+No privileged networking integration exists, so none was reviewed. No live NetBird instance and no real host were used, and neither nftables nor the Windows firewall was executed. See "What the fixes were verified with".
+
+### Commits on `fix/code-review-2026-12-04`
+| Commit | Step | Findings |
+| --- | --- | --- |
+| `8aa36ff` | style: gofmt all Go sources | CR-15 |
+| `b22f70f` | ci: check formatting, pin actions, add Windows and linters | CR-15, CR-24 |
+| `61a62b8` | fix(regions): make the registry immutable after load | CR-21 |
+| `83b147a` | fix(firewall): split the migration plan per platform | CR-06, CR-22 |
+| `37a384d` | fix(egress): require fresh measurements and stabilize selection | CR-11, CR-12, CR-13 |
+| `c8277df` | fix(enrollment): require a device-key signature and complete the lifecycle | CR-05, CR-10, CR-16 |
+| `130290d` | fix(policy): evaluate scoped defaults and validate destinations and references | CR-01, CR-02, CR-03, CR-07, CR-08, CR-09, CR-17, CR-18, CR-23 |
+| `7e0954a` | fix(netbird): make setup-key creation safe and check the substrate | CR-04, CR-14, CR-19, CR-20 |
+| this commit | docs: current status, strict CI commands, contract and plan wording | CR-25 |
+
+### Policy compiler
+| ID | State on 2026-12-04 | Changed by |
+| --- | --- | --- |
+| R-01 | Holds. The compiler and the CLI do not call NetBird, modify routes, change firewall rules or forward traffic. | — |
+| R-02 | Fixed. `Evaluate` follows ROUTING-AND-EGRESS §4 in layers: a matching deny is a veto; destination rules are chosen by scope, then specificity; a bare `any` rule is the default egress of the narrowest scope that has one; then the policy default. An `any` rule with a protocol or port predicate is a destination rule. An IPv4-mapped address hits the same rules as the IPv4 address. The four blueprint vectors are table-driven tests. | `130290d` (CR-01, CR-02) |
+| R-03 | Fixed for the static input, not wired to runtime roles. An egress action names an approved gateway and may name an approved backup. With an inventory the approved gateways come from the inventory alone. Runtime role approval is not a source yet: the inventory file stands in for the EGRESS role granted at enrollment. | `130290d` (CR-08, CR-09) |
+| R-04 | Fixed. The destination is validated once at the entry of `Evaluate`, so an invalid domain is an error whichever rules are in scope and an empty destination is an error. A policy with a protocol or port predicate requires both from the caller. The CLI rejects duplicate JSON keys, also when they differ only by case. | `130290d` (CR-03, CR-17) |
+| R-05 | Partly fixed. Two allow rules of one scope that select different actions for the same destinations are rejected at compile time. Rules of two different groups still conflict only for a device in both groups; the inventory records no memberships, so that conflict stays an evaluation-time error. | `130290d` (CR-07) |
+| R-06 | Unchanged: NOT IMPLEMENTED. The caller supplies the hostname. | — |
+| R-07 | Unchanged in principle: the sample policy uses default direct, and production policies must use default deny or catch-all rules where traffic must not leak direct. An egress action now carries `failure_mode` (FAIL_CLOSED unless FAIL_OPEN is written) and `ipv6_mode` (BLOCK unless written). | `130290d` (CR-09) |
+| R-08 | Unchanged: NOT IMPLEMENTED in the compiler, which has no gateway topology graph. The egress selector rejects self-egress and a source device configured as its own gateway. | `37a384d` (CR-13) |
+| R-09 | Unchanged: NOT IMPLEMENTED; nothing is installed. An egress action declares `ipv6_mode` and the selector applies it. | `130290d` (CR-09) |
+| R-10 | A REST adapter exists, see N-01 to N-05. The compiler still does not call it. | `7e0954a` |
+
+Also from the independent review: `CompileWithInventory` rejects a rule scoped to an ID that no inventory knows, and region scopes name region codes (CR-08). Every egress rule needs `compliance_ref`, the owner's record that confirms the destination (CR-18). A suffix of one label, such as `*.com`, is rejected (CR-23). Without an inventory `Compile` stays permissive, and the CLI says so on stderr.
+
+### Enrollment
+| ID | State on 2026-12-04 | Changed by |
+| --- | --- | --- |
+| E-01 | Holds. | — |
+| E-02 | Fixed. The independent review (CR-05) showed that the token plus the public key was enough to consume a request. `Consume` now needs an Ed25519 signature by the key of the request over `ConsumeMessage(requestID, token)`. The request stores the key itself and keeps the SHA-256 fingerprint for approval. Remaining: the signed message is the same for every attempt, so a captured (token, signature) pair can be replayed until the first successful redemption. | `c8277df` (CR-05) |
+| E-03 | Holds. | — |
+| E-04 | Holds, and is now also shown on a real SQLite file: of concurrent `Consume` calls exactly one wins, with a busy timeout and without. | `c8277df` (CR-16) |
+| E-05 | Partly done. SQLiteStore is tested on a real file with the pinned driver, including persistence across close and reopen. Encrypted backup and a restart recovery procedure are still required. | `c8277df` (CR-16) |
+| E-06 | NOT IMPLEMENTED. The domain package has the seams: `SetSetupKey`, which is atomic, `MarkActive`, and a `Cleaner` hook that runs when a request is REJECTED, EXPIRED or REVOKED. | `c8277df` (CR-10) |
+| E-07 | Partly fixed. EXPIRED is a state. `Expire` moves a PENDING or APPROVED request past its deadline, and `Approve` and `Consume` do the same before returning `ErrExpired`. PROVISIONING and ACTIVE have no deadline and there is no background sweep. | `c8277df` (CR-10) |
+| E-08 | Implemented and driver-backed. The pinned driver is `modernc.org/sqlite` v1.64.0, the first third-party dependency of the project (owner decision of 2026-12-04). `OpenSQLite` opens the database with a busy timeout and WAL. | `c8277df` (CR-16) |
+| E-09 | Fixed in part. A swap updates only status and payload. The token hash, the expiry and the setup-key binding live in columns that only `Create` and `BindSetupKey` write. Still open: schema versioning beyond the one column that `Init` adds, context-aware store methods and query timeouts, backup settings. | `c8277df` (CR-10, CR-16) |
+
+Also from the independent review (CR-10): states are PENDING, APPROVED, PROVISIONING and ACTIVE, plus REJECTED, EXPIRED and REVOKED. Who approved, rejected or revoked is recorded. The peer is recorded from what MRSN observes, never from the device. The device ID is bound at `Issue`.
+
+### NetBird adapter
+| ID | State on 2026-12-04 | Changed by |
+| --- | --- | --- |
+| N-01 | Holds for the client-side safeguards. Added: an injected HTTP client without a timeout gets 15 s; printing a Client, Config or SetupKey never shows the token or the plain key. | `7e0954a` (CR-20) |
+| N-02 | Fixed. The setup key ID is a string (a bare number is accepted too), so a create no longer fails after the key exists. On any failure the adapter deletes the key the failed request left behind by looking its name up, on a context of its own; a name already in use is refused. | `7e0954a` (CR-04) |
+| N-03 | Holds. | — |
+| N-04 | NOT VERIFIED. Paths and JSON field names were checked against the NetBird source at tag v0.84.1 (commit `c3cbccc`). Nothing ran against a live instance. | `7e0954a` (CR-20) |
+| N-05 | Partly changed. Added: policy list and delete, and the read-only health check behind `mrsn substrate doctor` (pinned server version, no policy named Default, no rule referencing the All group, no setup key). Still missing: peer and group membership updates, networks and resources, route management, capability detection. No service invokes the client. | `7e0954a` (CR-14, CR-19) |
+
+### Egress selector
+Fixed in `37a384d`: a candidate needs a measurement no older than `MaxMeasurementAge`, in every mode (CR-11). The caller passes the current gateway back in; it is kept for at least 30 s and unless a challenger is 20 ms and 20 percent faster, and an ineligible current gateway is replaced at once (CR-12). A wildcard allowlist entry matches nothing, every configured gateway must name a candidate and must not be the source device (CR-13).
+Unchanged: measurements are input, and destination probes, OS route application, gateway ACL enforcement and A→B→A loop detection are not implemented.
+
+### Firewall planner
+F-01: rewritten in `83b147a` (CR-06). Linux adds one MRSN-owned nftables table and touches nothing else; rollback deletes the table. Windows adds one allow rule per port scoped to the overlay and disables exactly the inventoried public rules. Plan only; `ApplyEnabled` is false.
+F-02: holds by design, with one exception that ARCHITECTURE §9 now states: on Windows the plan disables rules MRSN does not own. Verifications are records with time, operator and evidence, valid for 24 hours before the required `Options.Now` (CR-22).
+
+### Region registry
+G-01 and G-02 hold. G-03 is superseded: there is no runtime `Add`, and a registry cannot change after construction (CR-21, `61a62b8`). `configs/regions.json` is loaded by the policy CLI.
+
+### Build and CI (CR-15, CR-24)
+`gofmt -l` fails the build on an unformatted file instead of rewriting it; the earlier "gofmt passed" was a step that rewrote the working tree. Go is 1.26.0, read from go.mod. Actions are pinned to commit SHAs. Tests run on ubuntu-latest and windows-latest, plus staticcheck and govulncheck.
+
+### Phase 0
+G0 remains PENDING. No real host, provider console or cross-region link was tested in any of this work.
+
+### What the fixes were verified with
+Run on Windows (amd64) on 2026-12-04, on the final tree of the branch:
+- `gofmt -l cmd internal` is empty; `go vet ./...` passes; `go test -race -count=1 ./...` passes for all 8 packages; staticcheck 2026.2.2 and govulncheck v1.10.0 report nothing; `go mod tidy` changes nothing; actionlint passes on both workflows. All of it with Go 1.27.4 and again with Go 1.26.0, the version CI installs.
+- Statement coverage: policy 98.4%, firewall 100%, netbird 93.8%, policy CLI 93.5%, enrollment 92.8%, egress 91.3%, substrate doctor 89.3%, regions 88.9%.
+- The independent reviewer's original repro tests, run against the fixed code. For the policy engine their egress rules were given the `compliance_ref` the engine now requires; then vector 1, the IPv4-mapped address, the empty destination, the malformed domain and the static conflict pass the reviewer's own assertions. For NetBird the string setup-key ID and the token in `%+v` pass. Three policy tests fail by decision: a zoned address and a destination without protocol or port are errors rather than deny, and `Compile` without an inventory stays permissive. One NetBird test fails because an ID with a space or `..` is now rejected instead of escaped, which is the fix the reviewer proposed.
+- Each commit was checked out alone, built, vetted and tested.
+
+Not verified: a live NetBird instance; nftables and the Windows firewall (the TCP-only Linux ruleset is byte-identical to the table the reviewer validated in a network namespace); Linux execution of anything; CI on this branch, which has not run yet.
+
+---
+
+Everything below is the review as it was written on 2026-12-03. It is kept unchanged as history.
+
+# MRSN Implementation Review — 2026-12-03
+
 ## Review status
 **Internal second-pass review: completed. Independent third-party code review: pending.** This review is not represented as an external/subagent review. No privileged networking integration was reviewed because none has been implemented.
 

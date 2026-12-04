@@ -32,8 +32,10 @@ jobs:
           fi
       - run: go vet ./...
       - run: go test -race -count=1 ./...
-      - run: go run ./cmd/mrsn-policy-check validate examples/policy.json
-      - run: go run ./cmd/mrsn-policy-check eval examples/policy.json examples/context.json examples/destination.json
+      # With the inventory and the region registry every scope ID of the policy and of the
+      # evaluation context must be known; without them an unknown ID compiles and never matches.
+      - run: go run ./cmd/mrsn-policy-check validate --inventory examples/inventory.json --regions configs/regions.json examples/policy.json
+      - run: go run ./cmd/mrsn-policy-check eval --inventory examples/inventory.json --regions configs/regions.json examples/policy.json examples/context.json examples/destination.json
   lint:
     name: staticcheck and govulncheck
     runs-on: ubuntu-latest
