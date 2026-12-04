@@ -1,96 +1,65 @@
 # Firewall Migration Planner
 
 ## Purpose
-`internal/firewall` produces a declarative, reviewable plan for moving SSH/RDP management access from the public network to the private overlay. It executes nothing: `apply_enabled` is always `false`, and there is no executor.
 
-The two platforms get different models, because their firewalls behave differently (CR-06). A plan carries exactly one platform section, `linux` or `windows`; the other is `null`.
+`internal/firewall` produces a declarative plan for reviewing a proposed migration of local SSH/RDP access from the public network to the overlay. There is no executor: `apply_enabled` is always `false` on generated plans. The planner does not query the host, change a firewall, or prove reachability. Exactly one platform section (`linux` or `windows`) is populated.
 
-## Linux (nftables): one additive table
-A `drop` in any nftables table is final, and an `accept` in one table only ends the evaluation of that table. An MRSN table can therefore close a port, but it cannot open one, and no rule owned by anyone else has to be touched.
+## Traffic paths
 
-The plan adds exactly one MRSN-owned table and nothing else. For the overlay interface `wt0`, the overlay `100.96.0.0/16` and `fd00:1234::/64`, and TCP ports 22 and 3389, `linux.ruleset` is:
+Inventory each management protocol and port on both IPv4 and IPv6. A port may be marked `INPUT` only when it is delivered locally to the inventoried host on that same protocol and destination port, with no alternate path outside the plan's scope. The planner rejects `FORWARD`, missing or unknown paths, mixed paths, and duplicate protocol/port entries. For example, Docker bridge publishing through DNAT may use `FORWARD` after translating the port; a local proxy or port remapping can also invalidate the declared path. Do not label an uncertain path `INPUT`. The planner does not infer paths from the service, OS, or port number.
 
-```nft
-table inet mrsn_guard {
-  set overlay4 { type ipv4_addr; flags interval; elements = { 100.96.0.0/16 } }
-  set overlay6 { type ipv6_addr; flags interval; elements = { fd00:1234::/64 } }
-  set mgmt_tcp { type inet_service; elements = { 22, 3389 } }
+## Linux (nftables): one new table
 
-  chain input {
-    type filter hook input priority -10; policy accept;
-    ct state established,related accept
-    iifname "wt0" ip saddr @overlay4 tcp dport @mgmt_tcp accept
-    iifname "wt0" ip6 saddr @overlay6 tcp dport @mgmt_tcp accept
-    tcp dport @mgmt_tcp drop
-  }
-}
-```
+The plan describes creation of `inet mrsn_guard` only after that exact table is observed absent. It does not replace, merge into, or clean up a table from a previous plan. No existing public rules are needed as input or changed. The sole hook is `input`. For each planned protocol and port, the proposed table permits traffic from the appropriate overlay CIDRs arriving on the overlay interface to continue to the host's firewall and drops other matching traffic, except for the earlier `ct state established,related accept` rule. Existing sessions may survive; the plan is not a session revocation mechanism.
 
-- Sets are built per address family (`overlay4`, `overlay6`) and per protocol (`mgmt_tcp`, `mgmt_udp`). A protocol without ports gets no set and no rules.
-- For each protocol: accept from the overlay CIDRs when the packet arrives on the overlay interface, for IPv4 and for IPv6; then drop from everywhere else.
-- `ct state established,related accept` keeps sessions that were established before the table was loaded, so an administrator can verify overlay login from a second session.
-- `policy accept` and no other chain: whatever the table does not match is left to the host's own firewall. Existing rules are neither needed as input nor changed; `existing_public_management_rule_ids` is not used on Linux. When IDs are supplied anyway, the plan adds a warning that lists them and says why nothing references them.
-- Rollback is one step: delete the table.
+An accept in the MRSN table does not override a drop elsewhere. The table is designed to restrict new connections reaching the inventoried `input` path, not to open an overlay path or cover forwarding. The plan's `DELETE_TABLE` entry is conditional on proving that this transaction created the table and that it has not been replaced or received unrelated changes.
 
-What the table guarantees, and what it does not:
+## Windows (Defender Firewall): scoped allow rules and exact state changes
 
-- It closes the management ports to new public connections on the input path, whether or not the host runs a host firewall.
-- It does not open the overlay. If the host's own firewall does not already allow the management ports from the overlay, loading the table closes the public path without opening the overlay path. This is why overlay connectivity must be verified first and why the rollback timer is mandatory.
-- Only the input hook is filtered (`linux.hooks` is `["input"]`). Ports published by Docker, or by anything else that DNATs them, arrive on the forward path with the port already rewritten. The input rules do not apply to them, so they stay publicly reachable. Matching `ct original proto-dst` in a forward chain is a sketch that the reviewer only syntax-checked and never executed; the planner does not generate it. Check every canary for published management ports.
+A block rule takes precedence over a conflicting allow rule. This model relies on default inbound blocking and on disabling every applicable public allow rule, not on adding a broad block rule. The plan describes:
 
-## Windows (Defender Firewall): scoped allow rules plus disabling inventoried rules
-Inbound is blocked by default, allow rules are exceptions, and a block rule takes precedence over any conflicting allow rule ([rule precedence as documented by Microsoft](https://learn.microsoft.com/windows/security/operating-system-security/network-security/windows-firewall/rules)). MRSN therefore cannot close a port with a block rule of its own, and "block all, then allow the overlay" does not work.
+1. Creating one inbound allow rule per management protocol/port in the previously absent `MRSN Managed Rules` group. Each rule is scoped to the overlay interface and the overlay CIDRs of both address families.
+2. Disabling only the inventoried public management rules whose recorded original state is enabled. It does not rewrite existing rule definitions. Originally disabled rules are recorded but neither disabled nor re-enabled by the plan.
 
-The plan keeps two parts:
-
-1. Add one inbound allow rule per management port in the rule group `MRSN Managed Rules`. Every rule is scoped to the overlay interface, the overlay CIDRs of both families, and one protocol and port. There is no rule without that scope.
-2. Disable exactly the inventoried public management rules (`existing_public_management_rule_ids`). They are disabled, not rewritten.
-
-Rollback re-enables exactly those rules first, then removes the `MRSN Managed Rules` group. Restoring the public path first means a rollback that stops halfway has already brought the emergency access back.
-
-The planner cannot check three preconditions, so the executor has to:
-
-- Windows Defender Firewall is the active firewall.
-- Inbound is blocked by default on every profile. With a third-party firewall or an allow-by-default profile, disabling allow rules does not close the port.
-- No explicit block rule overlaps the management ports. For the same reason that MRSN cannot use a block rule, such a rule would cut the overlay path as well.
+Prospective rollback lists the rules to re-enable first, then the exact new overlay rules to remove. It never deletes the whole group. A rollback entry is not permission to change live state: an executor would have to establish which changes actually succeeded and confirm the same object and expected state before undoing each one. If no inventoried rule was enabled, no re-enable steps are generated.
 
 ## Inputs
-`BuildMigrationPlan(h Host, o Options) (Plan, error)` refuses the plan, rather than warning, when an input is missing or invalid.
+
+`BuildMigrationPlan(h Host, o Options) (Plan, error)` returns no plan if a required precondition fails. Decoding `Host` JSON rejects unknown and duplicate keys (including case variants) and does not carry forward omitted fields from an earlier inventory.
 
 | Input | Rule |
 | --- | --- |
-| `id`, `platform` | Required. Platform is `LINUX_NFTABLES` or `WINDOWS_DEFENDER_FIREWALL`. |
-| `overlay_interface` | Linux: 1 to 15 characters, starting with a letter or digit, then letters, digits, `.`, `_` or `-`. The name is interpolated into the ruleset, so quotes, backslashes, whitespace and the nftables wildcards `*` and `?` are rejected. Windows: the interface alias, up to 255 characters, without leading or trailing whitespace and without control characters. |
-| `overlay_cidrs` | At least one IPv4 prefix and one IPv6 prefix. Prefixes are masked, sorted and deduplicated. IPv4-mapped IPv6 prefixes are rejected. |
-| `management_ports` | At least one; protocol `tcp` or `udp`; nonzero port; no duplicates. |
-| `existing_public_management_rule_ids` | Windows: required, non-empty and unique; trimmed and sorted. Linux: not used; supplied IDs produce a warning and nothing else. |
-| `overlay_connectivity_verified`, `console_recovery_verified` | Records with `verified_at`, `operator` and `evidence` (a reference to the record of the check, such as a ticket or a log file). Both are required. Neither may be dated in the future, and each must be dated within 24 hours (`VerificationMaxAge`) before `Options.Now`. |
-| `Options.Now` | Required; a zero value is refused. The planner never reads the system clock, so the same inputs always produce the same plan. `Now` is the time the 24-hour window is judged against and is recorded in the plan as `evaluated_at`. |
-| `Options.RollbackAfter` | A whole number of seconds between 2 and 30 minutes. The default is 5 minutes. |
+| `id`, `platform` | Required. The platform is `LINUX_NFTABLES` or `WINDOWS_DEFENDER_FIREWALL`. |
+| `overlay_interface` | Linux: 1 to 15 ASCII characters, beginning with a letter or digit and followed by letters, digits, `.`, `_` or `-`. Windows: exact alias, up to 255 characters, without leading/trailing whitespace or control characters. |
+| `overlay_cidrs` | At least one IPv4 and one IPv6 prefix. Identical networks are deduplicated after masking and the output is sorted. Distinct overlapping prefixes, including containment, and IPv4-mapped IPv6 prefixes are rejected before rendering either platform's plan. |
+| `management_ports` | At least one entry with a `tcp` or `udp` protocol, a nonzero `port`, and explicit `path: INPUT`. No duplicate protocol/port pairs. |
+| `managed_object` | Required observation with the precise platform `target` (`inet mrsn_guard` or `MRSN Managed Rules`), `state: ABSENT`, and `verified_at`, `operator`, and `evidence`. Observe the relevant firewall namespace or policy stores; an unavailable or inconclusive lookup is not evidence of absence. `PRESENT` and unknown or omitted states are refused, even if the object appears to belong to MRSN. |
+| `existing_public_management_rules` | Windows only: a nonempty snapshot of exact inbound public allow rules, each with its observed `name` (Windows `Name`, not `DisplayName`) and an explicit boolean `enabled` (`false` is known; omission or `null` is not). Names are kept verbatim and limited to ASCII letters/digits, `-_.{}` and interior spaces. Case-insensitive duplicates, patterns, and collisions with planned overlay Names are rejected. This is an inventory assertion, not live resolution of a unique Windows rule. |
+| `existing_public_management_rule_ids` | Legacy name-only input; a nonempty list is refused on Windows. Linux ignores both Windows rule inventory fields with a warning if supplied. |
+| `overlay_connectivity_verified`, `console_recovery_verified` | Both checks require `verified_at`, `operator`, and `evidence`. These checks and the managed-object observation must be no older than 24 hours (`VerificationMaxAge`) relative to `Options.Now` and must not be dated in the future. |
+| `Options.Now` | Required. The planner does not read the host clock. The value used for the verification checks is recorded as `evaluated_at`. |
+| `Options.RollbackAfter` | Optional `*time.Duration`; `nil` defaults to five minutes. Explicit values must be whole seconds from 2 to 30 minutes inclusive; zero is invalid. |
 
 ## Plan structure
 
 | Field | Content |
 | --- | --- |
-| `host_id`, `platform`, `stage`, `overlay_interface`, `overlay_cidrs`, `management_ports`, `verified` | The normalized inputs and the verification records, echoed for review. `stage` is always `STAGED_MIGRATION_PLAN_ONLY`. |
-| `evaluated_at` | The `Options.Now` the verification window was judged against, as RFC 3339. |
-| `linux` | `table`, `ruleset` (the declarative nftables text), `hooks`, `steps` (one `LOAD_TABLE`) and `rollback` (one `DELETE_TABLE`). `null` in a Windows plan. |
-| `windows` | `rule_group`, `allow_rules`, `disable_rule_ids`, `steps` (one `ADD_RULES`, then one `DISABLE_RULE` per rule ID) and `rollback` (one `RE_ENABLE_RULE` per rule ID, then one `REMOVE_RULES`). `null` in a Linux plan. |
-| `rollback_after` | A duration string such as `"5m0s"`, not a count of nanoseconds. |
-| `requires_manual_approval`, `apply_enabled` | Always `true` and `false`. |
-| `warnings` | Shared warnings first, then the warnings of the plan's own model. On Linux, a warning about supplied rule IDs comes last. |
+| `host_id`, `platform`, `stage`, `overlay_interface`, `overlay_cidrs`, `management_ports`, `managed_object`, `verified` | Inventoried or normalized inputs, including each port's path, the absence observation, and the connectivity and recovery checks. `stage` is `STAGED_MIGRATION_PLAN_ONLY`. |
+| `evaluated_at` | Time the plan's evidence was evaluated against, in RFC 3339. |
+| `linux` | One `table`, declarative `ruleset`, `hooks: ["input"]`, one prospective `LOAD_TABLE`, and one prospective `DELETE_TABLE`. |
+| `windows` | `rule_group`, `allow_rules`, the `existing_public_management_rules` snapshot, and `disable_rule_ids` for only the previously enabled rule Names. Prospective steps are `ADD_RULES` and `DISABLE_RULE`; rollback is `RE_ENABLE_RULE` for changed rules followed by per-rule `REMOVE_RULE` entries for newly created rules. |
+| `rollback_after` | Required duration string, such as `"5m0s"`, with the same bounds and precision as `Options.RollbackAfter`. Missing, null, numeric, zero, or out-of-range values do not default when reading a serialized plan. |
+| `requires_manual_approval`, `apply_enabled` | `true` and `false` on generated plans. Reading JSON does not approve the plan or revalidate the inventory. |
+| `warnings` | Limits and prerequisites for future application. |
 
-## Verification status
-- The planner's output has not been executed on nftables or on Windows.
-- For a TCP-only input, the generated ruleset is byte-identical to the table in the reviewer's `proposed.nft`. `TestValidatedTableIsTheReviewerEvidenceFile` compares the two whenever that evidence is checked out. The reviewer syntax-checked that file with nftables 1.0.9 and executed the same structure in a network namespace with substituted parameters: the loopback interface stood in for the overlay interface, port 2222 for the management ports and `127.0.0.0/8` for the IPv4 overlay. Sources: [the review, CR-06](../09-review/INDEPENDENT-CODE-REVIEW-2026-12-03.md) and [the nftables evidence](../09-review/evidence-2026-12-03/nft/).
-- The UDP variant and sets with several prefixes are covered only by tests against hand-written expected text.
-- Whether `ct state established,related accept` behaves as intended on a real host depends on connection tracking and has not been measured.
+## Execution-time requirements and limits
 
-## Safety boundary
-No shell or PowerShell command is generated, nothing is executed, and there is no global flush, default-policy replacement or provider API call. A future executor must implement all of the following before enabling apply:
+There is no executor, command generator, automatic cleanup, or rollback timer in this package. The planner's unit tests use static assertions only, including a byte comparison against the historical Linux review fixture. They do not prove real firewall behavior on either OS. Do not apply the plan or fixture as part of review.
 
-- Manual approval of the exact plan.
-- An independent rollback timer (systemd timer, Task Scheduler) armed for `rollback_after` before the first change.
-- On Linux, loading into a clean `inet mrsn_guard`: `nft -f` merges into a table that already exists, so a leftover table from an aborted run must be deleted first. Nothing but MRSN may ever put rules into that table, and rollback deletes only that table.
-- On Windows, aborting when any inventoried rule ID is missing, instead of guessing which rule it was.
-- UFW/Docker coexistence tests, the Windows profile checks and a canary recovery drill.
+A future executor would need to:
+
+- Obtain manual approval for the exact, revalidated plan. Immediately before changes, confirm the actual host, listeners and paths (including both public and overlay paths for IPv4 and IPv6), protocol/port mappings, interface, and prefixes. Recheck overlay login and independent console recovery, keep the console open, and arm an independent rollback timer before the first change. Abort on missing evidence, ambiguity, or drift.
+- Recheck that `inet mrsn_guard` is absent in the relevant host namespace or that `MRSN Managed Rules` has no rules in the relevant Windows policy stores. Create only if still absent; never merge, delete a leftover object, or adopt it by name. Guard against concurrent changes between checking and creating; abort if safe creation cannot be guaranteed.
+- On Windows, confirm Defender Firewall is active with inbound blocked by default on all profiles; check for conflicting block rules, additional public allows, and rules whose disablement would affect unrelated services or access. Verify all new rule Names are unused, including outside the fixed group. Resolve each inventoried Name to one exact, mutable rule object in the intended policy store, with matching scope and original enabled state. Abort rather than applying to missing, ambiguous, policy-managed, or changed rules. Never select a rule by a wildcard or display name.
+- Record the exact objects created, states actually changed, and identity and expected post-change state for each successful operation, including on partial failure. Restore only those originally enabled rules that this transaction disabled, and remove only the objects it created and can still identify without affecting unrelated state. If ownership or expected state cannot be established, stop and surface a conflict rather than deleting or restoring by name alone.
+- Before any rollout, validate real dual-stack traffic and recovery on a canary, including UFW/Docker coexistence on Linux and effective profile and policy behavior on Windows. Overlay reachability does not replace NetBird/MRSN authorization. Never flush firewall rules, rewrite global policy, or change unrelated access to compensate.

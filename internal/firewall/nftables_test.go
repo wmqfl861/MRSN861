@@ -59,8 +59,8 @@ func TestValidatedTableIsTheReviewerEvidenceFile(t *testing.T) {
 // This variant has not been executed on nftables.
 func TestLinuxRulesetBuildsSetsPerFamilyAndProtocol(t *testing.T) {
 	h := host()
-	h.OverlayCIDRs = []string{"fd00:abcd::/64", "100.97.0.0/16", "100.96.0.5/16", "fd00:1234::/64"}
-	h.ManagementPorts = []PortProtocol{{Protocol: "TCP", Port: 3389}, {Protocol: "udp", Port: 51820}, {Protocol: "tcp", Port: 22}}
+	h.OverlayCIDRs = []string{"fd00:abcd::/64", "100.97.0.0/16", "100.96.0.5/16", "fd00:1234::/64", "100.96.1.2/16", "fd00:1234::42/64"}
+	h.ManagementPorts = []PortProtocol{{Protocol: "TCP", Port: 3389, Path: PathInput}, {Protocol: "udp", Port: 51820, Path: PathInput}, {Protocol: "tcp", Port: 22, Path: PathInput}}
 	want := `table inet mrsn_guard {
   set overlay4 { type ipv4_addr; flags interval; elements = { 100.96.0.0/16, 100.97.0.0/16 } }
   set overlay6 { type ipv6_addr; flags interval; elements = { fd00:1234::/64, fd00:abcd::/64 } }
@@ -86,14 +86,14 @@ func TestLinuxRulesetBuildsSetsPerFamilyAndProtocol(t *testing.T) {
 	if len(p.OverlayCIDRs.IPv4) != 2 || p.OverlayCIDRs.IPv4[0] != "100.96.0.0/16" || p.OverlayCIDRs.IPv6[1] != "fd00:abcd::/64" {
 		t.Fatalf("overlay CIDRs not masked, sorted and deduplicated: %+v", p.OverlayCIDRs)
 	}
-	if len(p.ManagementPorts) != 3 || p.ManagementPorts[0] != (PortProtocol{Protocol: "tcp", Port: 22}) {
+	if len(p.ManagementPorts) != 3 || p.ManagementPorts[0] != (PortProtocol{Protocol: "tcp", Port: 22, Path: PathInput}) {
 		t.Fatalf("management ports not normalized: %+v", p.ManagementPorts)
 	}
 }
 
 func TestLinuxRulesetOmitsProtocolsWithoutPorts(t *testing.T) {
 	h := host()
-	h.ManagementPorts = []PortProtocol{{Protocol: "udp", Port: 51820}}
+	h.ManagementPorts = []PortProtocol{{Protocol: "udp", Port: 51820, Path: PathInput}}
 	p := mustPlan(t, h)
 	for _, absent := range []string{"mgmt_tcp", " tcp dport "} {
 		if strings.Contains(p.Linux.Ruleset, absent) {
@@ -208,7 +208,7 @@ func TestLinuxPlanStepsAreLoadTableAndDeleteTable(t *testing.T) {
 
 func TestPlanWarnsAboutWhatItsModelDoesNotGuarantee(t *testing.T) {
 	p := mustPlan(t, host())
-	for _, phrase := range []string{"forward", "Docker", "syntax-checked", "still decides", "connection tracking", "not been executed on nftables"} {
+	for _, phrase := range []string{"forward", "Docker", "Revalidate", "still decides", "connection tracking", "not been executed on nftables"} {
 		if !warningsContain(p.Warnings, phrase) {
 			t.Errorf("Linux plan lacks a warning about %q: %q", phrase, p.Warnings)
 		}
@@ -219,7 +219,7 @@ func TestPlanWarnsAboutWhatItsModelDoesNotGuarantee(t *testing.T) {
 			t.Errorf("Windows plan lacks a warning about %q: %q", phrase, w.Warnings)
 		}
 	}
-	for _, phrase := range []string{"forward", "Docker", "syntax-checked", "nftables"} {
+	for _, phrase := range []string{"Docker", "nftables"} {
 		if warningsContain(w.Warnings, phrase) {
 			t.Errorf("Windows plan carries the Linux warning %q", phrase)
 		}
