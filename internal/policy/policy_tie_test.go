@@ -77,13 +77,16 @@ func TestAHandBuiltInventoryCannotNameASetWildcard(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), `destination set ID "*" is reserved`) {
 		t.Errorf("want the reserved set ID refused, got %v", err)
 	}
-	// A gateway that lists the reserved name is refused as well, and so is a rule that matches by it.
+	// A gateway that lists the reserved name is refused, because no set of that name exists.
 	inv.DestinationSets = map[string]DestinationSet{"corp": setInventory().DestinationSets["corp"]}
-	if _, err := CompileWithInventory(Policy{Version: 1, Default: Action{Kind: "deny"}}, inv); err == nil || !strings.Contains(err.Error(), `destination set "*"`) {
+	if _, err := CompileWithInventory(Policy{Version: 1, Default: Action{Kind: "deny"}}, inv); err == nil || !strings.Contains(err.Error(), `has gateway "hk-egress-01" accept the unknown destination set "*"`) {
 		t.Errorf("a gateway that accepts the reserved name: want an error, got %v", err)
 	}
+	// With the gateway consistent again, a rule that matches by the reserved name is refused for
+	// the rule. The check above must not be what makes this pass.
+	inv.GatewayDestinationSets["hk-egress-01"] = []string{"corp"}
 	r := Rule{ID: "r", Effect: "deny", Scope: Scope{Kind: "global"}, Match: Matcher{Kind: "set", Value: "*"}}
-	if _, err := CompileWithInventory(Policy{Version: 1, Default: Action{Kind: "deny"}, Rules: []Rule{r}}, inv); err == nil || !strings.Contains(err.Error(), `destination set "*"`) {
-		t.Errorf("a rule that matches by the reserved name: want an error, got %v", err)
+	if _, err := CompileWithInventory(Policy{Version: 1, Default: Action{Kind: "deny"}, Rules: []Rule{r}}, inv); err == nil || !strings.Contains(err.Error(), `rule r: destination set "*" is not in the inventory`) {
+		t.Errorf("a rule that matches by the reserved name: want an error for the rule, got %v", err)
 	}
 }

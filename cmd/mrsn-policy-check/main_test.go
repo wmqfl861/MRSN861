@@ -434,45 +434,38 @@ func TestAnEmptyPathFlagIsAnError(t *testing.T) {
 
 // A document that is JSON null is not an empty document: it decodes into a struct without an
 // error and leaves it zero. A context written as null, by an upstream lookup that found no
-// device, would have been evaluated as a context of no scope, in the strict mode too. An array, a
-// string or a number never decoded into these structs; they are in the test to show that every
-// input document has to be an object.
+// device, would have been evaluated as a context of no scope, in the strict mode too. Every input
+// document of the commands has to be an object, and anything else gets the same error whatever it
+// is: null, an empty file, an array, a string or a number.
 func TestADocumentThatIsNotAnObjectIsAnError(t *testing.T) {
 	destination := filepath.Join(examples, "destination.json")
-	// wants is the error of a document that is not an object: the object error for null, and
-	// any parse error for the documents the decoder refused before this check existed.
-	wants := func(doc, path string) func(string) bool {
-		if strings.TrimSpace(doc) == "null" {
-			return func(stderr string) bool {
-				return strings.Contains(stderr, "parse "+path+": the document must be a JSON object")
-			}
-		}
-		return func(stderr string) bool { return strings.HasPrefix(stderr, "parse "+path+": ") }
-	}
-	for _, doc := range []string{"null", " null\n", "[]", `"hk-server-02"`, "123"} {
+	for _, doc := range []string{"null", " null\n", "", " \t\r\n", "[]", `"hk-server-02"`, "123"} {
+		want := func(path string) string { return "parse " + path + ": the document must be a JSON object\n" }
 		// A context, in the permissive and in the strict mode.
 		context := writeFile(t, "context.json", doc)
 		for _, strict := range []bool{false, true} {
 			args := []string{"eval"}
 			policyPath := policyWithoutSet(t)
+			stderrWant := want(context) + noticeLine + "\n" // the permissive mode prints its notice
 			if strict {
 				args = append(args, inventoryFlags...)
 				policyPath = filepath.Join(examples, "policy.json")
+				stderrWant = want(context)
 			}
 			code, stdout, stderr := cli(t, append(append(args, policyPath, context), destination)...)
-			if code != 2 || stdout != "" || !wants(doc, context)(stderr) {
-				t.Errorf("context %q, strict %v: want exit 2 and a parse error, got exit %d, stdout %q, stderr %q", doc, strict, code, stdout, stderr)
+			if code != 2 || stdout != "" || stderr != stderrWant {
+				t.Errorf("context %q, strict %v: want exit 2 and stderr %q, got exit %d, stdout %q, stderr %q", doc, strict, stderrWant, code, stdout, stderr)
 			}
 		}
-		// A policy, and a destination.
+		// A policy, and a destination. A policy that cannot be read fails before anything is
+		// compiled, so the permissive mode prints no notice for it.
 		policyPath := writeFile(t, "policy.json", doc)
-		if code, stdout, stderr := cli(t, "validate", policyPath); code != 2 || stdout != "" || !wants(doc, policyPath)(stderr) {
-			t.Errorf("policy %q: want exit 2 and a parse error, got exit %d, stdout %q, stderr %q", doc, code, stdout, stderr)
+		if code, stdout, stderr := cli(t, "validate", policyPath); code != 2 || stdout != "" || stderr != want(policyPath) {
+			t.Errorf("policy %q: want exit 2 and the object error, got exit %d, stdout %q, stderr %q", doc, code, stdout, stderr)
 		}
 		destinationPath := writeFile(t, "destination.json", doc)
-		code, stdout, stderr := cli(t, append(append([]string{"eval"}, inventoryFlags...), filepath.Join(examples, "policy.json"), filepath.Join(examples, "context.json"), destinationPath)...)
-		if code != 2 || stdout != "" || !wants(doc, destinationPath)(stderr) {
-			t.Errorf("destination %q: want exit 2 and a parse error, got exit %d, stdout %q, stderr %q", doc, code, stdout, stderr)
+		if code, stdout, stderr := cli(t, append(append([]string{"eval"}, inventoryFlags...), filepath.Join(examples, "policy.json"), filepath.Join(examples, "context.json"), destinationPath)...); code != 2 || stdout != "" || stderr != want(destinationPath) {
+			t.Errorf("destination %q: want exit 2 and the object error, got exit %d, stdout %q, stderr %q", doc, code, stdout, stderr)
 		}
 	}
 	// The empty object stays what it was: a context of no scope.
