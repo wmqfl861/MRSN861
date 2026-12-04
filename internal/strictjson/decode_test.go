@@ -70,3 +70,20 @@ func TestDecodeRejectsTrailingValueWithoutDecodingIt(t *testing.T) {
 		t.Fatalf("surrounding whitespace was refused: name=%q, err=%v", dst.Name, err)
 	}
 }
+
+// JSON allows exactly four whitespace characters. Other Unicode spaces and
+// control characters after a value are invalid, so a response carrying them
+// must not be accepted as if it ended cleanly.
+func TestDecodeRejectsNonJSONWhitespaceAfterValue(t *testing.T) {
+	type decoder func([]byte, any) error
+	for name, decode := range map[string]decoder{"Decode": Decode, "DecodeExtensible": DecodeExtensible} {
+		for _, tail := range []string{"\v", "\f", "\u0085", "\u00a0", "\u2028", "\x00"} {
+			var dst struct {
+				Name string `json:"name"`
+			}
+			if err := decode([]byte(`{"name":"sample"}`+tail), &dst); err == nil {
+				t.Errorf("%s accepted trailing byte %q", name, tail)
+			}
+		}
+	}
+}

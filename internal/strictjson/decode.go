@@ -39,9 +39,12 @@ func decode(data []byte, dst any, allowUnknown bool) error {
 	}
 	// Reject a second value from the bytes that remain. Decoding it into a
 	// generic value would allocate for every container in an untrusted tail.
-	rest := data[dec.InputOffset():]
-	if len(bytes.TrimSpace(rest)) != 0 {
-		return fmt.Errorf("expected exactly one JSON value")
+	// Only JSON's own whitespace may follow; Unicode space separators and other
+	// control characters make the document invalid.
+	for _, b := range data[dec.InputOffset():] {
+		if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+			return fmt.Errorf("expected exactly one JSON value")
+		}
 	}
 	return nil
 }
