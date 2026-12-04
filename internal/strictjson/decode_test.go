@@ -6,7 +6,7 @@ func TestDecodeExtensibleAcceptsUnknownFields(t *testing.T) {
 	var dst struct {
 		Name string `json:"name"`
 	}
-	data := []byte(`{"name":"sample","metadata":[{"label":"example"}]}`)
+	data := []byte(`{"name":"sample","metadata":[{"label":"example","limit":1e400}]}`)
 	if err := DecodeExtensible(data, &dst); err != nil || dst.Name != "sample" {
 		t.Fatalf("DecodeExtensible: name=%q, error=%v", dst.Name, err)
 	}

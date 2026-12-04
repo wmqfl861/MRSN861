@@ -21,7 +21,9 @@ func DecodeExtensible(data []byte, dst any) error {
 }
 
 func decode(data []byte, dst any, allowUnknown bool) error {
-	if err := rejectDuplicateKeys(json.NewDecoder(bytes.NewReader(data)), "$"); err != nil {
+	scan := json.NewDecoder(bytes.NewReader(data))
+	scan.UseNumber() // The key scan must not impose a float64 limit on unrelated values.
+	if err := rejectDuplicateKeys(scan, "$"); err != nil {
 		return err
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
