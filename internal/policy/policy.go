@@ -71,6 +71,10 @@ type Inventory struct {
 	// without it a context could claim any region or group for a device, and a conflict between
 	// two groups of one device would stay unnoticed until evaluation.
 	Memberships map[string]Membership
+
+	// DestinationSets maps the ID of every destination set to its matchers and to the owner's
+	// confirmation of its destinations. A rule matches a set by its ID.
+	DestinationSets map[string]DestinationSet
 }
 
 // Membership is where a device is: its region code and the groups it belongs to.
@@ -94,6 +98,11 @@ func (inv *Inventory) Clone() *Inventory {
 		m.Groups = slices.Clone(m.Groups)
 		out.Memberships[id] = m
 	}
+	out.DestinationSets = make(map[string]DestinationSet, len(inv.DestinationSets))
+	for id, set := range inv.DestinationSets {
+		set.Matchers = slices.Clone(set.Matchers)
+		out.DestinationSets[id] = set
+	}
 	return &out
 }
 
@@ -110,12 +119,14 @@ type Compiled struct {
 
 // Compile is the permissive form: scope IDs are not checked, so a rule that names a region, group
 // or device that does not exist compiles and can never match. CompileWithInventory rejects it.
+// A destination set is defined by the inventory, so a rule that matches by set does not compile
+// here.
 func Compile(p Policy) (*Compiled, error) {
 	return compile(p, nil)
 }
 
 // CompileWithInventory compiles strictly: every scope ID of every rule must be known to inv,
-// and the approved egress gateways are those of inv.
+// and the approved egress gateways are those of inv. The destination sets are those of inv.
 func CompileWithInventory(p Policy, inv *Inventory) (*Compiled, error) {
 	if inv == nil {
 		return nil, fmt.Errorf("inventory is required")
@@ -184,21 +195,38 @@ func compile(p Policy, inv *Inventory) (*Compiled, error) {
 				return nil, fmt.Errorf("rule %s: %w", r.ID, err)
 			}
 			// ROUTING-AND-EGRESS.md §10: the owner confirms a destination before egress is enabled to it.
-			if r.Action.Kind == "egress" && strings.TrimSpace(r.ComplianceRef) == "" {
+			// A rule that matches by destination set refers to that confirmation through the set.
+			if r.Action.Kind == "egress" && r.Match.Kind != "set" && strings.TrimSpace(r.ComplianceRef) == "" {
 				return nil, fmt.Errorf("rule %s: an egress rule needs compliance_ref, the owner's confirmation of the destination", r.ID)
 			}
 		}
-		spec, prefix, err := compileMatcher(&r.Match)
-		if err != nil {
-			return nil, fmt.Errorf("rule %s: %w", r.ID, err)
-		}
-		if r.Match.Protocol != "" {
-			r.Match.Protocol = strings.ToLower(r.Match.Protocol)
-			if r.Match.Protocol != "tcp" && r.Match.Protocol != "udp" {
-				return nil, fmt.Errorf("rule %s: protocol must be tcp or udp", r.ID)
+		// A rule that matches by destination set becomes one compiled rule per matcher of the
+		// set. Each takes the specificity of its matcher and the predicates of the rule.
+		members := []Matcher{r.Match}
+		if r.Match.Kind == "set" {
+			set, err := destinationSet(r.Match.Value, inv)
+			if err != nil {
+				return nil, fmt.Errorf("rule %s: %w", r.ID, err)
 			}
+			members = set.Matchers
 		}
-		out.rules = append(out.rules, compiledRule{Rule: r, rank: rank, specificity: spec, prefix: prefix})
+		for _, member := range members {
+			m := member
+			m.Protocol, m.Port = r.Match.Protocol, r.Match.Port
+			spec, prefix, err := compileMatcher(&m)
+			if err != nil {
+				return nil, fmt.Errorf("rule %s: %w", r.ID, err)
+			}
+			if m.Protocol != "" {
+				m.Protocol = strings.ToLower(m.Protocol)
+				if m.Protocol != "tcp" && m.Protocol != "udp" {
+					return nil, fmt.Errorf("rule %s: protocol must be tcp or udp", r.ID)
+				}
+			}
+			rule := r
+			rule.Match = m
+			out.rules = append(out.rules, compiledRule{Rule: rule, rank: rank, specificity: spec, prefix: prefix})
+		}
 		if r.Match.Protocol != "" || r.Match.Port != 0 {
 			out.usesL4 = true
 		}
@@ -483,7 +511,7 @@ func (inv *Inventory) validate() error {
 			return fmt.Errorf("inventory has a membership for the unknown device %q", id)
 		}
 	}
-	return nil
+	return inv.validateDestinationSets()
 }
 
 // knows reports whether a scope names an entry of the inventory, judged as scopeMatches judges it.
