@@ -397,6 +397,11 @@ func createEnrollmentIndex(ctx context.Context, conn *sql.Conn) error {
 func migrateEnrollmentRows(ctx context.Context, conn *sql.Conn, withKey bool, archiveTable string) error {
 	// A rebuild drops dependent indexes/triggers; even an injected DB with foreign
 	// keys enabled could otherwise cascade deletes into unrelated tables.
+	// TEMP triggers live in the connection's own schema and are dropped with the
+	// table too, so they must be refused before anything is rebuilt.
+	if err := rejectEnrollmentTriggers(ctx, conn, enrollmentTable); err != nil {
+		return err
+	}
 	var unexpected int
 	if err := conn.QueryRowContext(ctx, `SELECT count(*) FROM main.sqlite_schema
 		WHERE tbl_name = ? AND type IN ('index','trigger') AND sql IS NOT NULL

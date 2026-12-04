@@ -946,6 +946,30 @@ func TestSQLiteStoreInitRefusesVersionTableWithTrigger(t *testing.T) {
 	}
 }
 
+func TestSQLiteStoreInitRefusesTemporaryTriggerOnRequests(t *testing.T) {
+	db := openSQLite(t, sqlitePath(t))
+	db.SetMaxOpenConns(1) // TEMP objects belong to one connection
+	version1SQLiteFixture(t, db, createTableSQL)
+	r := developmentEnrollmentRequest("original", StatusApproved)
+	original := seedDevelopmentSQLite(t, db, r, "", nil)
+	execSQLiteFixture(t, db, `CREATE TEMP TRIGGER temp_request_audit AFTER UPDATE ON mrsn_enrollment_requests BEGIN SELECT 1; END`)
+	store, err := NewSQLiteStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Init(); err == nil {
+		t.Fatal("migration silently dropped a temporary trigger on the request table")
+	}
+	var version int
+	if err := db.QueryRow(`SELECT version FROM mrsn_enrollment_schema_version`).Scan(&version); err != nil || version != 1 {
+		t.Fatalf("failed migration advanced the version: %d, %v", version, err)
+	}
+	var payload string
+	if err := db.QueryRow(`SELECT payload_json FROM mrsn_enrollment_requests WHERE id = ?`, r.ID).Scan(&payload); err != nil || payload != original {
+		t.Fatalf("failed migration changed the original payload: %v", err)
+	}
+}
+
 func TestSQLiteStoreInitRejectsUnknownVersion(t *testing.T) {
 	store, db := newSQLiteStore(t)
 	if err := store.Create(testRequest("r1", StatusPending)); err != nil {
