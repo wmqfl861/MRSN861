@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/wmqfl861/MRSN861/internal/policy"
 )
 
 var testNow = time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
@@ -16,14 +18,26 @@ func candidate(id string, latency float64) Candidate {
 	return Candidate{ID: id, Approved: true, Enabled: true, Healthy: true, Reachable: true, LatencyMS: latency, LossPercent: 0.1, LoadPercent: 20, MeasuredAt: testNow, AllowedDestinations: []string{"ai-services"}}
 }
 
-// gatewayRequest is the shortest valid request for FIXED, AUTOMATIC and POLICY; a test changes what it tests.
+// gatewayRequest supplies explicit test grants for every fixture candidate; tests can narrow them.
 func gatewayRequest(mode Mode, candidates ...Candidate) Request {
-	return Request{Mode: mode, SourceDevice: "dev-01", Candidates: candidates, Destination: "ai-services", FailureMode: FailClosed, Now: testNow}
+	gateways := make(map[string]bool, len(candidates))
+	for _, c := range candidates {
+		gateways[c.ID] = true
+	}
+	return Request{
+		Mode:                  mode,
+		SourceDevice:          "dev-01",
+		Candidates:            candidates,
+		GatewayAuthorizations: map[string]map[string]bool{"dev-01": gateways},
+		Destination:           "ai-services",
+		FailureMode:           FailClosed,
+		Now:                   testNow,
+	}
 }
 func TestAutomaticSelectsLowestLatencyAuthorizedCandidate(t *testing.T) {
 	a := candidate("hk", 35)
 	b := candidate("us", 160)
-	c := candidate("my", 75)
+	c := candidate("my", 5)
 	c.Approved = false
 	got, err := Select(gatewayRequest(ModeAutomatic, b, a, c))
 	if err != nil || got.GatewayID != "hk" {
@@ -41,6 +55,55 @@ func TestFixedUsesPrimaryThenConfiguredBackup(t *testing.T) {
 		t.Fatalf("%+v %v", got, err)
 	}
 }
+func TestGatewayAuthorizationDefaultsToDeny(t *testing.T) {
+	for _, mode := range []Mode{ModeFixed, ModeAutomatic, ModePolicy} {
+		req := Request{
+			Mode:           mode,
+			SourceDevice:   "dev-01",
+			PrimaryGateway: "hk",
+			Candidates:     []Candidate{candidate("hk", 20)},
+			Destination:    "ai-services",
+			Now:            testNow,
+		}
+		if got, err := Select(req); !errors.Is(err, ErrNoEligibleGateway) || got.Path != "" || got.GatewayID != "" {
+			t.Errorf("%s: want no route without an explicit grant, got %+v, %v", mode, got, err)
+		}
+	}
+}
+
+func TestGatewayAuthorizationRequiresExactSourceAndGateway(t *testing.T) {
+	req := gatewayRequest(ModeAutomatic, candidate("hk", 20))
+	req.GatewayAuthorizations = map[string]map[string]bool{
+		"dev-01":           {"hk": true},
+		"dev-02":           {"other-gateway": true},
+		"gateway-aliases":  {"HK": true, "hk ": true},
+		"wildcard-gateway": {"*": true},
+		"denied":           {"hk": false},
+		"*":                {"hk": true},
+	}
+	if got, err := Select(req); err != nil || got.Path != "EGRESS" || got.GatewayID != "hk" {
+		t.Fatalf("want egress via hk for dev-01, got %+v, %v", got, err)
+	}
+	for _, source := range []string{"dev-02", "DEV-01", "dev-01 ", "gateway-aliases", "wildcard-gateway", "denied"} {
+		req.SourceDevice = source
+		if got, err := Select(req); !errors.Is(err, ErrNoEligibleGateway) || got.Path != "" || got.GatewayID != "" {
+			t.Errorf("source %q has no grant for hk: got %+v, %v", source, got, err)
+		}
+	}
+}
+
+func TestGatewayAuthorizationRevocationOverridesDwell(t *testing.T) {
+	for _, mode := range []Mode{ModeFixed, ModeAutomatic, ModePolicy} {
+		req := gatewayRequest(mode, candidate("hk", 10), candidate("my", 200))
+		req.PrimaryGateway, req.BackupGateways = "hk", []string{"my"}
+		req.CurrentGateway, req.CurrentSince = "hk", testNow.Add(-time.Second)
+		delete(req.GatewayAuthorizations[req.SourceDevice], "hk")
+		if got, err := Select(req); err != nil || got.Path != "EGRESS" || got.GatewayID != "my" {
+			t.Errorf("%s: want an immediate switch to the authorized gateway, got %+v, %v", mode, got, err)
+		}
+	}
+}
+
 func TestNoEligibleGatewayFailsClosed(t *testing.T) {
 	req := gatewayRequest(ModeAutomatic, candidate("hk", 30))
 	req.Destination = "other-service"
@@ -60,25 +123,105 @@ func TestFailOpenRequiresExplicitPermission(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
-func TestIPv6RequiresExplicitModeAndGatewaySupport(t *testing.T) {
-	c := candidate("hk", 30)
-	req := gatewayRequest(ModeAutomatic, c)
-	req.IsIPv6, req.IPv6Mode = true, IPv6Tunnel
-	if _, err := Select(req); !errors.Is(err, ErrNoEligibleGateway) {
-		t.Fatalf("got %v", err)
-	}
-	c.SupportsIPv6 = true
-	req.Candidates = []Candidate{c}
-	got, err := Select(req)
-	if err != nil || got.GatewayID != "hk" {
-		t.Fatalf("%+v %v", got, err)
+func TestIPv6DirectRequiresExplicitModeAndPermission(t *testing.T) {
+	for _, mode := range []Mode{ModeDirect, ModeFixed, ModeAutomatic, ModePolicy} {
+		t.Run(string(mode), func(t *testing.T) {
+			for _, tc := range []struct {
+				name          string
+				ipv6Mode      IPv6Mode
+				directAllowed bool
+				wantErr       error
+			}{
+				{"unset", "", true, ErrInvalidRequest},
+				{"unknown", "UNRECOGNIZED", true, ErrInvalidRequest},
+				{"block", IPv6Block, true, ErrIPv6Blocked},
+				{"direct without permission", IPv6Direct, false, ErrIPv6Blocked},
+				{"direct with permission", IPv6Direct, true, nil},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					req := gatewayRequest(mode)
+					if mode == ModeDirect {
+						req = Request{Mode: ModeDirect} // DIRECT needs no gateway fields.
+					}
+					req.IsIPv6, req.IPv6Mode, req.FailureMode, req.DirectAllowed = true, tc.ipv6Mode, FailOpen, tc.directAllowed
+					got, err := Select(req)
+					if tc.wantErr != nil {
+						if !errors.Is(err, tc.wantErr) || got.Path != "" || got.GatewayID != "" {
+							t.Fatalf("want no route and %v: got %+v, %v", tc.wantErr, got, err)
+						}
+					} else if err != nil || got.Path != "DIRECT" || got.GatewayID != "" {
+						t.Fatalf("want direct without a gateway: got %+v, %v", got, err)
+					}
+				})
+			}
+		})
 	}
 }
-func TestIPv6BlockCannotFailOpen(t *testing.T) {
+
+func TestIPv6TunnelCannotUseDirectMode(t *testing.T) {
+	req := Request{Mode: ModeDirect, IsIPv6: true, IPv6Mode: IPv6Tunnel, FailureMode: FailOpen, DirectAllowed: true}
+	if got, err := Select(req); !errors.Is(err, ErrIPv6Blocked) || got.Path != "" || got.GatewayID != "" {
+		t.Fatalf("want TUNNEL blocked in direct-only mode: got %+v, %v", got, err)
+	}
+}
+
+func TestIPv6TunnelRequiresEligibleGatewayDespiteFailOpen(t *testing.T) {
+	for _, mode := range []Mode{ModeFixed, ModeAutomatic, ModePolicy} {
+		t.Run(string(mode), func(t *testing.T) {
+			req := gatewayRequest(mode, candidate("hk", 30))
+			req.PrimaryGateway = "hk"
+			req.IsIPv6, req.IPv6Mode, req.FailureMode, req.DirectAllowed = true, IPv6Tunnel, FailOpen, true
+			if got, err := Select(req); !errors.Is(err, ErrNoEligibleGateway) || got.Path != "" || got.GatewayID != "" {
+				t.Fatalf("want no route with an IPv4-only gateway: got %+v, %v", got, err)
+			}
+			req.Candidates[0].SupportsIPv6 = true
+			if got, err := Select(req); err != nil || got.Path != "EGRESS" || got.GatewayID != "hk" {
+				t.Fatalf("want egress via the IPv6-capable gateway: got %+v, %v", got, err)
+			}
+			req.GatewayAuthorizations = nil
+			if got, err := Select(req); !errors.Is(err, ErrNoEligibleGateway) || got.Path != "" || got.GatewayID != "" {
+				t.Fatalf("want no route without a source-to-gateway grant: got %+v, %v", got, err)
+			}
+		})
+	}
 	req := gatewayRequest(ModeAutomatic)
-	req.IsIPv6, req.IPv6Mode, req.FailureMode, req.DirectAllowed = true, IPv6Block, FailOpen, true
-	if _, err := Select(req); !errors.Is(err, ErrIPv6Blocked) {
-		t.Fatalf("got %v", err)
+	req.IsIPv6, req.IPv6Mode, req.FailureMode, req.DirectAllowed = true, IPv6Tunnel, FailOpen, true
+	if got, err := Select(req); !errors.Is(err, ErrNoEligibleGateway) || got.Path != "" || got.GatewayID != "" {
+		t.Fatalf("want no route with an empty gateway list: got %+v, %v", got, err)
+	}
+}
+
+func TestIPv6TunnelFromEvaluatedPolicyDoesNotFallBackToDirect(t *testing.T) {
+	compiled, err := policy.Compile(policy.Policy{
+		Version:          1,
+		Default:          policy.Action{Kind: "deny"},
+		ApprovedGateways: []string{"gateway-1"},
+		Rules: []policy.Rule{{
+			ID:            "documentation-prefix",
+			Effect:        "allow",
+			Scope:         policy.Scope{Kind: "global"},
+			Match:         policy.Matcher{Kind: "cidr", Value: "2001:db8::/32"},
+			Action:        policy.Action{Kind: "egress", Gateway: "gateway-1", FailureMode: "FAIL_OPEN", IPv6Mode: "TUNNEL"},
+			ComplianceRef: "test-approval",
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	evaluated, err := compiled.Evaluate(policy.Context{DeviceID: "dev-01"}, policy.Destination{IP: "2001:db8::1"})
+	if err != nil || evaluated.Action.Kind != "egress" || evaluated.Action.IPv6Mode != "TUNNEL" || evaluated.Action.FailureMode != "FAIL_OPEN" {
+		t.Fatalf("want an egress action with FAIL_OPEN and TUNNEL: got %+v, %v", evaluated, err)
+	}
+	req := gatewayRequest(ModeFixed, candidate("gateway-1", 30))
+	req.PrimaryGateway = evaluated.Action.Gateway
+	req.IsIPv6, req.DirectAllowed = true, true
+	req.IPv6Mode, req.FailureMode = IPv6Mode(evaluated.Action.IPv6Mode), FailureMode(evaluated.Action.FailureMode)
+	if got, err := Select(req); !errors.Is(err, ErrNoEligibleGateway) || got.Path != "" || got.GatewayID != "" {
+		t.Fatalf("want policy tunnel failure without a direct route: got %+v, %v", got, err)
+	}
+	req.Candidates[0].SupportsIPv6 = true
+	if got, err := Select(req); err != nil || got.Path != "EGRESS" || got.GatewayID != "gateway-1" {
+		t.Fatalf("want policy tunnel via the IPv6-capable gateway: got %+v, %v", got, err)
 	}
 }
 func TestAutomaticTieBreakIsDeterministic(t *testing.T) {
@@ -122,18 +265,23 @@ func TestCandidateNeedsCurrentMeasurement(t *testing.T) {
 		measured time.Time
 		eligible bool
 	}{
+		{"measured now", testNow, true},
 		{"at the maximum age", testNow.Add(-DefaultMaxMeasurementAge), true},
 		{"past the maximum age", testNow.Add(-DefaultMaxMeasurementAge - time.Nanosecond), false},
 		{"two minutes ago", testNow.Add(-2 * time.Minute), false},
-		// A prober whose clock runs ahead must not fail egress closed.
-		{"after now", testNow.Add(time.Hour), true},
+		{"one nanosecond in the future", testNow.Add(time.Nanosecond), false},
+		{"one hour in the future", testNow.Add(time.Hour), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			only := candidate("hk", 20)
 			only.MeasuredAt = tc.measured
-			_, err := Select(gatewayRequest(ModeAutomatic, only))
-			if eligible := !errors.Is(err, ErrNoEligibleGateway); eligible != tc.eligible {
-				t.Fatalf("eligible=%v, want %v (%v)", eligible, tc.eligible, err)
+			got, err := Select(gatewayRequest(ModeAutomatic, only))
+			if tc.eligible {
+				if err != nil || got.Path != "EGRESS" || got.GatewayID != "hk" {
+					t.Fatalf("want egress via hk, got %+v, %v", got, err)
+				}
+			} else if !errors.Is(err, ErrNoEligibleGateway) || got.Path != "" || got.GatewayID != "" {
+				t.Fatalf("want no route with an invalid measurement time, got %+v, %v", got, err)
 			}
 		})
 	}
@@ -179,8 +327,11 @@ func TestAutomaticDoesNotFlapOnLatencyNoise(t *testing.T) {
 		req := gatewayRequest(ModeAutomatic, a, b)
 		req.Now, req.CurrentGateway, req.CurrentSince = now, current, since
 		got, err := Select(req)
-		if err != nil {
-			t.Fatal(err)
+		if err != nil || got.Path != "EGRESS" || got.GatewayID == "" {
+			t.Fatalf("evaluation %d: want egress via a gateway, got %+v, %v", i, got, err)
+		}
+		if i == 0 && got.GatewayID != "hk" {
+			t.Fatalf("want initial gateway hk, got %+v", got)
 		}
 		if current != "" && got.GatewayID != current {
 			switches++
@@ -188,11 +339,11 @@ func TestAutomaticDoesNotFlapOnLatencyNoise(t *testing.T) {
 		if got.GatewayID != current {
 			current, since = got.GatewayID, now
 		}
-		// Outlive the dwell, so that hysteresis alone has to hold the gateway.
+		// Later evaluations outlive the dwell, so hysteresis alone has to hold the gateway.
 		now = now.Add(10 * time.Second)
 	}
-	if switches > 1 {
-		t.Fatalf("10 evaluations with 0.1 ms of noise -> %d gateway switches", switches)
+	if switches != 0 {
+		t.Fatalf("want zero gateway switches with 0.1 ms of noise, got %d after initial selection", switches)
 	}
 }
 func TestHysteresisRequiresAbsoluteAndRelativeGain(t *testing.T) {
@@ -274,6 +425,38 @@ func TestFixedModeMinimumDwellDelaysFailBack(t *testing.T) {
 		}
 	}
 }
+func TestFixedDwellCannotKeepGatewayOutsideCurrentConfiguration(t *testing.T) {
+	removed, primary, backup := candidate("removed", 1), candidate("primary", 100), candidate("backup", 200)
+	for _, tc := range []struct {
+		name        string
+		primaryUp   bool
+		backupUp    bool
+		wantGateway string
+	}{
+		{"primary eligible", true, true, "primary"},
+		{"only backup eligible", false, true, "backup"},
+		{"no configured gateway eligible", false, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, b := primary, backup
+			p.Healthy, b.Healthy = tc.primaryUp, tc.backupUp
+			req := gatewayRequest(ModeFixed, removed, p, b)
+			req.PrimaryGateway, req.BackupGateways = "primary", []string{"backup"}
+			req.CurrentGateway, req.CurrentSince = "removed", testNow.Add(-time.Second)
+			got, err := Select(req)
+			if tc.wantGateway == "" {
+				if !errors.Is(err, ErrNoEligibleGateway) || got.Path != "" || got.GatewayID != "" {
+					t.Fatalf("want no route, got %+v, %v", got, err)
+				}
+				return
+			}
+			if err != nil || got.Path != "EGRESS" || got.GatewayID != tc.wantGateway || !strings.HasPrefix(got.Reason, "current gateway removed is no longer eligible") {
+				t.Fatalf("want immediate egress via %s, got %+v, %v", tc.wantGateway, got, err)
+			}
+		})
+	}
+}
+
 func TestFixedModeIgnoresLatency(t *testing.T) {
 	req := gatewayRequest(ModeFixed, candidate("hk", 500), candidate("us", 10))
 	req.PrimaryGateway, req.BackupGateways = "hk", []string{"us"}
@@ -290,6 +473,7 @@ func TestIneligibleCurrentGatewayIsReplacedImmediately(t *testing.T) {
 		{"unreachable", func(c *Candidate) { c.Reachable = false }},
 		{"approval withdrawn", func(c *Candidate) { c.Approved = false }},
 		{"measurement went stale", func(c *Candidate) { c.MeasuredAt = testNow.Add(-2 * time.Minute) }},
+		{"measurement future-dated", func(c *Candidate) { c.MeasuredAt = testNow.Add(time.Hour) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, mode := range []Mode{ModeAutomatic, ModePolicy, ModeFixed} {

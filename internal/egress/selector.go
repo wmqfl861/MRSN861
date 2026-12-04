@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -73,6 +74,11 @@ type Request struct {
 	DirectAllowed  bool
 	MaxLatencyMS   float64
 	MaxLossPercent float64
+
+	// GatewayAuthorizations is a trusted authorization snapshot, keyed by exact source and then gateway ID.
+	// Only an explicit true entry authorizes a pair; a nil map, missing entry or false denies it.
+	GatewayAuthorizations map[string]map[string]bool
+
 	// Now is the caller's clock. CurrentGateway is the gateway in use and CurrentSince when it was selected; both are empty when there is none.
 	// The thresholds below default when zero.
 	Now                time.Time
@@ -117,32 +123,34 @@ func Select(req Request) (Decision, error) {
 	}
 	switch req.Mode {
 	case ModeDirect:
-		if !req.DirectAllowed {
-			return Decision{}, ErrNoEligibleGateway
+		if !req.IsIPv6 {
+			if !req.DirectAllowed {
+				return Decision{}, ErrNoEligibleGateway
+			}
+			return Decision{Path: "DIRECT", Reason: "direct mode explicitly selected"}, nil
 		}
-		return Decision{Path: "DIRECT", Reason: "direct mode explicitly selected"}, nil
 	case ModeFixed, ModeAutomatic, ModePolicy:
+		if strings.TrimSpace(req.Destination) == "" {
+			return Decision{}, fmt.Errorf("%w: destination tag is required", ErrInvalidRequest)
+		}
+		if strings.TrimSpace(req.Destination) == "*" {
+			return Decision{}, fmt.Errorf("%w: destination tag must not be *", ErrInvalidRequest)
+		}
+		if strings.TrimSpace(req.SourceDevice) == "" {
+			return Decision{}, fmt.Errorf("%w: source device is required", ErrInvalidRequest)
+		}
+		if req.Now.IsZero() {
+			return Decision{}, fmt.Errorf("%w: now is required", ErrInvalidRequest)
+		}
+		if (req.CurrentGateway == "") != req.CurrentSince.IsZero() {
+			return Decision{}, fmt.Errorf("%w: current gateway and its selection time must be given together", ErrInvalidRequest)
+		}
+		// A selection time after now would hold the current gateway until the clock caught up.
+		if req.CurrentSince.After(req.Now) {
+			return Decision{}, fmt.Errorf("%w: current gateway selection time is after now", ErrInvalidRequest)
+		}
 	default:
 		return Decision{}, fmt.Errorf("%w: unknown mode %q", ErrInvalidRequest, req.Mode)
-	}
-	if strings.TrimSpace(req.Destination) == "" {
-		return Decision{}, fmt.Errorf("%w: destination tag is required", ErrInvalidRequest)
-	}
-	if strings.TrimSpace(req.Destination) == "*" {
-		return Decision{}, fmt.Errorf("%w: destination tag must not be *", ErrInvalidRequest)
-	}
-	if strings.TrimSpace(req.SourceDevice) == "" {
-		return Decision{}, fmt.Errorf("%w: source device is required", ErrInvalidRequest)
-	}
-	if req.Now.IsZero() {
-		return Decision{}, fmt.Errorf("%w: now is required", ErrInvalidRequest)
-	}
-	if (req.CurrentGateway == "") != req.CurrentSince.IsZero() {
-		return Decision{}, fmt.Errorf("%w: current gateway and its selection time must be given together", ErrInvalidRequest)
-	}
-	// A selection time after now would hold the current gateway until the clock caught up.
-	if req.CurrentSince.After(req.Now) {
-		return Decision{}, fmt.Errorf("%w: current gateway selection time is after now", ErrInvalidRequest)
 	}
 	if req.IsIPv6 {
 		switch req.IPv6Mode {
@@ -154,6 +162,9 @@ func Select(req Request) (Decision, error) {
 			}
 			return Decision{Path: "DIRECT", Reason: "IPv6 direct explicitly selected"}, nil
 		case IPv6Tunnel:
+			if req.Mode == ModeDirect {
+				return Decision{}, ErrIPv6Blocked
+			}
 		default:
 			return Decision{}, fmt.Errorf("%w: IPv6 mode must be explicitly BLOCK, TUNNEL or DIRECT", ErrInvalidRequest)
 		}
@@ -168,13 +179,18 @@ func Select(req Request) (Decision, error) {
 			return Decision{}, err
 		}
 	}
+	authorizedGateways := req.GatewayAuthorizations[req.SourceDevice]
 	eligible := make([]Candidate, 0, len(req.Candidates))
 	for _, c := range req.Candidates {
+		// FIXED uses the same configured set for both selection and dwell.
+		if req.Mode == ModeFixed && !slices.Contains(order, c.ID) {
+			continue
+		}
 		if !c.Approved || !c.Enabled || !c.Healthy || !c.Reachable || strings.TrimSpace(c.ID) == "" {
 			continue
 		}
-		// A device never egresses through itself.
-		if c.ID == req.SourceDevice {
+		// A device may only egress through another gateway it is authorized to use.
+		if c.ID == req.SourceDevice || !authorizedGateways[c.ID] {
 			continue
 		}
 		// Telemetry is untrusted input. Invalid values are excluded, never ranked.
@@ -226,7 +242,8 @@ func Select(req Request) (Decision, error) {
 		}
 	}
 	if choice.GatewayID == "" {
-		if req.FailureMode == FailOpen && req.DirectAllowed {
+		// IPv6 reaches this point only in TUNNEL mode, which cannot fall back to DIRECT.
+		if !req.IsIPv6 && req.FailureMode == FailOpen && req.DirectAllowed {
 			return Decision{Path: "DIRECT", Reason: "fail-open explicitly permitted because no eligible egress remains", Considered: len(eligible)}, nil
 		}
 		return Decision{}, ErrNoEligibleGateway
@@ -254,9 +271,10 @@ func stabilize(req Request, eligible []Candidate, choice Decision) Decision {
 	return choice
 }
 
-// measuredRecently reports whether a measurement is recent enough to decide on. One dated after now still counts, so a prober whose clock runs ahead cannot fail egress closed.
+// measuredRecently accepts timestamps in [now - maxAge, now], with no future clock skew.
 func measuredRecently(measuredAt, now time.Time, maxAge time.Duration) bool {
-	return !measuredAt.IsZero() && now.Sub(measuredAt) <= maxAge
+	age := now.Sub(measuredAt)
+	return !measuredAt.IsZero() && age >= 0 && age <= maxAge
 }
 
 // worthSwitching reports whether the challenger's latency is lower than the current gateway's by both margins.
