@@ -9,7 +9,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/wmqfl861/MRSN861/internal/inventory"
 	"github.com/wmqfl861/MRSN861/internal/policy"
+	"github.com/wmqfl861/MRSN861/internal/regions"
 	"github.com/wmqfl861/MRSN861/internal/strictjson"
 )
 
@@ -330,10 +332,10 @@ func TestInventoryAndRegionFilesAreReadStrictly(t *testing.T) {
 			[]string{"--inventory", writeFile(t, "regions-in-inventory.json", `{"version":1,"regions":["HK"],"devices":["hk-server-02"]}`), "--regions", regionsFile},
 			`unknown field "regions"`},
 		"unsupported inventory version": {
-			[]string{"--inventory", writeFile(t, "version.json", `{"version":2,"devices":["hk-server-02"]}`), "--regions", regionsFile},
+			[]string{"--inventory", writeFile(t, "version.json", `{"version":2,"devices":[]}`), "--regions", regionsFile},
 			"unsupported inventory version 2"},
 		"duplicate key in the inventory": {
-			[]string{"--inventory", writeFile(t, "duplicate.json", `{"version":1,"devices":["a"],"devices":["b"]}`), "--regions", regionsFile},
+			[]string{"--inventory", writeFile(t, "duplicate.json", `{"version":1,"devices":[],"devices":[]}`), "--regions", regionsFile},
 			`duplicate key "devices" in $`},
 		"duplicate key in the region registry": {
 			[]string{"--inventory", filepath.Join(examples, "inventory.json"), "--regions", writeFile(t, "regions.json", `{"version":1,"regions":[],"regions":[]}`)},
@@ -351,4 +353,52 @@ func TestInventoryAndRegionFilesAreReadStrictly(t *testing.T) {
 			t.Errorf("%s: want exit 2 and stderr containing %q, got exit %d, stdout %q, stderr %q", name, tc.wantErr, code, stdout, stderr)
 		}
 	}
+}
+
+// The inventory is checked when it is read, before any policy is compiled: a device in a region
+// that does not exist would make every rule of its real region not apply to it.
+func TestValidateReportsAnInvalidInventory(t *testing.T) {
+	path := writeFile(t, "inventory.json", `{"version":1,"devices":[{"id":"hk-server-02","region":"HONG_KONG","roles":["PEER"]}]}`)
+	code, stdout, stderr := cli(t, "validate", "--inventory", path, "--regions", regionsFile, filepath.Join(examples, "policy.json"))
+	want := `invalid inventory ` + path + `: device "hk-server-02": region "HONG_KONG" is not in the region registry` + "\n"
+	if code != 2 || stdout != "" || stderr != want {
+		t.Fatalf("want exit 2 and stderr %q, got exit %d, stdout %q, stderr %q", want, code, stdout, stderr)
+	}
+}
+
+// The shipped inventory drives the strict commands in CI. It has to name every scope the shipped
+// policy uses and every gateway the policy routes through.
+func TestShippedInventoryCoversTheShippedPolicy(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join(examples, "inventory.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := inventory.Parse(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, err := regions.Load(mustRead(t, regionsFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv, err := inventory.New(f, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p policy.Policy
+	if err := strictjson.Decode(mustRead(t, filepath.Join(examples, "policy.json")), &p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := policy.CompileWithInventory(p, inv.PolicyInventory()); err != nil {
+		t.Fatalf("the shipped policy does not compile against the shipped inventory: %v", err)
+	}
+}
+
+func mustRead(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }

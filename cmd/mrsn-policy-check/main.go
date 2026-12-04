@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 
+	"github.com/wmqfl861/MRSN861/internal/inventory"
 	"github.com/wmqfl861/MRSN861/internal/policy"
 	"github.com/wmqfl861/MRSN861/internal/regions"
 	"github.com/wmqfl861/MRSN861/internal/strictjson"
@@ -20,16 +21,6 @@ Flags come before the files. --inventory requires --regions: region codes come f
 // noInventoryNotice is the one line the non-strict mode adds to stderr, so that a permissive
 // compile never passes for a checked one.
 const noInventoryNotice = "no inventory was supplied: unknown scope IDs are not checked; pass --inventory inventory.json --regions regions.json to check them"
-
-// inventoryFile is the inventory as this command reads it: the known groups and devices, and the
-// devices with an approved EGRESS role. Region codes are not part of it; the region registry is
-// their only source.
-type inventoryFile struct {
-	Version        int      `json:"version"`
-	Groups         []string `json:"groups"`
-	Devices        []string `json:"devices"`
-	EgressGateways []string `json:"egress_gateways"`
-}
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -52,7 +43,7 @@ func readJSON(path string, v any) error {
 }
 
 // loadInventory returns nil when no inventory was requested, which keeps the non-strict compile.
-func loadInventory(inventoryPath, regionsPath string) (*policy.Inventory, error) {
+func loadInventory(inventoryPath, regionsPath string) (*inventory.Inventory, error) {
 	if inventoryPath == "" {
 		if regionsPath != "" {
 			return nil, errors.New("--regions is only used together with --inventory")
@@ -64,12 +55,13 @@ func loadInventory(inventoryPath, regionsPath string) (*policy.Inventory, error)
 	if regionsPath == "" {
 		return nil, errors.New("--inventory requires --regions: without the region registry, region scopes would go unchecked")
 	}
-	var f inventoryFile
-	if err := readJSON(inventoryPath, &f); err != nil {
-		return nil, err
+	data, err := os.ReadFile(inventoryPath)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", inventoryPath, err)
 	}
-	if f.Version != 1 {
-		return nil, fmt.Errorf("unsupported inventory version %d in %s", f.Version, inventoryPath)
+	f, err := inventory.Parse(data)
+	if err != nil {
+		return nil, fmt.Errorf("parse %s: %w", inventoryPath, err)
 	}
 	b, err := os.ReadFile(regionsPath)
 	if err != nil {
@@ -79,9 +71,9 @@ func loadInventory(inventoryPath, regionsPath string) (*policy.Inventory, error)
 	if err != nil {
 		return nil, fmt.Errorf("parse %s: %w", regionsPath, err)
 	}
-	inv := &policy.Inventory{Groups: f.Groups, Devices: f.Devices, EgressGateways: f.EgressGateways}
-	for _, r := range registry.List() {
-		inv.Regions = append(inv.Regions, r.Code)
+	inv, err := inventory.New(f, registry)
+	if err != nil {
+		return nil, fmt.Errorf("invalid inventory %s: %w", inventoryPath, err)
 	}
 	return inv, nil
 }
@@ -94,7 +86,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprintln(stderr, usage) }
-	inventoryPath := fs.String("inventory", "", "inventory file: known groups and devices, and devices with an approved EGRESS role")
+	inventoryPath := fs.String("inventory", "", "fleet inventory file: every device with its region, groups and roles")
 	regionsPath := fs.String("regions", "", "region registry file; required together with -inventory")
 	if err := fs.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -129,7 +121,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	compiled, err := policy.Compile(p)
 	if inv != nil {
-		compiled, err = policy.CompileWithInventory(p, inv)
+		compiled, err = policy.CompileWithInventory(p, inv.PolicyInventory())
 	} else {
 		// Printed when the command ends: once, after the result or the error, never on stdout.
 		defer fmt.Fprintln(stderr, noInventoryNotice)
@@ -148,7 +140,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		// An unknown device, region or group would fall back to the broader scopes and still get a decision.
 		if inv != nil {
-			if err := inv.CheckContext(c); err != nil {
+			if err := inv.PolicyInventory().CheckContext(c); err != nil {
 				return fail(stderr, "invalid context: %v", err)
 			}
 		}

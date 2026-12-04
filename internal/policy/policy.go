@@ -3,6 +3,7 @@ package policy
 import (
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 )
 
@@ -65,6 +66,20 @@ type Inventory struct {
 	Devices        []string
 	EgressGateways []string
 }
+
+// Clone returns a copy that shares no slice with the inventory.
+func (inv *Inventory) Clone() *Inventory {
+	if inv == nil {
+		return nil
+	}
+	out := *inv
+	out.Regions = slices.Clone(inv.Regions)
+	out.Groups = slices.Clone(inv.Groups)
+	out.Devices = slices.Clone(inv.Devices)
+	out.EgressGateways = slices.Clone(inv.EgressGateways)
+	return &out
+}
+
 type compiledRule struct {
 	Rule
 	rank, specificity int

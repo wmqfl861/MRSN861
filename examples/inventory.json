@@ -1,6 +1,9 @@
 {
   "version": 1,
   "groups": ["servers"],
-  "devices": ["hk-server-02"],
-  "egress_gateways": ["hk-egress-01", "hk-egress-02"]
+  "devices": [
+    { "id": "hk-server-02", "region": "HK", "groups": ["servers"], "roles": ["PEER"] },
+    { "id": "hk-egress-01", "region": "HK", "roles": ["PEER", "EGRESS"] },
+    { "id": "hk-egress-02", "region": "HK", "roles": ["PEER", "EGRESS"] }
+  ]
 }

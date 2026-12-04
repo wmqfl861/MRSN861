@@ -1,9 +1,24 @@
 package policy
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 )
+
+// A clone shares nothing with the inventory: the compiler hands copies to callers that may
+// keep or change them.
+func TestInventoryCloneIsIndependent(t *testing.T) {
+	inv := testInventory()
+	clone := inv.Clone()
+	clone.Regions[0] = "changed"
+	clone.Groups[0] = "changed"
+	clone.Devices[0] = "changed"
+	clone.EgressGateways[0] = "changed"
+	if want := testInventory(); !reflect.DeepEqual(inv, want) {
+		t.Errorf("changing the clone changed the inventory:\n got %+v\nwant %+v", *inv, *want)
+	}
+}
 
 // Regression tests for CR-08 (unknown scope IDs) and the second half of CR-09
 // (the inventory as the only source of approved egress gateways).
