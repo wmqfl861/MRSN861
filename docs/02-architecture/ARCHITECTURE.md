@@ -52,7 +52,7 @@ Use substrate dual-stack overlay. Keep public endpoints mutable and device ident
 Reuse NetBird DNS/resource functions where suitable. MRSN owns constrained service registry and stable naming. V1 services are explicit PRIVATE_DIRECT records with ACL; no automatic port discovery. Use an owned domain subdomain and DNS-01 certificates where publicly trusted HTTPS is required.
 
 ## 12. Outage behavior
-NetBird CE peer/control behavior must be measured; do not assume commercial HA. MRSN retains last committed policy snapshot, blocks privilege escalation while control is unavailable and provides tested backup/restore. Egress and firewall fail-closed behavior remains local.
+NetBird CE peer/control behavior must be measured; do not assume commercial HA. The deployment must retain its last committed policy snapshot and prevent privilege escalation while control is unavailable. Proving backup and restore on the target deployment remains a release gate. Fail-closed egress decisions are local; the firewall planner does not execute host changes.
 
 ## 13. Deployment hypothesis
 HK controller and HK/US/MY relay candidates are hypotheses, not fixed topology. Phase 0 selects locations from measured connectivity. Provider brands are not part of the architecture.

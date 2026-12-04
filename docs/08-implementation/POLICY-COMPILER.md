@@ -3,7 +3,7 @@
 ## Status
 A non-privileged Go implementation exists in internal/policy and CLI cmd/mrsn-policy-check. It validates/evaluates JSON routing policy. It does not change host routes/firewalls, call NetBird, authorize network access or proxy traffic.
 
-This revision resolves CR-01, CR-02, CR-03, CR-07, CR-08, CR-09, CR-17, CR-18 and CR-23 of the independent code review of 2026-12-03.
+The compiler implements the local policy changes from CR-01, CR-02, CR-03, CR-07, CR-08, CR-09, CR-17, CR-18 and CR-23 of the independent review. CR-07's cross-group conflict check still depends on membership data; CR-09's runtime role-to-gateway authorization is not part of the compiler. See the limits below before relying on policy validation for deployment.
 
 ## Deterministic rules
 Evaluation follows ROUTING-AND-EGRESS §4, in this order:
