@@ -625,7 +625,10 @@ func checkStaticConflicts(rules []compiledRule, inv *Inventory) error {
 				continue
 			}
 			same := sameScope(a.Scope, b.Scope)
-			if !same && !shared[a.Scope.ID][b.Scope.ID] {
+			// Two groups compete for a device only when both scopes are groups. A region and a
+			// group may share an ID; they are different scopes, and the group wins by precedence.
+			twoGroups := a.Scope.Kind == "group" && b.Scope.Kind == "group"
+			if !same && !(twoGroups && shared[a.Scope.ID][b.Scope.ID]) {
 				continue
 			}
 			if a.Match.Kind != b.Match.Kind || a.Match.Value != b.Match.Value || isScopedDefault(a) != isScopedDefault(b) {
