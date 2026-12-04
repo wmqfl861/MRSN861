@@ -37,6 +37,7 @@ type keyServer struct {
 	listStatus   int
 	deleteStatus int
 	afterStore   func(*keyServer, map[string]any)
+	afterList    func(*keyServer)
 	changeReply  func(map[string]any)
 	stall        bool // keeps the POST open until the client gives up
 }
@@ -118,6 +119,9 @@ func (s *keyServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(s.stored)
+		if s.afterList != nil {
+			s.afterList(s)
+		}
 	case strings.HasPrefix(r.URL.Path, collection+"/"):
 		id := strings.TrimPrefix(r.URL.Path, collection+"/")
 		for i, key := range s.stored {
@@ -233,6 +237,25 @@ func TestCreateSetupKeyKeepsInconclusiveOwnershipForReconciliation(t *testing.T)
 				t.Errorf("want preflight and one independent inventory check, got %v", got)
 			}
 		})
+	}
+}
+
+func TestCreateSetupKeyStopsCleanupWhenConfirmedIdentityChanges(t *testing.T) {
+	attempt, err := PrepareOneOffSetupKey(enrollmentName, 86400, []string{adminsGroupID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &keyServer{
+		changeReply: func(key map[string]any) { key["key"] = "" },
+		afterList:   func(s *keyServer) { s.stored[0]["id"] = "different-fixture-id" },
+	}
+	key, err := newKeyServer(t, s).CreateOneOffSetupKeyAttempt(context.Background(), attempt)
+	var unknown *SetupKeyOutcomeUnknownError
+	if !reflect.DeepEqual(key, SetupKey{}) || !errors.As(err, &unknown) || unknown.AttemptName() != attempt.Name() {
+		t.Fatalf("expected no key and an unknown outcome for the same attempt, got %v", err)
+	}
+	if deletes := s.requestsTo(http.MethodDelete); len(deletes) != 0 {
+		t.Fatalf("identity changed; cleanup must not select a replacement: %v", deletes)
 	}
 }
 

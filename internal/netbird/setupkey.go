@@ -197,9 +197,10 @@ func (c *Client) CreateOneOffSetupKeyAttempt(ctx context.Context, attempt SetupK
 		AllowExtraDNSLabels *bool `json:"allow_extra_dns_labels"`
 	}
 	if err := c.do(ctx, http.MethodPost, setupKeysPath, a.request, &out); err != nil {
-		return SetupKey{}, c.rollbackSetupKey(ctx, attempt.Name(), err)
+		return SetupKey{}, c.rollbackSetupKey(ctx, attempt.Name(), "", err)
 	}
 	key := out.SetupKey
+	var confirmedID SetupKeyID
 	if resourceID.MatchString(string(key.ID)) && key.Name == attempt.Name() {
 		id, err := c.setupKeyAttemptID(ctx, attempt.Name())
 		if err != nil {
@@ -208,6 +209,7 @@ func (c *Client) CreateOneOffSetupKeyAttempt(ctx context.Context, attempt SetupK
 		if id != key.ID {
 			return SetupKey{}, unknownSetupKeyOutcome(attempt.Name(), errors.New("response and inventory identify different keys"))
 		}
+		confirmedID = id
 	}
 	var problem string
 	switch {
@@ -226,7 +228,7 @@ func (c *Client) CreateOneOffSetupKeyAttempt(ctx context.Context, attempt SetupK
 		problem = "key expiry is not bounded by the request"
 	}
 	if problem != "" {
-		return SetupKey{}, c.rollbackSetupKey(ctx, attempt.Name(), errors.New("NetBird API POST setup-keys: "+problem))
+		return SetupKey{}, c.rollbackSetupKey(ctx, attempt.Name(), confirmedID, errors.New("NetBird API POST setup-keys: "+problem))
 	}
 	return key, nil
 }
@@ -247,14 +249,17 @@ func sameGroups(returned, requested []string) bool {
 	return slices.Equal(groups, requested)
 }
 
-// rollbackSetupKey uses only the exact wire name from this POST, never the logical name,
-// a prefix match, or an ID from a failed create response.
-func (c *Client) rollbackSetupKey(ctx context.Context, attemptName string, cause error) error {
+// rollbackSetupKey requires an exact wire-name match and preserves any identity
+// already confirmed by the response and inventory together.
+func (c *Client) rollbackSetupKey(ctx context.Context, attemptName string, confirmedID SetupKeyID, cause error) error {
 	rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
 	defer cancel()
 	id, err := c.setupKeyAttemptID(rollbackCtx, attemptName)
 	if err != nil {
 		return unknownSetupKeyOutcome(attemptName, cause, err)
+	}
+	if confirmedID != "" && id != confirmedID {
+		return unknownSetupKeyOutcome(attemptName, cause, errors.New("attempt identity changed before cleanup"))
 	}
 	if err := c.DeleteSetupKey(rollbackCtx, id); err != nil {
 		return unknownSetupKeyOutcome(attemptName, cause, fmt.Errorf("cannot confirm cleanup of the exact attempt: %w", err))

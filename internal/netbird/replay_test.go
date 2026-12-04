@@ -379,6 +379,8 @@ func TestDeleteOperationsConfirmAbsenceByID(t *testing.T) {
 				{"missing delete route", replayReply{status: http.StatusNotFound, body: `404 page not found`}, absent, true},
 				{"repeated response field", replayReply{body: `{}`}, replayReply{status: http.StatusNotFound, body: `{"message":"` + operation.notFound + `","code":404,"code":404}`}, false},
 				{"case-variant response field", replayReply{body: `{}`}, replayReply{status: http.StatusNotFound, body: `{"message":"` + operation.notFound + `","Message":"` + operation.notFound + `","code":404}`}, false},
+				{"misspelled message field", absent, replayReply{status: http.StatusNotFound, body: `{"Message":"` + operation.notFound + `","code":404}`}, false},
+				{"misspelled code field", absent, replayReply{status: http.StatusNotFound, body: `{"message":"` + operation.notFound + `","Code":404}`}, false},
 				{"misleading success", replayReply{body: `<html>login</html>`}, replayReply{body: `{"id":"` + id + `"}`}, false},
 				{"no content", replayReply{status: http.StatusNoContent}, replayReply{body: `{"id":"` + id + `"}`}, false},
 				{"resource still exists", replayReply{body: `{}`}, replayReply{body: `{"id":"` + id + `"}`}, false},

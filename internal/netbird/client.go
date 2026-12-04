@@ -378,14 +378,8 @@ func (c *Client) deleteResource(ctx context.Context, collection, id, notFoundMes
 	// Use the exact GET-by-ID route, without redirects. For peers the list can
 	// omit peers (e.g. embedded proxies), so an empty list would not prove absence.
 	status, data, readErr := c.request(directRead(ctx), http.MethodGet, path, nil, collection)
-	if readErr == nil && status == http.StatusNotFound {
-		var reply struct {
-			Code    int    `json:"code"`
-			Message string `json:"message"`
-		}
-		if strictjson.DecodeExtensible(data, &reply) == nil && reply.Code == http.StatusNotFound && reply.Message == notFoundMessage {
-			return nil // idempotent: only the observed absence is guaranteed
-		}
+	if readErr == nil && status == http.StatusNotFound && confirmsAbsence(data, notFoundMessage) {
+		return nil // idempotent: only the observed absence is guaranteed
 	}
 	if readErr == nil {
 		if status == http.StatusOK {
@@ -401,6 +395,18 @@ func (c *Client) deleteResource(ctx context.Context, collection, id, notFoundMes
 		}
 	}
 	return errors.Join(fmt.Errorf("%w: %s deletion outcome unknown", ErrDeleteUnconfirmed, collection), deleteErr, readErr)
+}
+
+func confirmsAbsence(data []byte, notFoundMessage string) bool {
+	// Read by exact field name: Go's struct decoder matches case variants.
+	var fields map[string]json.RawMessage
+	if err := strictjson.DecodeExtensible(data, &fields); err != nil {
+		return false
+	}
+	var code int
+	var message string
+	return json.Unmarshal(fields["code"], &code) == nil && code == http.StatusNotFound &&
+		json.Unmarshal(fields["message"], &message) == nil && message == notFoundMessage
 }
 
 func emptyJSONObject(data []byte) bool {
