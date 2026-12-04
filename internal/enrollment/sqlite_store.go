@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -82,12 +83,21 @@ func formatStoredTime(t time.Time) string { return t.UTC().Format(storedTimeLayo
 const (
 	enrollmentTable    = "mrsn_enrollment_requests"
 	enrollmentSchemaV1 = 1
-	migrationTable     = "mrsn_enrollment_requests_v1"
+	enrollmentSchemaV2 = 2
+	migrationTable     = "mrsn_enrollment_requests_v2"
+	auditTable         = "mrsn_enrollment_legacy_audit"
 	// A caller-supplied DB can be shared with other components. Do not claim its
 	// database-wide PRAGMA user_version. This table holds one enrollment-only version.
 	createVersionSQL = `CREATE TABLE main.mrsn_enrollment_schema_version (
 		version INTEGER PRIMARY KEY NOT NULL
 	)`
+	// Separate historical evidence from the live request and its mutable payload.
+	createAuditSQL = `CREATE TABLE main.` + auditTable + ` (
+		id TEXT PRIMARY KEY NOT NULL,
+		payload_json TEXT NOT NULL,
+		substrate_setup_key_id TEXT NOT NULL
+	)`
+	insertAuditSQL = `INSERT INTO main.` + auditTable + ` (id, payload_json, substrate_setup_key_id) VALUES (?, ?, ?)`
 
 	// SQLite permits NULL in a TEXT PRIMARY KEY. A BLOB declaration alone also does
 	// not prevent TEXT values. Check storage classes before relying on either column.
@@ -176,38 +186,54 @@ func initEnrollmentSchema(ctx context.Context, conn *sql.Conn) error {
 	if err != nil {
 		return err
 	}
+	version := 0
 	if marker != "" {
 		if canonicalEnrollmentDDL(marker) != canonicalEnrollmentDDL(strings.Replace(createVersionSQL, "main.", "", 1)) {
 			return errors.New("unrecognized enrollment schema version table")
 		}
-		var count, version int
+		var count int
 		if err := conn.QueryRowContext(ctx, `SELECT count(*), coalesce(max(version),0) FROM main.mrsn_enrollment_schema_version`).Scan(&count, &version); err != nil {
 			return fmt.Errorf("read enrollment schema version: %w", err)
 		}
-		if count != 1 || version != enrollmentSchemaV1 {
+		if count != 1 || (version != enrollmentSchemaV1 && version != enrollmentSchemaV2) {
 			return fmt.Errorf("unsupported enrollment schema version: %d (%d version rows)", version, count)
 		}
 		switch canonicalEnrollmentDDL(ddl) {
 		case canonicalEnrollmentDDL(`CREATE TABLE ` + enrollmentTable + " " + requestColumns),
 			canonicalEnrollmentDDL(`CREATE TABLE "` + enrollmentTable + `" ` + requestColumns):
-			indexPresent, err := inspectEnrollmentIndex(ctx, conn)
-			if err != nil || indexPresent {
-				return err
-			}
-			return createEnrollmentIndex(ctx, conn)
 		default:
 			return errors.New("versioned enrollment table is missing or has unexpected DDL")
 		}
 	}
+	if version == enrollmentSchemaV2 {
+		audit, err := enrollmentTableDefinition(ctx, conn, auditTable)
+		if err != nil {
+			return err
+		}
+		if canonicalEnrollmentDDL(audit) != canonicalEnrollmentDDL(strings.Replace(createAuditSQL, "main.", "", 1)) {
+			return errors.New("enrollment audit table is missing or has unexpected DDL")
+		}
+		indexPresent, err := inspectEnrollmentIndex(ctx, conn)
+		if err != nil || indexPresent {
+			return err
+		}
+		return createEnrollmentIndex(ctx, conn)
+	}
 
+	if _, err := conn.ExecContext(ctx, createAuditSQL); err != nil {
+		return fmt.Errorf("create enrollment migration audit table: %w", err)
+	}
 	if ddl == "" {
 		if _, err := conn.ExecContext(ctx, createTableSQL); err != nil {
 			return fmt.Errorf("create enrollment table: %w", err)
 		}
 	} else {
-		withKey, err := unversionedEnrollmentSchema(ddl)
-		if err != nil {
-			return err
+		withKey := version == enrollmentSchemaV1
+		if !withKey {
+			withKey, err = unversionedEnrollmentSchema(ddl)
+			if err != nil {
+				return err
+			}
 		}
 		if err := migrateEnrollmentRows(ctx, conn, withKey); err != nil {
 			return err
@@ -216,10 +242,16 @@ func initEnrollmentSchema(ctx context.Context, conn *sql.Conn) error {
 	if err := createEnrollmentIndex(ctx, conn); err != nil {
 		return err
 	}
+	if version == enrollmentSchemaV1 {
+		if _, err := conn.ExecContext(ctx, `UPDATE main.mrsn_enrollment_schema_version SET version = ? WHERE version = ?`, enrollmentSchemaV2, enrollmentSchemaV1); err != nil {
+			return fmt.Errorf("update enrollment schema version: %w", err)
+		}
+		return nil
+	}
 	if _, err := conn.ExecContext(ctx, createVersionSQL); err != nil {
 		return fmt.Errorf("create enrollment schema version table: %w", err)
 	}
-	if _, err := conn.ExecContext(ctx, `INSERT INTO main.mrsn_enrollment_schema_version VALUES (?)`, enrollmentSchemaV1); err != nil {
+	if _, err := conn.ExecContext(ctx, `INSERT INTO main.mrsn_enrollment_schema_version VALUES (?)`, enrollmentSchemaV2); err != nil {
 		return fmt.Errorf("record enrollment schema version: %w", err)
 	}
 	return nil
@@ -241,19 +273,51 @@ func enrollmentTableDefinition(ctx context.Context, conn *sql.Conn, name string)
 }
 
 func canonicalEnrollmentDDL(ddl string) string {
-	// The recognized declarations have no whitespace in SQL literals. Normalize
-	// formatting, but don't ignore extra columns, constraints, or options.
-	return strings.Join(strings.Fields(ddl), "")
+	// Ignore formatting only between SQL tokens. Make whitespace in a quoted
+	// literal or identifier significant, and never merge adjacent words.
+	var tokens []string
+	for i := 0; i < len(ddl); {
+		start := i
+		switch c := ddl[i]; c {
+		case ' ', '\t', '\r', '\n', '\f':
+			i++
+			continue
+		case '\'', '"', '`':
+			i++
+			for i < len(ddl) {
+				end := ddl[i] == c
+				i++
+				if end {
+					if i == len(ddl) || ddl[i] != c {
+						break
+					}
+					i++ // escaped quote
+				}
+			}
+		default:
+			i++
+			if sqlWordByte(c) {
+				for i < len(ddl) && sqlWordByte(ddl[i]) {
+					i++
+				}
+			}
+		}
+		tokens = append(tokens, ddl[start:i])
+	}
+	return strings.Join(tokens, "\x00")
+}
+
+func sqlWordByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c >= 0x80
 }
 
 func unversionedEnrollmentSchema(ddl string) (withKey bool, err error) {
-	baseline := canonicalEnrollmentDDL(baselineTableSQL)
-	added := strings.TrimSuffix(baseline, ")") + canonicalEnrollmentDDL(baselineKeyColumn) + ")"
-	development := strings.Replace(added, "idTEXTPRIMARYKEY,", "idTEXTPRIMARYKEYNOTNULL,", 1)
+	added := strings.TrimSuffix(baselineTableSQL, ")") + baselineKeyColumn + ")"
+	development := strings.Replace(added, "id TEXT PRIMARY KEY,", "id TEXT PRIMARY KEY NOT NULL,", 1)
 	switch canonicalEnrollmentDDL(ddl) {
-	case baseline:
+	case canonicalEnrollmentDDL(baselineTableSQL):
 		return false, nil
-	case added, development:
+	case canonicalEnrollmentDDL(added), canonicalEnrollmentDDL(development):
 		return true, nil
 	default:
 		return false, errors.New("unrecognized unversioned enrollment table; refusing to rebuild it")
@@ -337,6 +401,11 @@ func copyEnrollmentRows(ctx context.Context, conn *sql.Conn, withKey bool) error
 		return fmt.Errorf("prepare enrollment migration insert: %w", err)
 	}
 	defer insert.Close()
+	archive, err := conn.PrepareContext(ctx, insertAuditSQL)
+	if err != nil {
+		return fmt.Errorf("prepare enrollment audit insert: %w", err)
+	}
+	defer archive.Close()
 	for rows.Next() {
 		var rowid int64
 		var id, status, payload, hash, expiry, creation, key any
@@ -363,11 +432,18 @@ func copyEnrollmentRows(ctx context.Context, conn *sql.Conn, withKey bool) error
 		if err != nil {
 			return fmt.Errorf("enrollment rowid %d: invalid created_at: %w", rowid, err)
 		}
-		next, data, err := migratedEnrollmentPayload(idText, Status(statusText), data, setupKey, createdAt, expiresAt, withKey)
+		next, err := migrateEnrollmentRequest(idText, Status(statusText), data, setupKey, createdAt, expiresAt, withKey)
 		if err != nil {
 			return fmt.Errorf("enrollment rowid %d: %w", rowid, err)
 		}
-		if _, err := insert.ExecContext(ctx, idText, string(next), data, token, formatStoredTime(expiresAt), formatStoredTime(createdAt), setupKey); err != nil {
+		if _, err := archive.ExecContext(ctx, idText, data, setupKey); err != nil {
+			return fmt.Errorf("archive enrollment rowid %d: %w", rowid, err)
+		}
+		encoded, err := json.Marshal(next)
+		if err != nil {
+			return fmt.Errorf("encode migrated enrollment rowid %d: %w", rowid, err)
+		}
+		if _, err := insert.ExecContext(ctx, idText, string(next.Status), string(encoded), token, formatStoredTime(expiresAt), formatStoredTime(createdAt), setupKey); err != nil {
 			return fmt.Errorf("copy enrollment rowid %d: %w", rowid, err)
 		}
 	}
@@ -391,98 +467,144 @@ func parseUnversionedEnrollmentTime(text string) (time.Time, error) {
 	return at.UTC(), nil
 }
 
-func migratedEnrollmentPayload(id string, status Status, data, setupKey string, createdAt, expiresAt time.Time, withKey bool) (Status, string, error) {
-	var r Request
-	if err := json.Unmarshal([]byte(data), &r); err != nil {
-		return "", "", fmt.Errorf("decode enrollment payload: %w", err)
+// An explicit field shadows Request's fixed array while decoding. The original
+// representation is needed to distinguish absent, short and null-padded keys.
+type storedRequestPayload struct {
+	Request
+	Key json.RawMessage `json:"device_public_key"`
+}
+
+func decodeStoredRequest(data string) (Request, bool, error) {
+	var payload storedRequestPayload
+	if err := strictjson.DecodeExtensible([]byte(data), &payload); err != nil {
+		return Request{}, false, fmt.Errorf("decode enrollment payload: %w", err)
+	}
+	key, valid := decodeStoredDeviceKey(payload.Key)
+	payload.Request.DevicePublicKey = key
+	return payload.Request, valid, nil
+}
+
+func decodeStoredDeviceKey(raw json.RawMessage) ([32]byte, bool) {
+	var key [32]byte
+	var entries []*byte
+	if err := json.Unmarshal(raw, &entries); err != nil || len(entries) != len(key) {
+		return key, false
+	}
+	for i, b := range entries {
+		if b == nil {
+			return [32]byte{}, false
+		}
+		key[i] = *b
+	}
+	return key, true
+}
+
+func migrateEnrollmentRequest(id string, status Status, data, setupKey string, createdAt, expiresAt time.Time, withKey bool) (Request, error) {
+	r, keyEncoded, err := decodeStoredRequest(data)
+	if err != nil {
+		return Request{}, err
 	}
 	if id != r.ID || status != r.Status {
-		return "", "", errors.New("enrollment payload id or status disagrees with its columns")
+		return Request{}, errors.New("enrollment payload id or status disagrees with its columns")
 	}
-	// Keep audit data and any other fields not represented by Request; synchronize
-	// only the status and timestamps whose authoritative values live in columns.
-	var payload map[string]json.RawMessage
-	if err := strictjson.Decode([]byte(data), &payload); err != nil {
-		return "", "", fmt.Errorf("decode enrollment fields: %w", err)
+	// The historical writers used canonical JSON tags. Preserve unfamiliar fields
+	// in the audit table only; don't reinterpret alternate spellings as live state.
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(data), &fields); err != nil {
+		return Request{}, fmt.Errorf("decode enrollment fields: %w", err)
 	}
-	// Known fields were written under their JSON tag. A lone case variant is
-	// ambiguous too, especially if we were to insert its canonical key below.
 	requestType := reflect.TypeFor[Request]()
 	for i := range requestType.NumField() {
 		name, _, _ := strings.Cut(requestType.Field(i).Tag.Get("json"), ",")
 		if name == "" || name == "-" {
 			continue
 		}
-		if _, ok := payload[name]; ok {
-			continue // strictjson already rejected any simultaneous variant
+		if _, ok := fields[name]; ok {
+			continue // the strict decoder already rejected competing spellings
 		}
-		for key := range payload {
+		for key := range fields {
 			if strings.EqualFold(key, name) {
-				return "", "", fmt.Errorf("noncanonical enrollment field %q", key)
+				return Request{}, fmt.Errorf("noncanonical enrollment field %q", key)
 			}
 		}
 	}
-	observedPeer := withKey && r.ActivatedAt != nil && !r.ActivatedAt.IsZero() && idPattern.MatchString(r.SubstratePeerID)
-	hasReferences := setupKey != "" || r.SubstratePeerID != ""
-	next := status
-	switch status {
-	case StatusPending, StatusApproved:
+
+	payloadKey := r.SubstrateSetupKeyID
+	r.SubstrateSetupKeyID = setupKey
+	r.CreatedAt, r.ExpiresAt = createdAt, expiresAt
+	hasReferences := setupKey != "" || payloadKey != "" || r.SubstratePeerID != ""
+	// Old writers did not record which resources the cleaner verified. Only
+	// the archive keeps the timestamp; it cannot suppress a later cleanup.
+	r.SubstrateCleanedAt = nil
+	unverified := func() Status {
 		if hasReferences {
-			// A real unfinished request has no substrate references yet. Do not hand
-			// unexpected ones to either the provisioner or the ordinary cleaner.
-			next = StatusLegacyReconciliation
-		} else if !withKey || !idPattern.MatchString(r.DeviceID) || !validUnversionedDeviceKey(r, payload["device_public_key"]) {
-			next = StatusExpired // keep original expiry/audit metadata; require re-enrollment
+			return StatusLegacyReconciliation
+		}
+		return StatusExpired
+	}
+
+	deviceValid := withKey && idPattern.MatchString(r.DeviceID) && keyEncoded &&
+		validDevicePublicKey(r.DevicePublicKey[:]) && r.DeviceKeyFingerprint == fmt.Sprintf("%x", sha256.Sum256(r.DevicePublicKey[:])) &&
+		validStoredRoles(r.RequestedRoles)
+	approvalValid := deviceValid && validStoredApproval(r)
+	consumed := approvalValid && enrollmentTimeInRange(r.ConsumedAt, *r.ApprovedAt, r.ExpiresAt)
+	bindingValid := idPattern.MatchString(setupKey) && (payloadKey == "" || payloadKey == setupKey)
+	observedPeer := withKey && bindingValid && idPattern.MatchString(r.SubstratePeerID) && consumed &&
+		r.ActivatedAt != nil && !r.ActivatedAt.IsZero() && !r.ActivatedAt.Before(*r.ConsumedAt)
+
+	switch status {
+	case StatusPending:
+		if !deviceValid || hasReferences || r.ApprovedAt != nil || r.ApprovedBy != "" || len(r.ApprovedRoles) != 0 || r.ConsumedAt != nil || r.ActivatedAt != nil || r.RejectedAt != nil || r.RevokedAt != nil {
+			r.Status = unverified()
+		}
+	case StatusApproved:
+		if !approvalValid || hasReferences || r.ConsumedAt != nil || r.ActivatedAt != nil || r.RejectedAt != nil || r.RevokedAt != nil {
+			r.Status = unverified()
+		}
+	case StatusProvisioning:
+		// A successful redemption can legitimately precede the first key binding.
+		if !consumed || (hasReferences && !bindingValid) || r.SubstratePeerID != "" || r.ActivatedAt != nil || r.RejectedAt != nil || r.RevokedAt != nil {
+			r.Status = unverified()
+		}
+	case StatusActive:
+		if !observedPeer || r.RejectedAt != nil || r.RevokedAt != nil {
+			r.Status = unverified()
 		}
 	case "CONSUMED":
-		// The legacy service let the device supply the peer ID. Preserve it so an
-		// owner can independently verify and reconcile it, never as authorization.
-		next = StatusExpired
-		if hasReferences {
-			next = StatusLegacyReconciliation
-		}
-	case StatusActive, StatusProvisioning:
-		if !withKey {
-			return "", "", fmt.Errorf("status %q did not exist in the baseline schema", status)
-		}
-		if (status == StatusActive || r.SubstratePeerID != "") && !observedPeer {
-			next = StatusLegacyReconciliation
-		}
+		// The baseline accepted a device-supplied peer ID. It is audit data only.
+		r.Status = unverified()
 	case StatusRejected, StatusExpired, StatusRevoked:
-		if r.SubstratePeerID != "" && !observedPeer {
-			next = StatusLegacyReconciliation
+		if hasReferences && (status != StatusRevoked || !consumed || !bindingValid ||
+			(r.SubstratePeerID != "" && !observedPeer) || (r.SubstratePeerID == "" && r.ActivatedAt != nil)) {
+			r.Status = StatusLegacyReconciliation
 		}
+	case StatusLegacyReconciliation:
+		// A previous quarantine is never promoted by another migration.
 	default:
-		return "", "", fmt.Errorf("unknown unversioned enrollment status %q", status)
+		return Request{}, fmt.Errorf("unknown historical enrollment status %q", status)
 	}
-
-	for name, value := range map[string]any{"status": next, "created_at": createdAt, "expires_at": expiresAt} {
-		encoded, err := json.Marshal(value)
-		if err != nil {
-			return "", "", fmt.Errorf("encode enrollment %s: %w", name, err)
-		}
-		payload[name] = encoded
-	}
-	encoded, err := json.Marshal(payload)
-	if err != nil {
-		return "", "", fmt.Errorf("encode migrated enrollment payload: %w", err)
-	}
-	return next, string(encoded), nil
+	return r, nil
 }
 
-func validUnversionedDeviceKey(r Request, raw json.RawMessage) bool {
-	// Decoding JSON into [32]byte silently pads, truncates and accepts null
-	// elements. Verify the development writer's original representation.
-	var entries []*byte
-	if err := json.Unmarshal(raw, &entries); err != nil || len(entries) != len(r.DevicePublicKey) {
+func validStoredRoles(roles []string) bool {
+	normalized, err := normalizeRoles(roles)
+	return err == nil && slices.Equal(roles, normalized) && slices.Contains(roles, "PEER")
+}
+
+func validStoredApproval(r Request) bool {
+	if strings.TrimSpace(r.ApprovedBy) == "" || !enrollmentTimeInRange(r.ApprovedAt, r.CreatedAt, r.ExpiresAt) || !validStoredRoles(r.ApprovedRoles) {
 		return false
 	}
-	for i, b := range entries {
-		if b == nil || *b != r.DevicePublicKey[i] {
+	for _, role := range r.ApprovedRoles {
+		if !slices.Contains(r.RequestedRoles, role) {
 			return false
 		}
 	}
-	return validDevicePublicKey(r.DevicePublicKey[:]) && r.DeviceKeyFingerprint == fmt.Sprintf("%x", sha256.Sum256(r.DevicePublicKey[:]))
+	return true
+}
+
+func enrollmentTimeInRange(at *time.Time, start, end time.Time) bool {
+	return at != nil && !at.IsZero() && !at.Before(start) && at.Before(end)
 }
 
 func (s *SQLiteStore) Create(r Request) error {
@@ -514,15 +636,21 @@ func (s *SQLiteStore) Get(id string) (Request, error) {
 	if err != nil {
 		return Request{}, fmt.Errorf("read enrollment request: %w", err)
 	}
-	var r Request
-	if err = json.Unmarshal([]byte(payload), &r); err != nil {
-		return Request{}, fmt.Errorf("decode enrollment request: %w", err)
+	r, keyEncoded, err := decodeStoredRequest(payload)
+	if err != nil {
+		return Request{}, err
 	}
 	if r.ID != id {
 		return Request{}, fmt.Errorf("stored enrollment payload does not belong to id %q", id)
 	}
 	if r.Status != status {
 		return Request{}, errors.New("stored enrollment status disagrees with its payload")
+	}
+	switch status {
+	case StatusPending, StatusApproved, StatusProvisioning, StatusActive:
+		if !keyEncoded || !validDevicePublicKey(r.DevicePublicKey[:]) {
+			return Request{}, errors.New("invalid stored Ed25519 device public key")
+		}
 	}
 	// These values come from columns that the swap never writes.
 	token, ok := hash.([]byte)

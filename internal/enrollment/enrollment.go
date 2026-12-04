@@ -135,14 +135,26 @@ func NewService(store Store, opts ...Option) (*Service, error) {
 // substrate: they end up in owner-facing lists, audit records and substrate URLs.
 var idPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 
+var inverseCofactor = func() *edwards25519.Scalar {
+	eight := [32]byte{8}
+	cofactor, err := edwards25519.NewScalar().SetCanonicalBytes(eight[:])
+	if err != nil {
+		panic("invalid Ed25519 cofactor")
+	}
+	return edwards25519.NewScalar().Invert(cofactor)
+}()
+
 func validDevicePublicKey(key []byte) bool {
 	// SetBytes accepts non-canonical encodings, so require its canonical round trip.
 	point, err := new(edwards25519.Point).SetBytes(key)
 	if err != nil || !bytes.Equal(key, point.Bytes()) {
 		return false
 	}
-	// The small-order subgroup is exactly the set that the cofactor maps to the identity.
-	return new(edwards25519.Point).MultByCofactor(point).Equal(edwards25519.NewIdentityPoint()) != 1
+	// Multiplying by the cofactor removes the small-order component. Undoing
+	// it in the prime-order subgroup must recover this exact nonidentity point.
+	cleared := new(edwards25519.Point).MultByCofactor(point)
+	return cleared.Equal(edwards25519.NewIdentityPoint()) != 1 &&
+		new(edwards25519.Point).ScalarMult(inverseCofactor, cleared).Equal(point) == 1
 }
 
 func (s *Service) Issue(in Input, now time.Time) (Ticket, error) {

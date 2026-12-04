@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"filippo.io/edwards25519"
 )
 
 const (
@@ -143,6 +145,22 @@ func TestIssueValidatesDeviceKeyEncoding(t *testing.T) {
 				t.Fatalf("Issue accepted invalid public key: request ID = %q, error = %v", got.Request.ID, err)
 			}
 		})
+	}
+}
+
+func TestIssueRequiresDeviceKeyInPrimeOrderSubgroup(t *testing.T) {
+	// Use the same cofactor invariant as the dependency's point tests. The
+	// point is used only for input validation, not to produce a signature.
+	torsion, err := new(edwards25519.Point).SetBytes(make([]byte, ed25519.PublicKeySize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mixed := new(edwards25519.Point).Add(edwards25519.NewGeneratorPoint(), torsion)
+	in := testInput()
+	in.DevicePublicKey = mixed.Bytes()
+	s, _ := NewService(NewMemoryStore())
+	if ticket, err := s.Issue(in, testNow()); !errors.Is(err, ErrInvalidInput) || ticket.Token != "" {
+		t.Fatalf("Issue accepted a point outside the prime-order subgroup: %v", err)
 	}
 }
 
