@@ -61,6 +61,38 @@ func TestSetMatcherMatchesEveryMember(t *testing.T) {
 			t.Errorf("%s: want egress by %s, got %+v", name, tc.want, d)
 		}
 	}
+}
+
+// A deny rule matches by set like an allow rule, and it is a veto for every member of the set.
+func TestSetMatcherDeniesEveryMember(t *testing.T) {
+	p := Policy{Version: 1, Default: Action{Kind: "direct"}, Rules: []Rule{
+		{ID: "corp-deny", Effect: "deny", Scope: Scope{Kind: "global"}, Match: Matcher{Kind: "set", Value: "corp"}},
+	}}
+	compiled, err := CompileWithInventory(p, setInventory())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		d    Destination
+		want string
+	}{
+		"a subdomain of the suffix":     {Destination{Domain: "a.corp.example"}, "corp-deny"},
+		"an address of the CIDR":        {Destination{IP: "203.0.113.8"}, "corp-deny"},
+		"a destination outside the set": {Destination{Domain: "other.example"}, ""},
+	} {
+		d, err := compiled.Evaluate(Context{}, tc.d)
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if tc.want == "" {
+			if d.Action.Kind != "direct" || len(d.RuleIDs) != 0 {
+				t.Errorf("%s: want the policy default, got %+v", name, d)
+			}
+		} else if d.Action.Kind != "deny" || !reflect.DeepEqual(d.RuleIDs, []string{tc.want}) {
+			t.Errorf("%s: want a deny by %s, got %+v", name, tc.want, d)
+		}
+	}
 	// The rule is still scoped: another device does not reach it.
 	if d, err := compiled.Evaluate(Context{DeviceID: "cn-server-01"}, Destination{Domain: "api.corp.example"}); err != nil || d.Action.Kind != "deny" {
 		t.Errorf("cn-server-01: want the policy default, got %+v, %v", d, err)

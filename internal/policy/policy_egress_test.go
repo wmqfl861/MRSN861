@@ -177,6 +177,32 @@ func TestCompileWithInventoryRejectsAnInconsistentEgressGraph(t *testing.T) {
 	}
 }
 
+// A scoped default is an egress rule too: a bare any rule with an egress action is checked like
+// any other, and so is a rule of the global scope.
+func TestCompileWithInventoryChecksScopedDefaults(t *testing.T) {
+	scopedDefault := func(scope Scope) Policy {
+		return Policy{Version: 1, Default: Action{Kind: "deny"}, Rules: []Rule{{
+			ID: "default-egress", Effect: "allow", ComplianceRef: "approval/1", Scope: scope, Match: Matcher{Kind: "any"},
+			Action: Action{Kind: "egress", Gateway: "hk-egress-01", BackupGateway: "hk-egress-02"},
+		}}}
+	}
+	_, err := CompileWithInventory(scopedDefault(Scope{Kind: "device", ID: "hk-egress-01"}), testInventory())
+	if want := `rule default-egress: device "hk-egress-01" is not authorized to use egress gateway "hk-egress-01"`; err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("want error containing %q, got %v", want, err)
+	}
+	// The gateways that are not granted anywhere cannot be the default of the whole fleet.
+	inv := testInventory()
+	inv.EgressAuthorizations = map[string]map[string]bool{"hk-server-02": {"hk-egress-01": true}}
+	_, err = CompileWithInventory(scopedDefault(Scope{Kind: "global"}), inv)
+	if want := `rule default-egress: no device is authorized to use backup egress gateway "hk-egress-02"`; err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("want error containing %q, got %v", want, err)
+	}
+	// A device that is granted both gateways may have the scoped default.
+	if _, err := CompileWithInventory(scopedDefault(Scope{Kind: "device", ID: "hk-server-02"}), testInventory()); err != nil {
+		t.Errorf("a granted device: %v", err)
+	}
+}
+
 func TestInventoryCloneCopiesTheEgressGraph(t *testing.T) {
 	inv := setInventory()
 	clone := inv.Clone()
