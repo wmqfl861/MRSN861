@@ -17,8 +17,8 @@ const fleet = `{
   "groups": ["servers", "builders"],
   "devices": [
     {"id": "hk-server-02", "region": "HK", "groups": ["builders", "servers"], "roles": ["PEER"]},
-    {"id": "hk-egress-01", "region": "hk", "roles": ["EGRESS", "PEER"]},
-    {"id": "us-egress-01", "region": "美国", "roles": ["PEER", "EGRESS", "RELAY"]}
+    {"id": "hk-egress-01", "region": "hk", "roles": ["EGRESS", "PEER"], "egress": {"enabled": true, "supports_ipv6": true}},
+    {"id": "us-egress-01", "region": "美国", "roles": ["PEER", "EGRESS", "RELAY"], "egress": {"enabled": false}}
   ]
 }`
 
@@ -50,11 +50,11 @@ func TestNewRecordsTheFleet(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	// Regions are stored as the registry's code, whatever spelling the file used. Roles and
-	// groups are sets, so they come back sorted.
+	// groups are sets, so they come back sorted. An egress gateway carries its constraints.
 	want := []Device{
-		{ID: "hk-egress-01", Region: "HK", Roles: []string{"EGRESS", "PEER"}},
+		{ID: "hk-egress-01", Region: "HK", Roles: []string{"EGRESS", "PEER"}, Egress: &Egress{Enabled: true, SupportsIPv6: true}},
 		{ID: "hk-server-02", Region: "HK", Groups: []string{"builders", "servers"}, Roles: []string{"PEER"}},
-		{ID: "us-egress-01", Region: "US", Roles: []string{"EGRESS", "PEER", "RELAY"}},
+		{ID: "us-egress-01", Region: "US", Roles: []string{"EGRESS", "PEER", "RELAY"}, Egress: &Egress{}},
 	}
 	if got := inv.Devices(); !reflect.DeepEqual(got, want) {
 		t.Errorf("Devices:\n got %+v\nwant %+v", got, want)
@@ -261,11 +261,14 @@ func TestShippedExampleLoads(t *testing.T) {
 	for _, d := range inv.Devices() {
 		ids = append(ids, d.ID)
 	}
-	if want := []string{"hk-egress-01", "hk-egress-02", "hk-server-02"}; !reflect.DeepEqual(ids, want) {
+	if want := []string{"cn-server-01", "hk-egress-01", "hk-egress-02", "hk-server-02"}; !reflect.DeepEqual(ids, want) {
 		t.Errorf("example devices: got %v, want %v", ids, want)
 	}
 	if want := []string{"hk-egress-01", "hk-egress-02"}; !reflect.DeepEqual(inv.PolicyInventory().EgressGateways, want) {
 		t.Errorf("example egress gateways: got %v, want %v", inv.PolicyInventory().EgressGateways, want)
+	}
+	if want := []string{"corp-services"}; !reflect.DeepEqual(inv.setIDs, want) {
+		t.Errorf("example destination sets: got %v, want %v", inv.setIDs, want)
 	}
 }
 

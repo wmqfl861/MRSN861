@@ -43,18 +43,75 @@ var inventoryFlags = []string{"--inventory", filepath.Join(examples, "inventory.
 // main.go, so that a change to the wording has to be made knowingly.
 const noticeLine = "no inventory was supplied: unknown scope IDs are not checked; pass --inventory inventory.json --regions regions.json to check them"
 
+// The shipped policy matches one rule by destination set, and a set is defined by the inventory.
+// The permissive mode has no inventory, so its cases read the same policy with that rule written
+// out. That the shipped policy itself is refused there is TestPermissiveModeCannotResolveADestinationSet.
+func policyWithoutSet(t *testing.T) string {
+	t.Helper()
+	b := mustRead(t, filepath.Join(examples, "policy.json"))
+	const set = `"match": { "kind": "set", "value": "corp-services" }`
+	if !strings.Contains(string(b), set) {
+		t.Fatalf("examples/policy.json no longer contains %s", set)
+	}
+	written := `"match": { "kind": "domain_suffix", "value": "*.corp.example" }, "compliance_ref": "approvals/destinations/corp-example"`
+	return writeFile(t, "policy.json", strings.Replace(string(b), set, written, 1))
+}
+
 func TestValidateExamples(t *testing.T) {
-	path := filepath.Join(examples, "policy.json")
 	for name, tc := range map[string]struct {
 		args   []string
 		stderr string
 	}{
-		"without inventory": {[]string{"validate", path}, noticeLine + "\n"},
-		"with inventory":    {append(append([]string{"validate"}, inventoryFlags...), path), ""},
+		"without inventory": {[]string{"validate", policyWithoutSet(t)}, noticeLine + "\n"},
+		"with inventory":    {append(append([]string{"validate"}, inventoryFlags...), filepath.Join(examples, "policy.json")), ""},
 	} {
 		code, stdout, stderr := cli(t, tc.args...)
 		if code != 0 || stdout != "policy valid\n" || stderr != tc.stderr {
 			t.Errorf("%s: want exit 0, stdout %q and stderr %q, got exit %d, stdout %q, stderr %q", name, "policy valid\n", tc.stderr, code, stdout, stderr)
+		}
+	}
+}
+
+// A destination set is defined by the inventory. The permissive mode cannot resolve it and says
+// so for the rule, before its usual notice.
+func TestPermissiveModeCannotResolveADestinationSet(t *testing.T) {
+	code, stdout, stderr := cli(t, "validate", filepath.Join(examples, "policy.json"))
+	want := `invalid policy: rule cn-own-service-via-hk: destination set "corp-services" cannot be resolved without an inventory` + "\n" + noticeLine + "\n"
+	if code != 2 || stdout != "" || stderr != want {
+		t.Fatalf("want exit 2 and stderr %q, got exit %d, stdout %q, stderr %q", want, code, stdout, stderr)
+	}
+}
+
+// With the inventory the set resolves, and the rule behaves as if its matchers were written out.
+func TestEvalWithADestinationSet(t *testing.T) {
+	context := writeFile(t, "context.json", `{"device_id":"cn-server-01"}`)
+	eval := func(destination string) (int, string, string) {
+		return cli(t, append(append([]string{"eval"}, inventoryFlags...), filepath.Join(examples, "policy.json"), context, writeFile(t, "destination.json", destination))...)
+	}
+	// The shipped policy has a rule with a protocol/port predicate, so a destination names both.
+	code, stdout, stderr := eval(`{"domain":"api.corp.example","protocol":"tcp","port":443}`)
+	want := policy.Decision{
+		Action:    policy.Action{Kind: "egress", Gateway: "hk-egress-01", BackupGateway: "hk-egress-02", FailureMode: "FAIL_CLOSED", IPv6Mode: "BLOCK"},
+		RuleIDs:   []string{"cn-own-service-via-hk"},
+		Reason:    "destination rule: narrowest scope, then most specific match",
+		ScopeKind: "region",
+	}
+	var got policy.Decision
+	if err := json.Unmarshal([]byte(stdout), &got); code != 0 || err != nil || stderr != "" || !reflect.DeepEqual(got, want) {
+		t.Fatalf("a member of the set: want exit 0 and %+v, got exit %d, %+v, %v, stderr %q", want, code, got, err, stderr)
+	}
+	// Outside the set the region has no rule: the policy default applies.
+	code, stdout, stderr = eval(`{"domain":"other.example","protocol":"tcp","port":443}`)
+	var outside policy.Decision
+	if err := json.Unmarshal([]byte(stdout), &outside); code != 0 || err != nil || stderr != "" || outside.Action.Kind != "direct" || len(outside.RuleIDs) != 0 {
+		t.Fatalf("outside the set: want the policy default, got exit %d, %+v, %v, stderr %q", code, outside, err, stderr)
+	}
+	// A set the inventory does not define is a validation error, whichever command asks.
+	unknown := writeFile(t, "policy.json", `{"version":1,"default":{"kind":"deny"},"rules":[
+	 {"id":"r","effect":"deny","scope":{"kind":"global"},"match":{"kind":"set","value":"nope"}}]}`)
+	for _, cmd := range [][]string{{"validate", unknown}, {"eval", unknown, context, writeFile(t, "destination.json", `{"domain":"x.example","protocol":"tcp","port":443}`)}} {
+		if code, stdout, stderr := cli(t, append(append([]string{cmd[0]}, inventoryFlags...), cmd[1:]...)...); code != 2 || stdout != "" || stderr != `invalid policy: rule r: destination set "nope" is not in the inventory`+"\n" {
+			t.Errorf("%s: want exit 2 and an unknown-set error, got exit %d, stdout %q, stderr %q", cmd[0], code, stdout, stderr)
 		}
 	}
 }
@@ -66,15 +123,16 @@ func TestEvalExample(t *testing.T) {
 		Reason:    "destination rule: narrowest scope, then most specific match",
 		ScopeKind: "device",
 	}
-	files := []string{filepath.Join(examples, "policy.json"), filepath.Join(examples, "context.json"), filepath.Join(examples, "destination.json")}
 	var outputs []string
 	for name, tc := range map[string]struct {
 		flags  []string
+		policy string
 		stderr string
 	}{
-		"without inventory": {nil, noticeLine + "\n"},
-		"with inventory":    {inventoryFlags, ""},
+		"without inventory": {nil, policyWithoutSet(t), noticeLine + "\n"},
+		"with inventory":    {inventoryFlags, filepath.Join(examples, "policy.json"), ""},
 	} {
+		files := []string{tc.policy, filepath.Join(examples, "context.json"), filepath.Join(examples, "destination.json")}
 		code, stdout, stderr := cli(t, append(append([]string{"eval"}, tc.flags...), files...)...)
 		outputs = append(outputs, stdout)
 		var got policy.Decision
@@ -88,7 +146,8 @@ func TestEvalExample(t *testing.T) {
 			t.Errorf("%s: output must stay indented JSON, got %q", name, stdout)
 		}
 	}
-	// The notice is the only difference between the two modes, and it goes to stderr.
+	// The notice is the only difference between the two modes, and it goes to stderr: a rule that
+	// matches by set answers exactly what the same matchers answer when they are written out.
 	if outputs[0] != outputs[1] {
 		t.Errorf("stdout must be byte-for-byte the same with and without an inventory:\n%s\n%s", outputs[0], outputs[1])
 	}
@@ -97,7 +156,7 @@ func TestEvalExample(t *testing.T) {
 func TestEvalRejectsDestinationWithoutProtocolAndPort(t *testing.T) {
 	// The example policy has a rule with a protocol/port predicate, so both fields are required.
 	destination := writeFile(t, "destination.json", `{"domain":"api.corp.example"}`)
-	code, stdout, stderr := cli(t, "eval", filepath.Join(examples, "policy.json"), filepath.Join(examples, "context.json"), destination)
+	code, stdout, stderr := cli(t, "eval", policyWithoutSet(t), filepath.Join(examples, "context.json"), destination)
 	want := "evaluation failed: destination needs both protocol and port: this policy has protocol or port predicates\n" + noticeLine + "\n"
 	if code != 2 || stdout != "" || stderr != want {
 		t.Fatalf("want exit 2 and stderr %q, got exit %d, stdout %q, stderr %q", want, code, stdout, stderr)
@@ -137,7 +196,7 @@ func TestNonStrictModeAnnouncesItself(t *testing.T) {
 		wantOut  string
 		wantErr  string
 	}{
-		"validate": {[]string{"validate", filepath.Join(examples, "policy.json")}, 0, "policy valid\n", noticeLine + "\n"},
+		"validate": {[]string{"validate", policyWithoutSet(t)}, 0, "policy valid\n", noticeLine + "\n"},
 		"validate a policy with an unknown scope ID": {[]string{"validate", unknownScope}, 0, "policy valid\n", noticeLine + "\n"},
 		"validate an invalid policy":                 {[]string{"validate", invalid}, 2, "", "invalid policy: rule bad: unsupported matcher \"regex\"\n" + noticeLine + "\n"},
 	}
@@ -210,7 +269,8 @@ func TestEvalWithInventoryChecksTheContext(t *testing.T) {
 		t.Errorf("without the device the decision differs; got exit %d, stdout %q, stderr %q", code, stdout, stderr)
 	}
 	// Without an inventory there is nothing to check the context against; that path says so.
-	if code, _, stderr := eval(nil, `{"device_id":"hk-server-99","region":"HK"}`); code != 0 || stderr != noticeLine+"\n" {
+	context := writeFile(t, "context.json", `{"device_id":"hk-server-99","region":"HK"}`)
+	if code, _, stderr := cli(t, "eval", policyWithoutSet(t), context, destination); code != 0 || stderr != noticeLine+"\n" {
 		t.Errorf("without inventory: want exit 0 and only the notice on stderr, got exit %d, stderr %q", code, stderr)
 	}
 }
