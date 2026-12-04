@@ -82,8 +82,10 @@ type DestinationSet struct {
 	Matchers      []policy.Matcher `json:"matchers"`
 }
 
-// Inventory is immutable once New has returned it. Accessors return copies, so changing a result
-// never changes the inventory.
+// Inventory is built by New. After New has returned, nothing in the package writes the data it was
+// built from, and accessors return copies, so changing a result never changes the inventory. The
+// holder of the value can still assign another inventory over the object; a Binding keeps a copy
+// of its own, see Compile.
 type Inventory struct {
 	regions  []string
 	groups   []string

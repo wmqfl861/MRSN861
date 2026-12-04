@@ -39,7 +39,7 @@ Package `internal/inventory`. Schema version 1. The shipped example is `examples
 }
 ```
 
-`Parse` reads the document and rejects unknown fields, trailing content and duplicate keys, including keys that differ only by case. `New` validates it against the region registry and returns an `Inventory` that cannot change afterwards: every accessor returns a copy.
+`Parse` reads the document and rejects unknown fields, trailing content and duplicate keys, including keys that differ only by case. `New` validates it against the region registry and returns an `Inventory`. After `New` has returned, nothing in the package writes the data a constructed inventory was built from, and every accessor returns a copy, so changing a result never changes the inventory. The holder of the value can still overwrite the object itself, for example by assigning a reloaded inventory over it; another reader of the same object then sees the new state. A binding does not: it keeps its own copy (see Binding).
 
 ## Devices
 - `id` is the MRSN device ID: it must match `^[A-Za-z0-9_-]{1,128}$`, it is listed once, and it is neither the substrate peer ID nor an address. Enrollment binds a request to this ID; the inventory is where a second device with the same ID is refused.

@@ -59,10 +59,10 @@ func observe(req *egress.Request) {
 	}
 }
 
-// A decision is made for the device that will use it. The rule is scoped to hk-server-02. Another
-// ordinary server that is granted the same primary gets its own decision for the same
-// destination: the rule does not reach it, and there is no request to build. A decision therefore
-// cannot be made for one device and handed to another.
+// The binding evaluates for the device passed to it and names that same device as the source of
+// the request. The rule is scoped to hk-server-02. Another ordinary server that is granted the
+// same primary gets its own decision for the same destination: the rule does not reach it, and
+// there is no request to build.
 func TestBindingEvaluatesForTheDeviceThatUsesTheRequest(t *testing.T) {
 	inv := selectionFleet(t)
 	b, err := inv.Compile(selectionPolicy())
@@ -247,10 +247,11 @@ func TestBindingLeavesTheFamilyOfANameToTheCaller(t *testing.T) {
 }
 
 // The compiler does not count the gateways of a rule as devices that can use it, because the
-// selector refuses a FIXED request whose source is one of the configured gateways. The rule is
-// scoped to the region that the primary gateway shares with the ordinary server: only its being
-// the rule's own gateway keeps the primary from counting as a user of the backup. A backup that
-// only the primary gateway is granted is refused before anything can be bound.
+// selector refuses, once the request reaches the selection of a gateway, a FIXED request whose
+// source is one of the configured gateways. The rule is scoped to the region that the primary
+// gateway shares with the ordinary server: only its being the rule's own gateway keeps the
+// primary from counting as a user of the backup. A backup that only the primary gateway is
+// granted is refused before anything can be bound.
 func TestTheGatewaysOfARuleAreNotTheDevicesThatUseIt(t *testing.T) {
 	inv := selectionFleet(t, func(f *File) {
 		f.EgressGrants = []Grant{{Source: "hk-server-02", Gateway: "hk-egress-01"}, {Source: "hk-egress-01", Gateway: "hk-egress-02"}}
@@ -267,6 +268,10 @@ func TestTheGatewaysOfARuleAreNotTheDevicesThatUseIt(t *testing.T) {
 // keeps the grants of its binding. A request it builds after the change is made from the same
 // inventory as before, also when the reload assigns the new inventory over the old object. Who
 // reloads the inventory compiles a new binding and retires the old one.
+//
+// The reload changes two things, so that a gateway state read from the wrong generation and a
+// grant read from the wrong generation are told apart: it disables the primary gateway, and it
+// revokes a grant that the rule does not depend on, that of my-server-01 to the primary.
 func TestABindingKeepsWhatItWasMadeFrom(t *testing.T) {
 	inv := selectionFleet(t)
 	old, err := inv.Compile(selectionPolicy())
@@ -279,17 +284,34 @@ func TestABindingKeepsWhatItWasMadeFrom(t *testing.T) {
 		t.Fatalf("want a request, got %+v, %v", before, err)
 	}
 	observe(before)
+	revoked := func(req *egress.Request) bool {
+		return req.GatewayAuthorizations["my-server-01"]["hk-egress-01"]
+	}
 
-	// The reload disables the primary gateway, and assigns the new inventory over the old object.
-	reloaded := selectionFleet(t, func(f *File) { f.Devices[1].Egress.Enabled = false })
+	// The reload disables the primary gateway, revokes a grant, and assigns the new inventory
+	// over the old object.
+	reloaded := selectionFleet(t, func(f *File) {
+		f.Devices[1].Egress.Enabled = false
+		var kept []Grant
+		for _, g := range f.EgressGrants {
+			if g != (Grant{Source: "my-server-01", Gateway: "hk-egress-01"}) {
+				kept = append(kept, g)
+			}
+		}
+		f.EgressGrants = kept
+	})
 	*inv = *reloaded
 
-	// The request returned before the reload still selects the primary.
+	// The request returned before the reload still selects the primary, with the grants it was
+	// made with.
 	if got, err := egress.Select(*before); err != nil || got.GatewayID != "hk-egress-01" {
 		t.Errorf("a request returned before the reload: want the primary, got %+v, %v", got, err)
 	}
+	if !revoked(before) {
+		t.Error("a request returned before the reload keeps the grant it was made with")
+	}
 	// A request the old binding builds after the reload is made from what the binding was made
-	// from, not from the reloaded inventory.
+	// from, not from the reloaded inventory: neither its gateway states nor its grants.
 	_, fresh, err := old.Request("hk-server-02", inSet)
 	if err != nil || fresh == nil {
 		t.Fatalf("want a request, got %+v, %v", fresh, err)
@@ -298,8 +320,11 @@ func TestABindingKeepsWhatItWasMadeFrom(t *testing.T) {
 	if got, err := egress.Select(*fresh); err != nil || got.GatewayID != "hk-egress-01" {
 		t.Errorf("after an in-place reload: the old binding must still be made from its own inventory, got %+v, %v", got, err)
 	}
+	if !revoked(fresh) {
+		t.Error("a request the old binding builds after the reload keeps the grant of the inventory it was made from")
+	}
 	// A binding compiled after the reload is made from the reloaded inventory: the primary is
-	// disabled there, and the backup carries the traffic.
+	// disabled there, the backup carries the traffic, and the grant is gone.
 	newer, err := inv.Compile(selectionPolicy())
 	if err != nil {
 		t.Fatal(err)
@@ -311,5 +336,8 @@ func TestABindingKeepsWhatItWasMadeFrom(t *testing.T) {
 	observe(req)
 	if got, err := egress.Select(*req); err != nil || got.GatewayID != "hk-egress-02" {
 		t.Errorf("a binding of the reloaded inventory: want the backup, got %+v, %v", got, err)
+	}
+	if revoked(req) {
+		t.Error("a binding of the reloaded inventory must not carry the revoked grant")
 	}
 }
