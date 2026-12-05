@@ -105,20 +105,37 @@ eval is the short spelling of evaluate. Flags come before the files. --inventory
 
 // Run is the command. name is what it was called as, for the usage; args are the arguments
 // without it.
+//
+// The verb is read before any flag is. So help, wherever it is asked for, is the usage on
+// stdout and exit 0, and a verb the command does not have is refused with the help flag as
+// without it.
 func Run(name string, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		fmt.Fprintln(stderr, usageFor(name))
 		return 2
 	}
-	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
+	cmd := args[0]
+	switch cmd {
+	case "help", "-h", "--help":
+		fmt.Fprintln(stdout, usageFor(name))
+		return 0
+	case "validate", "eval", "evaluate":
+	default:
+		return fail(stderr, "unknown command %q", cmd)
+	}
+	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	fs.Usage = func() { fmt.Fprintln(stderr, usageFor(name)) }
+	// The usage is printed where the outcome wants it: on stdout for help, on stderr for an
+	// error. The flag package prints it itself for both.
+	fs.Usage = func() {}
 	inventoryPath := fs.String("inventory", "", "fleet inventory file: every device with its region, groups and roles")
 	regionsPath := fs.String("regions", "", "region registry file; required together with -inventory")
 	if err := fs.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprintln(stdout, usageFor(name))
 			return 0
 		}
+		fmt.Fprintln(stderr, usageFor(name))
 		return 2
 	}
 	// A flag that was passed with an empty value is not a flag that was left out. An automation
@@ -135,15 +152,10 @@ func Run(name string, args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(stderr, "%v", err)
 	}
-	cmd, files := args[0], fs.Args()
-	var want int
-	switch cmd {
-	case "validate":
+	files := fs.Args()
+	want := 3 // evaluate: a policy, a context and a destination
+	if cmd == "validate" {
 		want = 1
-	case "eval", "evaluate":
-		want = 3
-	default:
-		return fail(stderr, "unknown command %q", cmd)
 	}
 	if len(files) != want {
 		if want == 3 && len(files) < want {

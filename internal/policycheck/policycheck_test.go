@@ -547,20 +547,49 @@ func TestUsageErrors(t *testing.T) {
 		args    []string
 		wantErr string
 	}{
-		"no arguments":               {[]string{}, "usage: mrsn-policy-check"},
-		"unknown command":            {[]string{"check", policyPath}, `unknown command "check"`},
-		"validate without a file":    {[]string{"validate"}, "usage: mrsn-policy-check"},
-		"validate with a spare file": {[]string{"validate", policyPath, policyPath}, "usage: mrsn-policy-check"},
-		"eval without destination":   {[]string{"eval", policyPath, policyPath}, "eval requires context.json and destination.json"},
-		"inventory without regions":  {[]string{"validate", "--inventory", filepath.Join(examples, "inventory.json"), policyPath}, "--inventory requires --regions"},
-		"regions without inventory":  {[]string{"validate", "--regions", regionsFile, policyPath}, "--regions is only used together with --inventory"},
-		"unknown flag":               {[]string{"validate", "--bogus", policyPath}, "flag provided but not defined"},
-		"missing policy file":        {[]string{"validate", filepath.Join(t.TempDir(), "missing.json")}, "read "},
+		"no arguments":                    {[]string{}, "usage: mrsn-policy-check"},
+		"unknown command":                 {[]string{"check", policyPath}, `unknown command "check"`},
+		"unknown command asking for help": {[]string{"check", "--help"}, `unknown command "check"`},
+		"validate without a file":         {[]string{"validate"}, "usage: mrsn-policy-check"},
+		"validate with a spare file":      {[]string{"validate", policyPath, policyPath}, "usage: mrsn-policy-check"},
+		"eval without destination":        {[]string{"eval", policyPath, policyPath}, "eval requires context.json and destination.json"},
+		"inventory without regions":       {[]string{"validate", "--inventory", filepath.Join(examples, "inventory.json"), policyPath}, "--inventory requires --regions"},
+		"regions without inventory":       {[]string{"validate", "--regions", regionsFile, policyPath}, "--regions is only used together with --inventory"},
+		"unknown flag":                    {[]string{"validate", "--bogus", policyPath}, "flag provided but not defined"},
+		"missing policy file":             {[]string{"validate", filepath.Join(t.TempDir(), "missing.json")}, "read "},
 	}
 	for name, tc := range cases {
 		code, stdout, stderr := cli(t, tc.args...)
 		if code != 2 || stdout != "" || !strings.Contains(stderr, tc.wantErr) {
 			t.Errorf("%s: want exit 2 and stderr containing %q, got exit %d, stdout %q, stderr %q", name, tc.wantErr, code, stdout, stderr)
+		}
+	}
+}
+
+// Asking for help is not a usage error. Under either name, help is the usage on stdout and exit
+// 0: before the verb, and after a verb the command has, wherever it stands among the flags. A
+// verb the command does not have is refused with the help flag as without it, because the verb
+// is read before any flag is: help cannot tell a misspelt verb from a right one.
+func TestHelpIsOnStdoutAndIsNotAUsageError(t *testing.T) {
+	asks := map[string][]string{
+		"the short flag": {"-h"},
+		"the long flag":  {"--help"},
+		"the word":       {"help"},
+		"after validate": {"validate", "--help"},
+		"after evaluate": {"evaluate", "-h"},
+		"after eval":     {"eval", "-h"},
+		"after a flag":   {"evaluate", "--inventory", "inventory.json", "-h"},
+	}
+	for _, name := range []string{"mrsn-policy-check", "mrsn policy"} {
+		for ask, args := range asks {
+			if code, stdout, stderr := cliAs(t, name, args...); code != 0 || stdout != usageFor(name)+"\n" || stderr != "" {
+				t.Errorf("%s, help %s: want the usage on stdout and exit 0, got exit %d, stdout %q, stderr %q", name, ask, code, stdout, stderr)
+			}
+		}
+		for _, verb := range []string{"check", "Validate", "evaluat"} {
+			if code, stdout, stderr := cliAs(t, name, verb, "--help"); code != 2 || stdout != "" || stderr != `unknown command "`+verb+`"`+"\n" {
+				t.Errorf("%s %s --help: want the unknown verb refused as without the flag, got exit %d, stdout %q, stderr %q", name, verb, code, stdout, stderr)
+			}
 		}
 	}
 }

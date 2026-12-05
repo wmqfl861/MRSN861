@@ -320,7 +320,6 @@ func TestDoctorUsageErrors(t *testing.T) {
 		{name: "URL with credentials", args: []string{"-url", "https://user:pass@netbird.example.test"}, env: withToken(), stderrHas: "userinfo"},
 		{name: "token as a flag", args: []string{"-url", srv.URL, "-token", token}, env: withToken(), stderrHas: "invalid arguments"},
 		{name: "malformed flag with credential text", args: []string{"---" + token}, env: withToken(), stderrHas: "invalid arguments"},
-		{name: "help", args: []string{"-h"}, env: withToken(), stderrHas: "Usage:"},
 		{name: "unexpected argument", args: []string{"-url", srv.URL, "extra"}, env: withToken(), stderrHas: "Usage:"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -338,5 +337,21 @@ func TestDoctorUsageErrors(t *testing.T) {
 				t.Errorf("stderr echoes credentials: %q", out.stderr)
 			}
 		})
+	}
+}
+
+// Asking for help is not a usage error: the usage is on stdout, the exit status is 0, and the
+// token is not looked for. So it is under either name the command has, wherever the help stands
+// among the arguments.
+func TestDoctorHelpIsOnStdout(t *testing.T) {
+	for name, want := range map[string]string{"": "mrsn-substrate-doctor", "mrsn substrate doctor": "mrsn substrate doctor"} {
+		for _, args := range [][]string{{"-h"}, {"--help"}, {"help"}, {"-url", "https://netbird.example.test", "-h"}} {
+			var lookups int
+			var stdout, stderr bytes.Buffer
+			code := Run(args, Command{Name: name, Getenv: func(string) string { lookups++; return "" }, Stdout: &stdout, Stderr: &stderr})
+			if code != exitPass || lookups != 0 || stdout.String() != usageFor(want) || stderr.Len() != 0 {
+				t.Errorf("%q, %v: want the usage on stdout, exit 0 and no lookup of the token, got exit %d, %d lookups, stdout %q, stderr %q", name, args, code, lookups, stdout.String(), stderr.String())
+			}
+		}
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/wmqfl861/MRSN861/internal/netbird"
@@ -55,10 +56,17 @@ type Command struct {
 }
 
 // Run is the command: args are the arguments without the program name.
+//
+// Asking for help is not a usage error: the usage is on stdout, the exit status is 0, and the
+// token is not looked for.
 func Run(args []string, cmd Command) int {
 	name := cmd.Name
 	if name == "" {
 		name = "mrsn-substrate-doctor"
+	}
+	if len(args) > 0 && slices.Contains([]string{"help", "-h", "--help"}, args[0]) {
+		fmt.Fprint(cmd.Stdout, usageFor(name))
+		return exitPass
 	}
 	flags := flag.NewFlagSet(name, flag.ContinueOnError)
 	// The flag parser echoes invalid arguments; do not surface potentially secret text.
@@ -66,9 +74,11 @@ func Run(args []string, cmd Command) int {
 	flags.Usage = func() {}
 	baseURL := flags.String("url", "", "https base URL of the NetBird management API")
 	if err := flags.Parse(args); err != nil {
-		if err != flag.ErrHelp {
-			fmt.Fprintf(cmd.Stderr, "%s: invalid arguments\n", name)
+		if err == flag.ErrHelp {
+			fmt.Fprint(cmd.Stdout, usageFor(name))
+			return exitPass
 		}
+		fmt.Fprintf(cmd.Stderr, "%s: invalid arguments\n", name)
 		fmt.Fprint(cmd.Stderr, usageFor(name))
 		return exitUsage
 	}

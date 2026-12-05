@@ -62,6 +62,42 @@ func TestHelpIsOnStdoutAndAUsageErrorOnStderr(t *testing.T) {
 	}
 }
 
+// Help is asked for the same way under every command, and answered the same way: the usage on
+// stdout, exit 0, and no credential looked for. A subcommand a command does not have is refused
+// with the help flag as without it.
+func TestEveryCommandAnswersHelpOnStdout(t *testing.T) {
+	asks := map[string]struct {
+		args []string
+		says string
+	}{
+		"policy":              {[]string{"policy", "-h"}, "usage: mrsn policy validate"},
+		"policy validate":     {[]string{"policy", "validate", "--help"}, "usage: mrsn policy validate"},
+		"policy evaluate":     {[]string{"policy", "evaluate", "-h"}, "usage: mrsn policy validate"},
+		"inventory reconcile": {[]string{"inventory", "reconcile", "--help"}, "usage: mrsn inventory reconcile"},
+		"substrate doctor":    {[]string{"substrate", "doctor", "-h"}, "Usage:\n  mrsn substrate doctor -url"},
+	}
+	for name, tc := range asks {
+		var stdout, stderr bytes.Buffer
+		code := run(tc.args, command{getenv: func(string) string {
+			t.Errorf("%s: help must not look for a credential", name)
+			return ""
+		}, stdout: &stdout, stderr: &stderr})
+		if code != 0 || stderr.Len() != 0 || !strings.Contains(stdout.String(), tc.says) {
+			t.Errorf("%s: want the usage on stdout and exit 0, got exit %d, stdout %q, stderr %q", name, code, stdout.String(), stderr.String())
+		}
+	}
+	refused := map[string][]string{
+		"an unknown policy verb": {"policy", "check", "--help"},
+		"inventory without one":  {"inventory", "--help"},
+		"substrate without one":  {"substrate", "--help"},
+	}
+	for name, args := range refused {
+		if code, stdout, stderr := cli(t, args...); code != 2 || stdout != "" || stderr == "" {
+			t.Errorf("%s: want exit 2 and nothing on stdout, got exit %d, stdout %q, stderr %q", name, code, stdout, stderr)
+		}
+	}
+}
+
 // `mrsn policy` is the command that is also kept as mrsn-policy-check. It answers the same, and
 // a usage error inside it names `mrsn policy`.
 func TestPolicyIsThePolicyCommand(t *testing.T) {
@@ -71,11 +107,12 @@ func TestPolicyIsThePolicyCommand(t *testing.T) {
 		t.Fatalf("policy validate: want exit 0 and a valid policy, got exit %d, stdout %q, stderr %q", code, stdout, stderr)
 	}
 	files := []string{policyPath, filepath.Join(examples, "context.json"), filepath.Join(examples, "destination.json")}
-	_, stdout, stderr = cli(t, append(append([]string{"policy", "evaluate"}, inventoryFlags...), files...)...)
+	code, stdout, stderr = cli(t, append(append([]string{"policy", "evaluate"}, inventoryFlags...), files...)...)
+	evaluateCode := code
 	var oldStdout, oldStderr bytes.Buffer
 	oldCode := policycheck.Run("mrsn-policy-check", append(append([]string{"eval"}, inventoryFlags...), files...), &oldStdout, &oldStderr)
-	if code != 0 || stderr != "" || oldCode != 0 || stdout == "" || stdout != oldStdout.String() {
-		t.Errorf("policy evaluate must answer what mrsn-policy-check eval answers:\nmrsn: %q, %v\nold:  %q, %v", stdout, stderr, oldStdout.String(), oldStderr.String())
+	if evaluateCode != 0 || oldCode != 0 || stderr != "" || stdout == "" || stdout != oldStdout.String() {
+		t.Errorf("policy evaluate must answer what mrsn-policy-check eval answers, and both must succeed:\nmrsn: exit %d, %q, %v\nold:  exit %d, %q, %v", evaluateCode, stdout, stderr, oldCode, oldStdout.String(), oldStderr.String())
 	}
 	code, stdout, stderr = cli(t, "policy")
 	if code != 2 || stdout != "" || !strings.HasPrefix(stderr, "usage: mrsn policy validate ") || !strings.HasSuffix(stderr, "eval is the short spelling of evaluate. Flags come before the files. --inventory requires --regions: region codes come from the region registry.\n") {
