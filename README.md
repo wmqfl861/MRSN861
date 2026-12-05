@@ -66,7 +66,7 @@ echo $?   # 0 the two agree, 1 they disagree, 2 a usage error or an input the co
 ```
 The last line is for looking at the status of the command in an interactive shell. A script whose own exit status should be the command's does not print it: it captures it (`status=$?`) and exits with it.
 
-To see what the enrollment database holds, as JSON and oldest first; here for one device only. The database is read and not changed. When the reconciliation refuses a record it names it, and this shows it with what is wrong with it:
+To see what the enrollment database holds, as JSON and oldest first; here for one device only. The database is read and not changed. When the reconciliation refuses a record it names it by its request ID, and this shows it with what is wrong with it. With each request comes `evidence`, `valid` or the reason the stored record is refused. `valid` says that the check takes the record; it is not proof of where the record came from:
 ```bash
 ./mrsn enrollment list --enrollment-db enrollment.db --device hk-server-02
 ```
