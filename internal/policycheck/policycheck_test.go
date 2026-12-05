@@ -1,4 +1,4 @@
-package main
+package policycheck
 
 import (
 	"bytes"
@@ -23,9 +23,41 @@ const (
 
 func cli(t *testing.T, args ...string) (int, string, string) {
 	t.Helper()
+	return cliAs(t, "mrsn-policy-check", args...)
+}
+
+// cliAs runs the command under the given name: it is reached as mrsn-policy-check and as
+// `mrsn policy`.
+func cliAs(t *testing.T, name string, args ...string) (int, string, string) {
+	t.Helper()
 	var stdout, stderr bytes.Buffer
-	code := run(args, &stdout, &stderr)
+	code := Run(name, args, &stdout, &stderr)
 	return code, stdout.String(), stderr.String()
+}
+
+// The command is reached under two names. Its usage names the one it was called as, and
+// evaluate is the spelling the usage shows; eval is accepted as its short form.
+func TestTheCommandNamesItselfAfterItsCaller(t *testing.T) {
+	for _, name := range []string{"mrsn-policy-check", "mrsn policy"} {
+		code, stdout, stderr := cliAs(t, name)
+		if code != 2 || stdout != "" {
+			t.Errorf("%s: without arguments: want exit 2 and nothing on stdout, got exit %d, stdout %q", name, code, stdout)
+		}
+		for _, want := range []string{"usage: " + name + " validate ", name + " evaluate ", "eval is the short spelling of evaluate"} {
+			if !strings.Contains(stderr, want) {
+				t.Errorf("%s: usage must contain %q, got %q", name, want, stderr)
+			}
+		}
+	}
+	files := []string{filepath.Join(examples, "policy.json"), filepath.Join(examples, "context.json"), filepath.Join(examples, "destination.json")}
+	_, short, _ := cli(t, append(append([]string{"eval"}, inventoryFlags...), files...)...)
+	_, long, _ := cli(t, append(append([]string{"evaluate"}, inventoryFlags...), files...)...)
+	if short == "" || short != long {
+		t.Errorf("evaluate must be the same command as eval:\n%q\n%q", short, long)
+	}
+	if _, stdout, stderr := cli(t, "evaluate", filepath.Join(examples, "policy.json")); stderr == "" || !strings.Contains(stderr, "evaluate requires context.json and destination.json") {
+		t.Errorf("evaluate without its files: want the usage error under its own name, got %q, stderr %q", stdout, stderr)
+	}
 }
 
 func writeFile(t *testing.T, name, content string) string {
@@ -515,20 +547,52 @@ func TestUsageErrors(t *testing.T) {
 		args    []string
 		wantErr string
 	}{
-		"no arguments":               {[]string{}, "usage: mrsn-policy-check"},
-		"unknown command":            {[]string{"check", policyPath}, `unknown command "check"`},
-		"validate without a file":    {[]string{"validate"}, "usage: mrsn-policy-check"},
-		"validate with a spare file": {[]string{"validate", policyPath, policyPath}, "usage: mrsn-policy-check"},
-		"eval without destination":   {[]string{"eval", policyPath, policyPath}, "eval requires context.json and destination.json"},
-		"inventory without regions":  {[]string{"validate", "--inventory", filepath.Join(examples, "inventory.json"), policyPath}, "--inventory requires --regions"},
-		"regions without inventory":  {[]string{"validate", "--regions", regionsFile, policyPath}, "--regions is only used together with --inventory"},
-		"unknown flag":               {[]string{"validate", "--bogus", policyPath}, "flag provided but not defined"},
-		"missing policy file":        {[]string{"validate", filepath.Join(t.TempDir(), "missing.json")}, "read "},
+		"no arguments":                    {[]string{}, "usage: mrsn-policy-check"},
+		"unknown command":                 {[]string{"check", policyPath}, `unknown command "check"`},
+		"unknown command asking for help": {[]string{"check", "--help"}, `unknown command "check"`},
+		"validate without a file":         {[]string{"validate"}, "usage: mrsn-policy-check"},
+		"validate with a spare file":      {[]string{"validate", policyPath, policyPath}, "usage: mrsn-policy-check"},
+		"eval without destination":        {[]string{"eval", policyPath, policyPath}, "eval requires context.json and destination.json"},
+		"inventory without regions":       {[]string{"validate", "--inventory", filepath.Join(examples, "inventory.json"), policyPath}, "--inventory requires --regions"},
+		"regions without inventory":       {[]string{"validate", "--regions", regionsFile, policyPath}, "--regions is only used together with --inventory"},
+		"unknown flag":                    {[]string{"validate", "--bogus", policyPath}, "flag provided but not defined"},
+		"help after a file is a file":     {[]string{"validate", policyPath, "--help"}, "usage: mrsn-policy-check"},
+		"a file called help":              {[]string{"validate", "help"}, "read help"},
+		"missing policy file":             {[]string{"validate", filepath.Join(t.TempDir(), "missing.json")}, "read "},
 	}
 	for name, tc := range cases {
 		code, stdout, stderr := cli(t, tc.args...)
 		if code != 2 || stdout != "" || !strings.Contains(stderr, tc.wantErr) {
 			t.Errorf("%s: want exit 2 and stderr containing %q, got exit %d, stdout %q, stderr %q", name, tc.wantErr, code, stdout, stderr)
+		}
+	}
+}
+
+// Asking for help is not a usage error. Under either name, help is the usage on stdout and exit
+// 0: `help` before the verb, and `-h` or `--help` before the verb or among the flags after it.
+// A verb the command does not have is refused with the help flag as without it, because the verb
+// is read before any flag is: help cannot tell a misspelt verb from a right one. After the first
+// file, a `--help` is a file name, and a file may be called help.
+func TestHelpIsOnStdoutAndIsNotAUsageError(t *testing.T) {
+	asks := map[string][]string{
+		"the short flag": {"-h"},
+		"the long flag":  {"--help"},
+		"the word":       {"help"},
+		"after validate": {"validate", "--help"},
+		"after evaluate": {"evaluate", "-h"},
+		"after eval":     {"eval", "-h"},
+		"after a flag":   {"evaluate", "--inventory", "inventory.json", "-h"},
+	}
+	for _, name := range []string{"mrsn-policy-check", "mrsn policy"} {
+		for ask, args := range asks {
+			if code, stdout, stderr := cliAs(t, name, args...); code != 0 || stdout != usageFor(name)+"\n" || stderr != "" {
+				t.Errorf("%s, help %s: want the usage on stdout and exit 0, got exit %d, stdout %q, stderr %q", name, ask, code, stdout, stderr)
+			}
+		}
+		for _, verb := range []string{"check", "Validate", "evaluat"} {
+			if code, stdout, stderr := cliAs(t, name, verb, "--help"); code != 2 || stdout != "" || stderr != `unknown command "`+verb+`"`+"\n" {
+				t.Errorf("%s %s --help: want the unknown verb refused as without the flag, got exit %d, stdout %q, stderr %q", name, verb, code, stdout, stderr)
+			}
 		}
 	}
 }

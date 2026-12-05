@@ -37,9 +37,13 @@ jobs:
       - run: go vet ./...
       - run: go test -race -count=1 ./...
       # With the inventory and the region registry every scope ID of the policy and of the
-      # evaluation context must be known; without them an unknown ID compiles and never matches.
+      # evaluation context must be known; without them nothing checks it, and a rule scoped to
+      # an ID that exists nowhere matches a context that claims the same ID.
       - run: go run ./cmd/mrsn-policy-check validate --inventory examples/inventory.json --regions configs/regions.json examples/policy.json
       - run: go run ./cmd/mrsn-policy-check eval --inventory examples/inventory.json --regions configs/regions.json examples/policy.json examples/context.json examples/destination.json
+      # The same two commands under the mrsn command, which is the front door.
+      - run: go run ./cmd/mrsn policy validate --inventory examples/inventory.json --regions configs/regions.json examples/policy.json
+      - run: go run ./cmd/mrsn policy evaluate --inventory examples/inventory.json --regions configs/regions.json examples/policy.json examples/context.json examples/destination.json
   lint:
     name: staticcheck and govulncheck
     runs-on: ubuntu-latest

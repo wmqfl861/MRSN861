@@ -3,7 +3,9 @@
 ## Current status (2026-12-05)
 The [independent code review](INDEPENDENT-CODE-REVIEW-2026-12-03.md) identified CR-01 through CR-25. The first repair pass ended at `83e6f2f` on the local branch `fix/code-review-2026-12-04`. Five further read-only Codex reviews each led to fixes; the sixth, of `cd63e12`, recommended merging the local code with no high- or medium-priority blockers outstanding. None of the reviews executed tests, and none covered live integration. See the review sections below for what each pass found and what remains a release gate.
 
-The first development increment after that pass, the fleet inventory, is recorded in its own section below. Neither branch is pushed: the push of the fix branch was refused by GitHub because the local credential has no `workflow` scope and the branch changes workflow files.
+The first development increment after that pass, the fleet inventory, is recorded in its own section below, with the second one, the `mrsn` command and the reconciliation. On 2026-12-05 the owner granted the `workflow` scope to the local credential, without which GitHub had refused the push of these branches, and the three branches were pushed: [pull request 2](https://github.com/wmqfl861/MRSN861/pull/2) for the repair pass, [3](https://github.com/wmqfl861/MRSN861/pull/3) for the inventory layer and [4](https://github.com/wmqfl861/MRSN861/pull/4) for the second increment. Nothing is merged: that waits for the owner.
+
+The second increment was reviewed five times after that push, rounds 13 to 17. The last recommends merging it, on one condition that only the owner can confirm; it is stated under "Open for the owner" below. The commits of those rounds were pushed later on 2026-12-05, and the hosted checks ran on them; see the last section.
 
 This section tracks implementation and verification separately. The original review follows below the history line, unchanged.
 
@@ -51,9 +53,83 @@ Decisions made in the increment without asking the owner, reported so that they 
 - An egress decision that no winning rule names a set for cannot be turned into a selector request: a rule with explicit matchers alone, or a bare `any` rule. The shipped policy therefore matches every egress rule by set, and the permissive mode of the CLI, which has no inventory, cannot read it; the commands say so.
 
 ### Verification of the inventory layer (`f32faf8`)
-A detached checkout on Windows amd64 with Go 1.26.11 passed `gofmt -l`, `go mod tidy -diff`, `go mod verify`, `go build`, `go vet`, `go test -race -count=1 ./...`, staticcheck, actionlint, both `mrsn-policy-check` commands on `examples/` with the inventory and the region registry, and govulncheck v1.10.0, which found no vulnerability. The same commit built without cgo for windows and for linux/amd64, and its tests passed with Go 1.26.0. The reports of the twelve Codex reviews are not part of the repository; this table is the record.
+A detached checkout on Windows amd64 with Go 1.26.11 passed `gofmt -l`, `go mod tidy -diff`, `go mod verify`, `go build`, `go vet`, `go test -race -count=1 ./...`, staticcheck, actionlint, both `mrsn-policy-check` commands on `examples/` with the inventory and the region registry, and govulncheck v1.10.0, which found no vulnerability. The same commit built without cgo for windows and for linux/amd64, and its tests passed with Go 1.26.0. The reports of the Codex reviews are not part of the repository; the tables are the record.
 
-Not verified: hosted CI, because the branch is not pushed; any execution on Linux, which was only cross-built; a live NetBird instance; a host firewall; the reconciliation of the inventory with the enrollment records.
+Not verified: a live NetBird instance; a host firewall; the reconciliation of the inventory with the enrollment records, which the second increment adds as a check. Hosted CI and Linux: see the last section of this record.
+
+### Development after the review: the `mrsn` command and the reconciliation (`feature/enrollment-reconcile`)
+The second increment follows the inventory. The two commands of the repair pass run behind one `mrsn` command; `mrsn-policy-check` and `mrsn-substrate-doctor` stay as wrappers of a few lines, under the names the CI and the runbooks use ([CONTROL-API](../04-interfaces/CONTROL-API.md)). [RECONCILE](../08-implementation/RECONCILE.md) is the check that the inventory, the desired state, agrees with the enrollment records, the evidence of approval: every device the inventory gives roles to has one `ACTIVE` request that approved exactly those roles, and no device with an `ACTIVE` request is missing from the inventory. `mrsn inventory reconcile` reads a store and changes nothing: not the inventory, not the store, not the substrate. The enrollment contract gained the reads a command uses on a store it must not change ([ENROLLMENT-STATE-MACHINE](../08-implementation/ENROLLMENT-STATE-MACHINE.md), "Reading the store").
+
+| Commit | Step |
+| --- | --- |
+| `b2a38cf`, `540a7db` | the logic of the two commands moves into `internal/policycheck` and `internal/substratedoctor`; `cmd/mrsn` dispatches `policy validate`, `policy evaluate` and `substrate doctor` |
+| `4c7ac05`, `77e7869`, `9826621` | `Lister`, a store that lists its requests; `internal/reconcile`; an opener for a database to read |
+| `9ede582`, `3b9c5ff` | one loader for the inventory and its region registry; `mrsn inventory reconcile` |
+| `a3ee67c`, `f29bd88` | the contracts; the two policy commands under `mrsn` in CI |
+| `1e71814`, `0b03645`, `12b1615` | review 13: `ValidRecord`; `Check` compares records and refuses one the lifecycle could not have written; `ReadCurrent` reads one state of a store at the current schema |
+| `c979fb8`, `729c2d9` | review 13: the verb is read before the flags, and help is on stdout; the documents say what is read and whose exit code the command reports |
+| `a5cde33`, `b37d9d2` | own pass before review 14: the reader takes what the service writes and what `Init` leaves alone; the usage says what exit 2 covers |
+| `f1b48b4`, `e25b08b`, `138b6d3`, `b75f794` | review 14: a request that has not ended carries no evidence of an end; the service refuses the zero time; a copy to read is a backup; `List` is the gated read |
+| `2c18f64`, `eea2696` | review 14: a read takes no lock to write with; help, the doctor's exit codes, and the roles nothing acts on |
+| `4137435`, `db3237b`, `627bd12` | review 15: a request issued at no time, and an activation that drops a stray actor (dropped again in `8b40499`); the read tests do not pass for nothing; when the file alone is the store |
+| `8b40499`, `257c22e`, `9ebd8c3` | review 16: a stray actor is held against no live record, and a live record the reader refuses can be ended through the service; the schema is checked and the rows are read in one state; what the file holds while connections are open |
+| `98d78dc` | review 17: what the repository can say about databases the reader would refuse |
+
+### Codex reviews of the reconciliation
+Five read-only reviews more, each of the range produced by the one before, handled as the six before them. One difference: before the range of review 14 was sent, it was read once more in the main session, and two findings of that pass were fixed first (`a5cde33`, `b37d9d2`). None of the reviews executed tests.
+
+| Round | Range | Recommendation | Findings | Fixed by |
+| --- | --- | --- | --- | --- |
+| 13 | `0940e4b..f29bd88` | hold | 1 high: `List` read one request at a time, so a store changing under it could report agreement on two requests that were never `ACTIVE` together. 4 medium: an `ACTIVE` row without approval evidence passed, and the test fixture of the command was such a row; a version marker of the current version over an incomplete request table answered with an empty store, and `Check` took a store, so the version gate could be skipped; the read-only guarantee was overstated and the side-file assertion checked the wrong path; the README example ran the command under `go run`, which reports every non-zero exit as 1. 4 low: the marker that says 0; a claim about `Init` on a read-only connection; findings that carried a request ID and the roles a request approved; help that answered an unknown verb; a document that said an ended request holds nothing. | `1e71814` to `729c2d9` |
+| 14 | `0b69427..b37d9d2` | hold | No high. 4 medium: a live record that carried the evidence of an end was taken; the service wrote a time the reader refused; "read a copy" did not say how the copy is taken, and a copy of the file alone reports an earlier state; the version gate was the command's only, since `List` read any schema. 5 low: a read that could hold a write lock; help described more widely than it is answered; unquoted identifiers in a refusal and a "latest" that depended on the order of the records; two tests that could pass after a regression; two documents that misled. | `f1b48b4` to `eea2696` |
+| 15 | `b37d9d2..eea2696` | hold | No high. 1 medium: a row the migration kept could carry a stray actor into `ACTIVE`, which the reader then refused. 4 low: a request issued at no time; a concurrency test that could pass for nothing; a claim about when the file alone is the store; the doctor example under `go run`. | `4137435` to `627bd12` |
+| 16 | `eea2696..627bd12` | hold | No high. 1 medium, on a condition: a store written by the code of the commits before would hold rows the reader refuses, and nothing repaired them. 2 low: two states seen between two reads do not prove a change inside one read; the file may hold some of the log while connections are open. | `8b40499` to `9ebd8c3` |
+| 17 | `627bd12..9ebd8c3` | merge, on one condition | No high and no medium blocker. The condition is the owner's to confirm; it is below, under "Open for the owner". 1 medium that holds only where the condition fails: the service does not check a stored request before it takes it on, so such a request can still be activated, and the record it becomes is refused as well. 1 low: the contract said more than the repository can show. | `98d78dc` |
+
+### Verification of the reconciliation (`98d78dc`)
+A detached checkout on Windows amd64 with Go 1.26.11 passed `gofmt -l`, `go mod tidy -diff`, `go mod verify`, `go build`, `go vet`, `go test -race -count=1 ./...`, staticcheck, actionlint, both `mrsn-policy-check` commands on `examples/` with the inventory and the region registry, and govulncheck v1.10.0, which found no vulnerability. The same commit built without cgo for windows and for linux/amd64, and its tests passed with Go 1.26.0. Every commit of the fix rounds, from `1e71814` on, was also built, vetted and tested on its own in a clean checkout.
+
+What the tests show that is new in this increment:
+- A read of the store is one state of it. One statement reads every row in one read transaction with the checks of the schema; a test changes the store on another connection between the two halves of a read and gets the state the read began in, and it was made to fail by splitting the two halves on purpose before it was trusted. Another reads 200 times against a store that changes the whole time and never gets two requests `ACTIVE` together.
+- The reader takes what the service writes. The record of every transition is checked against `ValidRecord`, also one whose stored times run backwards and one the service takes from a row the migration kept.
+- The reader refuses what `Init` refuses or would change. For every one of the fifteen databases of one table, `ReadCurrent` and `List` refuse it and `Init` fails on it too, taken read-only; a store `Init` upgraded from each of the four earlier shapes is read.
+- A copy of the database file alone, taken while the service runs, reports a state the store no longer has. A copy taken with `VACUUM INTO`, and the file alone once the last connection has closed, report the store's.
+
+Not verified on Windows or anywhere else: a live NetBird instance, a host firewall, a real enrollment service. Linux: the hosted CI ran the whole suite on Ubuntu after the push, the tests of the write-ahead log side files, of the backup, of the read on a write-lock connection and of the concurrent reads among them; see the last section of this record.
+
+### Open for the owner
+- **The condition of review 17.** The reader refuses a live record with a time that is not set. The service refuses to write such a record since `e25b08b`, and the migration ends such a row since `4137435`. A store written by the code before those commits could hold one, and nothing repairs it. What the repository shows is that it has no program that runs the enrollment service: across the history of every branch, `cmd/` held only `mrsn`, `mrsn-policy-check` and `mrsn-substrate-doctor`, and outside tests `NewService` is called only by the test support package, which writes temporary files. What it cannot show is whether some program outside it, or an earlier build of this code, ever wrote an enrollment database. **The owner is asked to confirm that none exists.** If one does, its live rows are ended through the service and its devices enroll again before the reconciliation is run on it; the way is written in the enrollment contract and tested.
+- The two old commands answer `-h` on stdout with exit 0 since `c979fb8`. Nothing in the CI or the runbooks relied on the old behaviour, which was `mrsn-policy-check -h` failing as an unknown command and `mrsn-substrate-doctor -h` exiting with 2.
+
+Decisions made in the increment without asking the owner, reported so that they can be changed:
+- The roles have to agree in both directions: a role the inventory gives and the request did not approve is a finding, and so is a role the request approved and the inventory does not give.
+- A device with an `ACTIVE` request that the inventory does not list is a finding. A device whose requests all ended is not reported: it has no local `ACTIVE` authorization, and that is no proof that its resources were cleaned up.
+- A disagreement is a result, exit 1, and the report is printed. A store that cannot be read completely, or a record the lifecycle could not have written, is an error, exit 2, and never a report; the error names the record on stderr, and a finding carries nothing of a record.
+- The reader takes what the service writes and refuses what nobody wrote through the service. Three changes make that true. Every call of the service refuses the zero time it is handed. A request that ends drops a cleanup time it should not have carried, which would have made the cleanup after it return at once. The migration ends a row issued at no time.
+- An actor without the time of its transition is held against no live record. It is inert, and the migration keeps it.
+- Where nothing may be written next to the database, the copy to read is taken with SQLite's backup. `VACUUM INTO` is the one the tests run; `.backup` is named as the `sqlite3` shell's and was not run here.
+- `reconcile.Check` takes a slice of records and cannot see where they came from. That they are every request of one state of a store at the current schema is the caller's to see to; the command hands it what `ReadCurrent` read, and `List` is the same read.
+- No step repairs a live record the reader refuses.
+- The check compares device IDs and roles. It does not compare the device key, or the region reported at enrollment, and does not read NetBird. It resolves nothing, and the inventory is still edited by hand when a request becomes `ACTIVE`.
+
+### Hosted CI after the push (2026-12-05)
+GitHub Actions ran the `Go checks` workflow on every branch at the commit it was pushed at. Each run has three jobs, and all of them succeeded: `Test (ubuntu-latest)`, `Test (windows-latest)` and `staticcheck and govulncheck`.
+
+| Branch, commit | Event | Run |
+| --- | --- | --- |
+| `fix/code-review-2026-12-04`, `c191866` | push | [47496902276](https://github.com/wmqfl861/MRSN861/actions/runs/47496902276) |
+| `fix/code-review-2026-12-04`, `c191866` | pull request 2 | [47496991233](https://github.com/wmqfl861/MRSN861/actions/runs/47496991233) |
+| `feature/inventory-layer`, `0940e4b` | push | [47496944491](https://github.com/wmqfl861/MRSN861/actions/runs/47496944491) |
+| `feature/enrollment-reconcile`, `f29bd88` | push | [47496948817](https://github.com/wmqfl861/MRSN861/actions/runs/47496948817) |
+| `feature/enrollment-reconcile`, `f29bd88` | pull request 4 | [47497049456](https://github.com/wmqfl861/MRSN861/actions/runs/47497049456) |
+| `feature/enrollment-reconcile`, `6aa2c3a` | push | [47516316878](https://github.com/wmqfl861/MRSN861/actions/runs/47516316878) |
+| `feature/enrollment-reconcile`, `6aa2c3a` | pull request 4 | [47516319330](https://github.com/wmqfl861/MRSN861/actions/runs/47516319330) |
+
+The two runs at `6aa2c3a` carry the twenty-two commits of rounds 13 to 17 and their fixes. They are the first on Linux of the tests that the second increment added, and they passed under the race detector on Ubuntu as on Windows: what opening a database to read leaves beside it, a copy of the file alone against a copy taken with `VACUUM INTO`, a read that takes no write lock on a connection set to hold it, and the reads against a store that changes under them.
+
+Pull request 3 has no run of its own. The workflow's `pull_request` trigger matches the target branch against `main` and `feature/**`, and that request targets `fix/code-review-2026-12-04`. Its checks are the ones of the push run on the same commit.
+
+What this closes: the format gate, `go vet`, the race tests, the four policy commands, staticcheck and the pinned vulnerability scan now have evidence from GitHub's runners on Ubuntu and on Windows, where every run before this one was on Windows and Linux was only cross-built. What it does not close is unchanged: a live NetBird instance, a host firewall, a real enrollment service, and deployment backup and restore. The reports of the tests are in the runs; this table is the record in the repository.
 
 ### First repair pass (`bda2352` to `83e6f2f`)
 | Commit | Step | Findings |
@@ -113,7 +189,7 @@ Each read-only review found two remaining medium-priority blockers, which were f
 | `a0f1372`, `cd63e12` | Accept only the four JSON whitespace characters after a value; check request-table triggers before creating any table. |
 
 ### Sixth Codex review (`cd63e12`)
-Codex recommended merging `cd63e12`: its read-only source review found no high- or medium-priority blockers and no regression in previously closed items. The review did not execute tests. A separate clean-checkout verification of `cd63e12` on Windows passed gofmt, module verification, build, vet, race tests, staticcheck, actionlint, the strict policy examples and the pinned govulncheck on Go 1.26.11, plus compatibility tests on Go 1.26.0 and cgo-free builds for Windows and Linux/amd64. Hosted CI has not run on this branch, and Linux was only cross-built. This recommendation covers the local code only. Real NetBird integration, live firewall changes and rollback, the external provisioning orchestrator, and deployment backup and restore remain unverified release gates.
+Codex recommended merging `cd63e12`: its read-only source review found no high- or medium-priority blockers and no regression in previously closed items. The review did not execute tests. A separate clean-checkout verification of `cd63e12` on Windows passed gofmt, module verification, build, vet, race tests, staticcheck, actionlint, the strict policy examples and the pinned govulncheck on Go 1.26.11, plus compatibility tests on Go 1.26.0 and cgo-free builds for Windows and Linux/amd64. At the time of that review hosted CI had not run on the branch and Linux was only cross-built; both have run since, see Hosted CI after the push. This recommendation covers the code only. Real NetBird integration, live firewall changes and rollback, the external provisioning orchestrator, and deployment backup and restore remain unverified release gates.
 
 ### First-pass implementation notes
 The entries below describe `83e6f2f` unless they cite a later commit. They are not a substitute for the follow-up review.

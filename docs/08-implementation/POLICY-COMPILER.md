@@ -1,7 +1,7 @@
 # MRSN Policy Compiler — Initial Implementation Contract
 
 ## Status
-A non-privileged Go implementation exists in internal/policy and CLI cmd/mrsn-policy-check. It validates/evaluates JSON routing policy. It does not change host routes/firewalls, call NetBird, authorize network access or proxy traffic.
+A non-privileged Go implementation exists in internal/policy and the command `mrsn policy`, which `mrsn-policy-check` runs too. It validates/evaluates JSON routing policy. It does not change host routes/firewalls, call NetBird, authorize network access or proxy traffic.
 
 The compiler implements the local policy changes from CR-01, CR-02, CR-03, CR-07, CR-08, CR-09, CR-17, CR-18 and CR-23 of the independent review. CR-07's conflict between two groups of one device is found at compile time against the memberships of the inventory. CR-09's authorization of a source to use a gateway is checked against the grants of the inventory when a policy is validated; wiring the grants into the running selector is not part of the compiler. See the limits below before relying on policy validation for deployment.
 
@@ -92,11 +92,12 @@ These checks reject a rule that no device of its scope could use. They do not pr
 
 ## Command line
 ```
-mrsn-policy-check validate [--inventory inventory.json --regions regions.json] <policy.json>
-mrsn-policy-check eval [--inventory inventory.json --regions regions.json] <policy.json> <context.json> <destination.json>
+mrsn policy validate [--inventory inventory.json --regions regions.json] <policy.json>
+mrsn policy evaluate [--inventory inventory.json --regions regions.json] <policy.json> <context.json> <destination.json>
 ```
-- `validate` prints `policy valid`. `eval` prints the decision as indented JSON. Every failure exits with status 2 and reports one error.
-- With `--inventory`, `eval` also checks the context against the inventory, completes it from the membership of its device, and exits with status 2 on an unknown device, region or group, or on a device that claims a region or a group it is not in.
+- `mrsn-policy-check` is the same command under the name the CI and the runbooks use: `mrsn-policy-check validate`, and `mrsn-policy-check eval`. `eval` and `evaluate` are both accepted everywhere; the usage shows `evaluate`.
+- `validate` prints `policy valid`. `evaluate` prints the decision as indented JSON. Every failure exits with status 2 and reports one error. Asking for help is not a failure: `help` before the subcommand, and `-h` or `--help` before the subcommand or among the flags after it, print the usage on stdout and exit with 0. The subcommand is read before any flag, so an unknown one is refused with a help flag as without it. After the first file a `--help` is taken as a file name, and a file may be called `help`.
+- With `--inventory`, `evaluate` also checks the context against the inventory, completes it from the membership of its device, and exits with status 2 on an unknown device, region or group, or on a device that claims a region or a group it is not in.
 - A policy that matches by destination set needs `--inventory`. Without one the command reports the set it cannot resolve.
 - Flags come before the files.
 - `--inventory` is the fleet inventory, see [INVENTORY](INVENTORY.md) and `examples/inventory.json`: every device with its region, groups and roles, the egress gateways and their constraints, the grants, and the destination sets. `--regions` is the region registry, `configs/regions.json`; its region codes are the known region scopes.

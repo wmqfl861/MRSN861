@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -40,7 +41,9 @@ func NewSQLiteStore(db *sql.DB) (*SQLiteStore, error) {
 //
 // Everything else stays at the driver's defaults, in particular synchronous=FULL: the
 // store only runs short statements, so flushing every commit costs nothing.
-const sqliteOpenOptions = "_busy_timeout=10000&_journal_mode=WAL"
+const sqliteBusyTimeout = "_busy_timeout=10000"
+
+const sqliteOpenOptions = sqliteBusyTimeout + "&_journal_mode=WAL"
 
 const sqliteOpenTimeout = 5 * time.Second
 
@@ -48,30 +51,228 @@ const sqliteOpenTimeout = 5 * time.Second
 // driver, configured the way the store needs it. The database is contacted at once, so a
 // path that cannot be opened fails here instead of on the first statement.
 func OpenSQLite(path string) (*sql.DB, error) {
-	if strings.TrimSpace(path) == "" {
-		return nil, fmt.Errorf("%w: database path required", ErrInvalidInput)
-	}
-	abs, err := filepath.Abs(path)
+	abs, err := databasePath(path)
 	if err != nil {
-		return nil, fmt.Errorf("resolve database path: %w", err)
+		return nil, err
 	}
-	// A file: URI keeps a '#' or a '?' in the path out of the connection parameters.
-	name := filepath.ToSlash(abs)
-	if !strings.HasPrefix(name, "/") {
-		name = "/" + name
-	}
-	dsn := (&url.URL{Scheme: "file", Path: name, RawQuery: sqliteOpenOptions}).String()
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open("sqlite", sqliteURI(abs, sqliteOpenOptions))
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite database: %w", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), sqliteOpenTimeout)
-	defer cancel()
-	if err = db.PingContext(ctx); err != nil {
-		db.Close()
+	return contactDatabase(db, abs)
+}
+
+// OpenSQLiteReadOnly opens an existing SQLite database at path to read it, on the pinned
+// driver and with the busy timeout of the store. It does not create the file, and it changes
+// nothing in it: not the journal mode, which the opener of the service sets, and not the schema.
+// It is for a command that only inspects the store.
+//
+// What that means is exact. The database file is left as it is, and every write to the
+// database through the connection fails: mode=ro protects the database file. It is no promise
+// about the directory, which the side files below may change, and it says nothing about a TEMP
+// database of the connection's own, which nothing here creates. A database in the write-ahead
+// log mode is opened as one, and SQLite uses, and may create, the two side files that any reader
+// of such a database needs, the log and its index, next to it. Beside a database the service
+// left closed the reader creates them and leaves them there, and writes nothing ahead; beside a
+// database the service is writing to, they are the service's and the reader reads through them.
+//
+// Where nothing may be written next to the database, read a copy of it, and take the copy with
+// SQLite's own backup. The database file alone is not the store while the service runs: the log
+// holds what was committed since the last checkpoint, and a copy of the file alone reports a
+// state the store no longer has, with nothing to show for it.
+//
+// A path without a database is an error that matches os.ErrNotExist; a directory is refused.
+// That the path is a regular file is checked before the database is opened, and the check
+// follows a symbolic link.
+func OpenSQLiteReadOnly(path string) (*sql.DB, error) {
+	abs, err := databasePath(path)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
 		return nil, fmt.Errorf("open sqlite database %s: %w", abs, err)
 	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("open sqlite database %s: not a regular file", abs)
+	}
+	db, err := sql.Open("sqlite", sqliteURI(abs, "mode=ro&"+sqliteBusyTimeout))
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite database: %w", err)
+	}
+	return contactDatabase(db, abs)
+}
+
+// databasePath is the absolute path of the database the caller named.
+func databasePath(path string) (string, error) {
+	if strings.TrimSpace(path) == "" {
+		return "", fmt.Errorf("%w: database path required", ErrInvalidInput)
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", fmt.Errorf("resolve database path: %w", err)
+	}
+	return abs, nil
+}
+
+// sqliteURI is the file: URI of an absolute path with the given connection parameters. A file:
+// URI keeps a '#', a '?' or a '%' in the path out of the connection parameters.
+func sqliteURI(path, options string) string {
+	name := filepath.ToSlash(path)
+	if !strings.HasPrefix(name, "/") {
+		name = "/" + name
+	}
+	return (&url.URL{Scheme: "file", Path: name, RawQuery: options}).String()
+}
+
+// contactDatabase reaches the database, so that a path that cannot be opened fails here instead
+// of on the first statement.
+func contactDatabase(db *sql.DB, path string) (*sql.DB, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), sqliteOpenTimeout)
+	defer cancel()
+	if err := db.PingContext(ctx); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("open sqlite database %s: %w", path, err)
+	}
 	return db, nil
+}
+
+// queryRower and queryer are what a connection, a transaction and a pool have in common for
+// the reads of the store.
+type queryRower interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+type queryer interface {
+	queryRower
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// ReadCurrent reads every request of a database that is at the current schema version, the
+// oldest first; two created at the same instant are ordered by ID. It is for a command that
+// only inspects the store, and it writes nothing.
+//
+// Everything it reads is one state of the store. The rows come from one statement, and the
+// checks of the schema and that statement share one read transaction: a request that the
+// service changes, adds or removes meanwhile is seen before or after the change, never one row
+// from before the change with another from after it.
+//
+// The database has to be one Init leaves alone: the version marker says 3, and the request
+// table, the audit table and the index are the ones the store writes. A database at another
+// version is not read, because its records do not mean what the current ones do. A request
+// table that is not the real one is not read either: its rows might all pass by never being
+// read, and answer with an empty store. A row is checked exactly as Get checks it, so a row that
+// Get refuses is an error and never a request left out.
+// betweenSchemaAndRows runs where its name says, inside the read of ReadCurrent. Nothing sets
+// it but a test, which changes the store there, on another connection, to see that the rows a
+// read returns belong to the state the schema was checked in.
+var betweenSchemaAndRows func()
+
+func ReadCurrent(db *sql.DB) ([]Request, error) {
+	if db == nil {
+		return nil, fmt.Errorf("%w: database connection is required", ErrInvalidInput)
+	}
+	var out []Request
+	err := inOneRead(db, func(ctx context.Context, q queryer) (err error) {
+		if err := checkCurrentSchema(ctx, q); err != nil {
+			return err
+		}
+		if betweenSchemaAndRows != nil {
+			betweenSchemaAndRows()
+		}
+		out, err = readAll(ctx, q)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// inOneRead runs read inside one read transaction of the database, so that everything it reads
+// is one state of the store. The transaction writes nothing, and takes no lock to write with:
+// it is begun as a read-only one, so that a connection set to begin its transactions with the
+// write lock held (_txlock) does not hold it for the whole read.
+func inOneRead(db *sql.DB, read func(ctx context.Context, q queryer) error) error {
+	ctx := context.Background()
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return fmt.Errorf("begin reading the enrollment records: %w", err)
+	}
+	if err := read(ctx, tx); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("end reading the enrollment records: %w", err)
+	}
+	return nil
+}
+
+// checkCurrentSchema is Init's inspection of a database at the current version, read-only. It
+// refuses what Init refuses there, and what Init would write to: Init succeeds on a database
+// exactly when it has nothing to change in it, and that is the database this reader reads.
+func checkCurrentSchema(ctx context.Context, q queryRower) error {
+	present, version, err := markerVersion(ctx, q)
+	if err != nil {
+		return err
+	}
+	if !present {
+		return errors.New("no enrollment schema: the database was never initialized, or it is no enrollment database")
+	}
+	if version != enrollmentSchemaV3 {
+		return fmt.Errorf("enrollment schema version %d, and this reader reads version %d: upgrade it with the enrollment service", version, enrollmentSchemaV3)
+	}
+	if err := rejectEnrollmentTriggers(ctx, q, versionTable); err != nil {
+		return err
+	}
+	ddl, err := enrollmentTableDefinition(ctx, q, enrollmentTable)
+	if err != nil {
+		return err
+	}
+	switch canonicalEnrollmentDDL(ddl) {
+	case canonicalEnrollmentDDL(`CREATE TABLE ` + enrollmentTable + " " + requestColumns),
+		canonicalEnrollmentDDL(`CREATE TABLE "` + enrollmentTable + `" ` + requestColumns):
+	default:
+		return errors.New("the enrollment request table is missing or is not the table the store writes")
+	}
+	audit, err := enrollmentTableDefinition(ctx, q, auditTable)
+	if err != nil {
+		return err
+	}
+	if canonicalEnrollmentDDL(audit) != canonicalEnrollmentDDL(strings.Replace(createAuditSQL, "main.", "", 1)) {
+		return errors.New("the enrollment audit table is missing or is not the table the store writes")
+	}
+	indexPresent, err := inspectEnrollmentIndex(ctx, q)
+	if err != nil {
+		return err
+	}
+	if !indexPresent {
+		return errors.New("the enrollment expiry index is missing")
+	}
+	return nil
+}
+
+// markerVersion is the version marker as Init reads it: whether there is one, and which version
+// it names. A marker table that is not the one the store writes, or that has other than one
+// row, is an error and not a version. A marker that names 0 is present: it is a version nothing
+// supports, not a database that was never versioned.
+func markerVersion(ctx context.Context, q queryRower) (present bool, version int, err error) {
+	marker, err := enrollmentTableDefinition(ctx, q, versionTable)
+	if err != nil {
+		return false, 0, err
+	}
+	if marker == "" {
+		return false, 0, nil
+	}
+	if canonicalEnrollmentDDL(marker) != canonicalEnrollmentDDL(strings.Replace(createVersionSQL, "main.", "", 1)) {
+		return false, 0, errors.New("unrecognized enrollment schema version table")
+	}
+	version, err = readEnrollmentVersion(ctx, q)
+	if err != nil {
+		return false, 0, err
+	}
+	return true, version, nil
 }
 
 // storedTimeLayout is fixed width and UTC, so text order equals time order for the
@@ -125,6 +326,9 @@ const (
 	insertValues   = `(id,status,payload_json,token_hash,expires_at,created_at,substrate_setup_key_id) VALUES(?,?,?,?,?,?,?)`
 	insertSQL      = `INSERT INTO main.` + enrollmentTable + insertValues
 	selectSQL      = `SELECT status,payload_json,token_hash,expires_at,created_at,substrate_setup_key_id FROM main.` + enrollmentTable + ` WHERE id=?`
+	// created_at is stored in a fixed-width UTC layout, so its text order is the order of time.
+	// One statement reads the whole store: one statement is one state of it.
+	listSQL = `SELECT id,status,payload_json,token_hash,expires_at,created_at,substrate_setup_key_id FROM main.` + enrollmentTable + ` ORDER BY created_at, id`
 	// A swap cannot change the token hash, timestamps, or setup-key binding columns.
 	swapSQL = `UPDATE main.` + enrollmentTable + ` SET status=?,payload_json=? WHERE id=? AND status=?`
 	// The first key recorded in status expected wins across processes.
@@ -187,19 +391,11 @@ func initEnrollmentSchema(ctx context.Context, conn *sql.Conn) error {
 	if err != nil {
 		return err
 	}
-	marker, err := enrollmentTableDefinition(ctx, conn, versionTable)
+	present, version, err := markerVersion(ctx, conn)
 	if err != nil {
 		return err
 	}
-	version := 0
-	if marker != "" {
-		if canonicalEnrollmentDDL(marker) != canonicalEnrollmentDDL(strings.Replace(createVersionSQL, "main.", "", 1)) {
-			return errors.New("unrecognized enrollment schema version table")
-		}
-		var err error
-		if version, err = readEnrollmentVersion(ctx, conn); err != nil {
-			return err
-		}
+	if present {
 		if version != enrollmentSchemaV1 && version != enrollmentSchemaV2 && version != enrollmentSchemaV3 {
 			return fmt.Errorf("unsupported enrollment schema version: %d", version)
 		}
@@ -289,9 +485,9 @@ func initEnrollmentSchema(ctx context.Context, conn *sql.Conn) error {
 	return nil
 }
 
-func readEnrollmentVersion(ctx context.Context, conn *sql.Conn) (int, error) {
+func readEnrollmentVersion(ctx context.Context, q queryRower) (int, error) {
 	var count, version int
-	if err := conn.QueryRowContext(ctx, `SELECT count(*), coalesce(max(version),0) FROM main.`+versionTable).Scan(&count, &version); err != nil {
+	if err := q.QueryRowContext(ctx, `SELECT count(*), coalesce(max(version),0) FROM main.`+versionTable).Scan(&count, &version); err != nil {
 		return 0, fmt.Errorf("read enrollment schema version: %w", err)
 	}
 	if count != 1 {
@@ -300,9 +496,9 @@ func readEnrollmentVersion(ctx context.Context, conn *sql.Conn) (int, error) {
 	return version, nil
 }
 
-func rejectEnrollmentTriggers(ctx context.Context, conn *sql.Conn, table string) error {
+func rejectEnrollmentTriggers(ctx context.Context, q queryRower, table string) error {
 	var count int
-	if err := conn.QueryRowContext(ctx, `SELECT count(*) FROM (
+	if err := q.QueryRowContext(ctx, `SELECT count(*) FROM (
 		SELECT type, tbl_name FROM main.sqlite_schema
 		UNION ALL SELECT type, tbl_name FROM temp.sqlite_schema
 	) WHERE type = 'trigger' AND tbl_name = ? COLLATE NOCASE`, table).Scan(&count); err != nil {
@@ -314,9 +510,9 @@ func rejectEnrollmentTriggers(ctx context.Context, conn *sql.Conn, table string)
 	return nil
 }
 
-func enrollmentTableDefinition(ctx context.Context, conn *sql.Conn, name string) (string, error) {
+func enrollmentTableDefinition(ctx context.Context, q queryRower, name string) (string, error) {
 	var kind, ddl string
-	err := conn.QueryRowContext(ctx, `SELECT type,sql FROM main.sqlite_schema WHERE name = ? COLLATE NOCASE AND type IN ('table','view')`, name).Scan(&kind, &ddl)
+	err := q.QueryRowContext(ctx, `SELECT type,sql FROM main.sqlite_schema WHERE name = ? COLLATE NOCASE AND type IN ('table','view')`, name).Scan(&kind, &ddl)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
@@ -381,9 +577,9 @@ func unversionedEnrollmentSchema(ddl string) (withKey bool, err error) {
 	}
 }
 
-func inspectEnrollmentIndex(ctx context.Context, conn *sql.Conn) (bool, error) {
+func inspectEnrollmentIndex(ctx context.Context, q queryRower) (bool, error) {
 	var ddl string
-	err := conn.QueryRowContext(ctx, `SELECT sql FROM main.sqlite_schema WHERE type='index' AND name='idx_mrsn_enrollment_status_expiry' COLLATE NOCASE`).Scan(&ddl)
+	err := q.QueryRowContext(ctx, `SELECT sql FROM main.sqlite_schema WHERE type='index' AND name='idx_mrsn_enrollment_status_expiry' COLLATE NOCASE`).Scan(&ddl)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -600,7 +796,7 @@ func migrateEnrollmentRequest(id string, status Status, data, setupKey string, c
 		return StatusExpired
 	}
 
-	deviceValid := withKey && idPattern.MatchString(r.DeviceID) && keyEncoded &&
+	deviceValid := withKey && !r.CreatedAt.IsZero() && idPattern.MatchString(r.DeviceID) && keyEncoded &&
 		validDevicePublicKey(r.DevicePublicKey[:]) && r.DeviceKeyFingerprint == fmt.Sprintf("%x", sha256.Sum256(r.DevicePublicKey[:])) &&
 		validStoredRoles(r.RequestedRoles) && validEnrollmentTTL(r.ExpiresAt.Sub(r.CreatedAt))
 	approvalValid := deviceValid && validStoredApproval(r)
@@ -653,6 +849,28 @@ func validStoredApproval(r Request) bool {
 	return true
 }
 
+// approvalEvidence is what Approve leaves on a request: an actor, roles that were all requested
+// and approved in time. It is the migration's check of an approval without the order of the
+// times, which the service does not hold: see ValidRecord.
+func approvalEvidence(r Request) bool {
+	if strings.TrimSpace(r.ApprovedBy) == "" || !beforeDeadline(r.ApprovedAt, r.ExpiresAt) || !validStoredRoles(r.ApprovedRoles) {
+		return false
+	}
+	for _, role := range r.ApprovedRoles {
+		if !slices.Contains(r.RequestedRoles, role) {
+			return false
+		}
+	}
+	return true
+}
+
+// beforeDeadline reports that a transition has a time, and that the time is before the request
+// expired. Approve and Consume expire a request whose deadline has passed instead, so no
+// approval and no redemption is ever stored at or after it.
+func beforeDeadline(at *time.Time, deadline time.Time) bool {
+	return at != nil && !at.IsZero() && at.Before(deadline)
+}
+
 func enrollmentTimeInRange(at *time.Time, start, end time.Time) bool {
 	return at != nil && !at.IsZero() && !at.Before(start) && at.Before(end)
 }
@@ -686,6 +904,13 @@ func (s *SQLiteStore) Get(id string) (Request, error) {
 	if err != nil {
 		return Request{}, fmt.Errorf("read enrollment request: %w", err)
 	}
+	return decodeRequestRow(id, status, payload, hash, expires, created, setupKey)
+}
+
+// decodeRequestRow is everything Get checks of a stored row, after its columns were read: the
+// payload has to agree with the columns that only Create writes, a live request has to have a
+// valid device key, and the token hash has to be what the column is checked to hold.
+func decodeRequestRow(id string, status Status, payload string, hash any, expires, created, setupKey string) (Request, error) {
 	r, keyEncoded, err := decodeStoredRequest(payload)
 	if err != nil {
 		return Request{}, err
@@ -716,6 +941,45 @@ func (s *SQLiteStore) Get(id string) (Request, error) {
 	copy(r.TokenHash[:], token)
 	r.SubstrateSetupKeyID = setupKey
 	return r, nil
+}
+
+// List returns every request of the store's database, the oldest first; two created at the same
+// instant are ordered by ID. It is ReadCurrent on that database, the gate on the schema
+// included: the database has to be one Init leaves alone, and an older store, whose rows do not
+// mean what the current ones do, is refused with the reason. So there is no listing of a store
+// that skips what the reader checks. The requests are one state of the store, and each row is
+// checked exactly as Get checks it: a row that Get refuses is an error, and never a request
+// left out.
+func (s *SQLiteStore) List() ([]Request, error) {
+	return ReadCurrent(s.db)
+}
+
+// readAll reads every request through q, in the order of List, and checks each row as Get does.
+func readAll(ctx context.Context, q queryer) ([]Request, error) {
+	rows, err := q.QueryContext(ctx, listSQL)
+	if err != nil {
+		return nil, fmt.Errorf("list enrollment requests: %w", err)
+	}
+	defer rows.Close()
+	var out []Request
+	for rows.Next() {
+		var id string
+		var status Status
+		var payload, expires, created, setupKey string
+		var hash any
+		if err := rows.Scan(&id, &status, &payload, &hash, &expires, &created, &setupKey); err != nil {
+			return nil, fmt.Errorf("read an enrollment request: %w", err)
+		}
+		r, err := decodeRequestRow(id, status, payload, hash, expires, created, setupKey)
+		if err != nil {
+			return nil, fmt.Errorf("enrollment request %s: %w", id, err)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list enrollment requests: %w", err)
+	}
+	return out, nil
 }
 
 func (s *SQLiteStore) CompareAndSwap(id string, expected Status, next Request) error {

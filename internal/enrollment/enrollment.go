@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -102,6 +103,27 @@ type Store interface {
 	BindSetupKey(id string, expected Status, keyID string) error
 }
 
+// Lister is a store that also lists every request: the oldest first, two created at the same
+// instant by ID, each the authoritative state as Get reads it. It is kept apart from Store: the
+// lifecycle of a request never needs it, so a store used only for the lifecycle does not have
+// to have it.
+//
+// The requests are one state of the store, and a row that Get refuses is an error and never a
+// request left out. On a database, List is ReadCurrent: it refuses a database that is not one
+// Init leaves alone, so there is no listing of a store that skips what the reader checks. A
+// reader that uses requests as evidence hands them to reconcile.Check from ReadCurrent or from
+// here, and from nowhere else: Check takes a slice and cannot see where it came from.
+type Lister interface {
+	Store
+
+	List() ([]Request, error)
+}
+
+var (
+	_ Lister = (*MemoryStore)(nil)
+	_ Lister = (*SQLiteStore)(nil)
+)
+
 // Cleaner removes the substrate resources that the orchestrator created while provisioning
 // a request. It runs after the request has reached a terminal state, it may run more than
 // once and concurrently for the same request, so it must be idempotent, and it has to
@@ -161,7 +183,20 @@ func validEnrollmentTTL(d time.Duration) bool {
 	return d >= time.Minute && d <= 24*time.Hour
 }
 
+// requireNow refuses the one time that is no time. The service records the time its caller
+// hands it, and a reader takes a stored time as evidence only when it is set; handed the zero
+// time, the service would write a record that no reader takes.
+func requireNow(now time.Time) error {
+	if now.IsZero() {
+		return fmt.Errorf("%w: the current time is required, and the zero time is not one", ErrInvalidInput)
+	}
+	return nil
+}
+
 func (s *Service) Issue(in Input, now time.Time) (Ticket, error) {
+	if err := requireNow(now); err != nil {
+		return Ticket{}, err
+	}
 	if !idPattern.MatchString(in.DeviceID) {
 		return Ticket{}, fmt.Errorf("%w: device ID must match %s", ErrInvalidInput, idPattern)
 	}
@@ -225,6 +260,9 @@ func (s *Service) ApproveWithRoles(id, fingerprint, actor string, approvedRoles 
 	if err != nil {
 		return Request{}, err
 	}
+	if err := requireNow(now); err != nil {
+		return Request{}, err
+	}
 	roles, err := normalizeRoles(approvedRoles)
 	if err != nil {
 		return Request{}, err
@@ -269,6 +307,9 @@ func (s *Service) Reject(id, actor string, now time.Time) (Request, error) {
 	if err != nil {
 		return Request{}, err
 	}
+	if err := requireNow(now); err != nil {
+		return Request{}, err
+	}
 	r, err := s.store.Get(id)
 	if err != nil {
 		return Request{}, err
@@ -281,6 +322,7 @@ func (s *Service) Reject(id, actor string, now time.Time) (Request, error) {
 		t := now.UTC()
 		r.Status = StatusRejected
 		r.RejectedAt, r.RejectedBy = &t, actor
+		notYetCleaned(&r)
 		if r, err = s.apply(id, StatusPending, r, rejected); err != nil {
 			return Request{}, err
 		}
@@ -293,6 +335,9 @@ func (s *Service) Reject(id, actor string, now time.Time) (Request, error) {
 func (s *Service) Consume(id, token string, signature []byte, now time.Time) (Request, error) {
 	if token == "" {
 		return Request{}, fmt.Errorf("%w: token required", ErrInvalidInput)
+	}
+	if err := requireNow(now); err != nil {
+		return Request{}, err
 	}
 	r, err := s.store.Get(id)
 	if err != nil {
@@ -372,6 +417,9 @@ func (s *Service) MarkActive(id, peerID string, now time.Time) (Request, error) 
 	if !idPattern.MatchString(peerID) {
 		return Request{}, fmt.Errorf("%w: invalid substrate peer ID", ErrInvalidInput)
 	}
+	if err := requireNow(now); err != nil {
+		return Request{}, err
+	}
 	r, err := s.store.Get(id)
 	if err != nil {
 		return Request{}, err
@@ -401,6 +449,9 @@ func (s *Service) MarkActive(id, peerID string, now time.Time) (Request, error) 
 // Approve and Consume apply the same transition themselves, so a request nobody sweeps
 // still cannot stay unfinished once it is touched.
 func (s *Service) Expire(id string, now time.Time) (Request, error) {
+	if err := requireNow(now); err != nil {
+		return Request{}, err
+	}
 	r, err := s.store.Get(id)
 	if err != nil {
 		return Request{}, err
@@ -415,6 +466,7 @@ func (s *Service) expire(r Request, now time.Time) (Request, error) {
 		}
 		from := r.Status
 		r.Status = StatusExpired
+		notYetCleaned(&r)
 		var err error
 		if r, err = s.apply(r.ID, from, r, expired); err != nil {
 			return Request{}, err
@@ -447,6 +499,9 @@ func (s *Service) Revoke(id, actor string, now time.Time) (Request, error) {
 	if err != nil {
 		return Request{}, err
 	}
+	if err := requireNow(now); err != nil {
+		return Request{}, err
+	}
 	r, err := s.store.Get(id)
 	if err != nil {
 		return Request{}, err
@@ -460,6 +515,7 @@ func (s *Service) Revoke(id, actor string, now time.Time) (Request, error) {
 		t := now.UTC()
 		r.Status = StatusRevoked
 		r.RevokedAt, r.RevokedBy = &t, actor
+		notYetCleaned(&r)
 		if r, err = s.apply(id, from, r, revoked); err != nil {
 			return Request{}, err
 		}
@@ -467,9 +523,17 @@ func (s *Service) Revoke(id, actor string, now time.Time) (Request, error) {
 	return s.cleanup(r, now)
 }
 
+// notYetCleaned drops a cleanup time from a request that is about to end. A request that has
+// not ended has never been cleaned up. A time a damaged row carried would make the cleanup that
+// follows the transition return at once, and leave the substrate resources in place.
+func notYetCleaned(r *Request) { r.SubstrateCleanedAt = nil }
+
 // Cleanup runs the substrate cleanup for a REJECTED, EXPIRED or REVOKED request again and
 // records when it last succeeded.
 func (s *Service) Cleanup(id string, now time.Time) (Request, error) {
+	if err := requireNow(now); err != nil {
+		return Request{}, err
+	}
 	r, err := s.store.Get(id)
 	if err != nil {
 		return Request{}, err
@@ -574,6 +638,110 @@ func normalizeRoles(roles []string) ([]string, error) {
 	}
 	return out, nil
 }
+
+// ValidRecord reports whether r is a record the lifecycle could have written. It is for a
+// reader that uses stored requests as evidence, and must not be answered by a record nobody
+// wrote through the service. It reads nothing and changes nothing.
+//
+// A status nothing knows is refused. A request that ended, or that the migration put in
+// quarantine, is judged by its status alone: it authorizes nothing, and the migration keeps such
+// records as it finds them. A request that is pending, approved, provisioning or active has to
+// carry the device, the key and the roles the issue bound it to, and no evidence beyond what
+// its status has reached: an approval has an approver, roles that were all requested, and a
+// time before the deadline; a redemption has a time before the deadline; an activation has a
+// time, a bound setup key and a committed peer; the request was issued at a time. Nothing that
+// ends a request, or that cleans up after it, has touched it: no rejection, no revocation and
+// no cleanup time.
+//
+// What is refused on a live record is what the service never writes, and the migration ends a
+// record for. One thing is held against none: the actor of a transition the request never
+// reached, when no time says the transition happened. It is inert, and the migration keeps such
+// a row, which the service then takes on, to ACTIVE among the rest, with the actor on it.
+//
+// A time counts only when it is set. The service refuses the zero time, so no record it writes
+// carries one. A live record that carries one was written through a caller that handed the
+// service no time before it refused: the reader names it, and the request can be ended through
+// the service, after which the reader takes the store again.
+//
+// The times of two transitions are not compared with each other. The service takes each from
+// its caller and holds it to the deadline alone, so a service on two hosts, or one whose clock
+// stepped back, can leave an approval stored as earlier than the issue, or a redemption
+// earlier than the approval. That is a record the lifecycle wrote.
+func ValidRecord(r Request) error {
+	invalid := func(what string) error {
+		return fmt.Errorf("%w: request %s of device %s: %s", ErrInvalidInput, strconv.Quote(r.ID), strconv.Quote(r.DeviceID), what)
+	}
+	switch r.Status {
+	case StatusRejected, StatusExpired, StatusRevoked, StatusLegacyReconciliation:
+		return nil
+	case StatusPending, StatusApproved, StatusProvisioning, StatusActive:
+	default:
+		return invalid("unknown status " + strconv.Quote(string(r.Status)))
+	}
+	if strings.TrimSpace(r.ID) == "" {
+		return invalid("request ID is blank")
+	}
+	if !idPattern.MatchString(r.DeviceID) {
+		return invalid("device ID " + strconv.Quote(r.DeviceID) + " does not match " + idPattern.String())
+	}
+	if !validDevicePublicKey(r.DevicePublicKey[:]) || r.DeviceKeyFingerprint != fmt.Sprintf("%x", sha256.Sum256(r.DevicePublicKey[:])) {
+		return invalid("device key or fingerprint is not the one the issue bound")
+	}
+	if !validStoredRoles(r.RequestedRoles) {
+		return invalid("requested roles are not the ones the issue records")
+	}
+	if r.CreatedAt.IsZero() {
+		return invalid("request is issued at no time")
+	}
+	if !validEnrollmentTTL(r.ExpiresAt.Sub(r.CreatedAt)) {
+		return invalid("lifetime is not one the issue allows")
+	}
+	ended := r.RejectedAt != nil || r.RevokedAt != nil || r.SubstrateCleanedAt != nil
+	approval := approvalEvidence(r)
+	redeemed := beforeDeadline(r.ConsumedAt, r.ExpiresAt)
+	switch r.Status {
+	case StatusPending:
+		if ended || r.ApprovedAt != nil || r.ApprovedBy != "" || len(r.ApprovedRoles) != 0 || r.ConsumedAt != nil || r.ActivatedAt != nil ||
+			r.SubstrateSetupKeyID != "" || r.SubstratePeerID != "" {
+			return invalid("PENDING request carries evidence of a transition it has not reached")
+		}
+	case StatusApproved:
+		if !approval {
+			return invalid("approval is not evidence the service records")
+		}
+		if ended || r.ConsumedAt != nil || r.ActivatedAt != nil || r.SubstrateSetupKeyID != "" || r.SubstratePeerID != "" {
+			return invalid("APPROVED request carries evidence of a transition it has not reached")
+		}
+	case StatusProvisioning:
+		if !approval {
+			return invalid("approval is not evidence the service records")
+		}
+		if !redeemed {
+			return invalid("redemption is not evidence the service records")
+		}
+		if ended || r.ActivatedAt != nil || r.SubstratePeerID != "" {
+			return invalid("PROVISIONING request carries evidence of a transition it has not reached")
+		}
+		if r.SubstrateSetupKeyID != "" && !idPattern.MatchString(r.SubstrateSetupKeyID) {
+			return invalid("PROVISIONING request carries a setup key the service never bound")
+		}
+	case StatusActive:
+		if !approval {
+			return invalid("approval is not evidence the service records")
+		}
+		if !redeemed {
+			return invalid("redemption is not evidence the service records")
+		}
+		if r.ActivatedAt == nil || r.ActivatedAt.IsZero() || !idPattern.MatchString(r.SubstrateSetupKeyID) || !idPattern.MatchString(r.SubstratePeerID) {
+			return invalid("activation is not evidence the service records")
+		}
+		if ended {
+			return invalid("ACTIVE request carries evidence of a transition that ends it")
+		}
+	}
+	return nil
+}
+
 func newID() (string, error) {
 	b := make([]byte, 16)
 	if _, e := rand.Read(b); e != nil {
@@ -619,6 +787,21 @@ func (m *MemoryStore) Get(id string) (Request, error) {
 		return Request{}, ErrNotFound
 	}
 	return clone(r), nil
+}
+func (m *MemoryStore) List() ([]Request, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]Request, 0, len(m.rows))
+	for _, r := range m.rows {
+		out = append(out, clone(r))
+	}
+	slices.SortFunc(out, func(a, b Request) int {
+		if c := a.CreatedAt.Compare(b.CreatedAt); c != 0 {
+			return c
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	return out, nil
 }
 func (m *MemoryStore) CompareAndSwap(id string, expected Status, next Request) error {
 	m.mu.Lock()

@@ -1,4 +1,4 @@
-package main
+package substratedoctor
 
 import (
 	"bytes"
@@ -114,12 +114,47 @@ func runDoctor(t *testing.T, srv *httptest.Server, args []string, env map[string
 	if srv != nil {
 		client = srv.Client()
 	}
-	code := run(args, command{getenv: func(key string) string { return env[key] }, client: client, stdout: &stdout, stderr: &stderr})
+	code := Run(args, Command{Getenv: func(key string) string { return env[key] }, Client: client, Stdout: &stdout, Stderr: &stderr})
 	out := outcome{code: code, stdout: stdout.String(), stderr: stderr.String()}
 	if strings.Contains(out.stdout, token) || strings.Contains(out.stderr, token) {
 		t.Errorf("output leaks the API token: stdout=%q stderr=%q", out.stdout, out.stderr)
 	}
 	return out
+}
+
+// runDoctorAs is runDoctor for a command that was called under the given name.
+func runDoctorAs(t *testing.T, name string, srv *httptest.Server, args []string, env map[string]string) outcome {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	client := (*http.Client)(nil)
+	if srv != nil {
+		client = srv.Client()
+	}
+	code := Run(args, Command{Name: name, Getenv: func(key string) string { return env[key] }, Client: client, Stdout: &stdout, Stderr: &stderr})
+	out := outcome{code: code, stdout: stdout.String(), stderr: stderr.String()}
+	if strings.Contains(out.stdout, token) || strings.Contains(out.stderr, token) {
+		t.Errorf("output leaks the API token: stdout=%q stderr=%q", out.stdout, out.stderr)
+	}
+	return out
+}
+
+// The command is reached under two names: as mrsn-substrate-doctor, and as `mrsn substrate
+// doctor`. Its messages and its usage name the one it was called as.
+func TestTheDoctorNamesItselfAfterItsCaller(t *testing.T) {
+	srv := startNetBird(t, hardenedReplies())
+	for name, want := range map[string]string{"": "mrsn-substrate-doctor", "mrsn substrate doctor": "mrsn substrate doctor"} {
+		out := runDoctorAs(t, name, srv, []string{"-url", srv.URL}, nil)
+		// A missing token prints its message and no usage, as it always has.
+		if out.code != exitUsage || out.stdout != "" || out.stderr != want+": "+TokenEnv+" is not set\n" {
+			t.Errorf("%q, missing token: want the message under %q, got exit %d, stdout %q, stderr %q", name, want, out.code, out.stdout, out.stderr)
+		}
+		if out = runDoctorAs(t, name, srv, []string{"-url", srv.URL, "extra"}, withToken()); out.code != exitUsage || !strings.Contains(out.stderr, "Usage:\n  "+want+" -url <") {
+			t.Errorf("%q, unexpected argument: want the usage under %q, got exit %d, stderr %q", name, want, out.code, out.stderr)
+		}
+		if out = runDoctorAs(t, name, srv, []string{"--bogus"}, withToken()); out.code != exitUsage || !strings.Contains(out.stderr, want+": invalid arguments\n") {
+			t.Errorf("%q, invalid arguments: want the message under %q, got exit %d, stderr %q", name, want, out.code, out.stderr)
+		}
+	}
 }
 
 func withToken() map[string]string { return map[string]string{TokenEnv: token} }
@@ -285,7 +320,6 @@ func TestDoctorUsageErrors(t *testing.T) {
 		{name: "URL with credentials", args: []string{"-url", "https://user:pass@netbird.example.test"}, env: withToken(), stderrHas: "userinfo"},
 		{name: "token as a flag", args: []string{"-url", srv.URL, "-token", token}, env: withToken(), stderrHas: "invalid arguments"},
 		{name: "malformed flag with credential text", args: []string{"---" + token}, env: withToken(), stderrHas: "invalid arguments"},
-		{name: "help", args: []string{"-h"}, env: withToken(), stderrHas: "Usage:"},
 		{name: "unexpected argument", args: []string{"-url", srv.URL, "extra"}, env: withToken(), stderrHas: "Usage:"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -303,5 +337,21 @@ func TestDoctorUsageErrors(t *testing.T) {
 				t.Errorf("stderr echoes credentials: %q", out.stderr)
 			}
 		})
+	}
+}
+
+// Asking for help is not a usage error: the usage is on stdout, the exit status is 0, and the
+// token is not looked for. So it is under either name the command has, wherever the help stands
+// among the arguments.
+func TestDoctorHelpIsOnStdout(t *testing.T) {
+	for name, want := range map[string]string{"": "mrsn-substrate-doctor", "mrsn substrate doctor": "mrsn substrate doctor"} {
+		for _, args := range [][]string{{"-h"}, {"--help"}, {"help"}, {"-url", "https://netbird.example.test", "-h"}} {
+			var lookups int
+			var stdout, stderr bytes.Buffer
+			code := Run(args, Command{Name: name, Getenv: func(string) string { lookups++; return "" }, Stdout: &stdout, Stderr: &stderr})
+			if code != exitPass || lookups != 0 || stdout.String() != usageFor(want) || stderr.Len() != 0 {
+				t.Errorf("%q, %v: want the usage on stdout, exit 0 and no lookup of the token, got exit %d, %d lookups, stdout %q, stderr %q", name, args, code, lookups, stdout.String(), stderr.String())
+			}
+		}
 	}
 }
