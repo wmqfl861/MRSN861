@@ -13,17 +13,15 @@
       "id": "cn-own-service-via-hk",
       "effect": "allow",
       "scope": { "kind": "region", "id": "CN-MAINLAND" },
-      "match": { "kind": "domain_suffix", "value": "*.corp.example" },
-      "action": { "kind": "egress", "gateway": "hk-egress-01", "backup_gateway": "hk-egress-02" },
-      "compliance_ref": "approvals/destinations/corp-example"
+      "match": { "kind": "set", "value": "corp-services" },
+      "action": { "kind": "egress", "gateway": "hk-egress-01", "backup_gateway": "hk-egress-02" }
     },
     {
       "id": "hk-device-pinned",
       "effect": "allow",
       "scope": { "kind": "device", "id": "hk-server-02" },
-      "match": { "kind": "cidr", "value": "203.0.113.0/24", "protocol": "tcp", "port": 443 },
-      "action": { "kind": "egress", "gateway": "hk-egress-01" },
-      "compliance_ref": "approvals/destinations/203-0-113-0-24"
+      "match": { "kind": "set", "value": "docs-cidr", "protocol": "tcp", "port": 443 },
+      "action": { "kind": "egress", "gateway": "hk-egress-01" }
     }
   ]
 }

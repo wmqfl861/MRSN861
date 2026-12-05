@@ -26,10 +26,12 @@ Each operation needs an integration test, idempotency definition and permission 
 - mrsn policy plan/apply (apply disabled until integration and rollback gates pass)
 - mrsn audit export
 
-Current mrsn-policy-check implements validate/evaluate only. `mrsn substrate doctor` is provided by cmd/mrsn-substrate-doctor as a separate binary until the `mrsn` command exists. `--inventory` and `--regions` make validate/evaluate strict: every scope ID of the policy, and of the evaluation context, must be known.
+Current mrsn-policy-check implements validate/evaluate only. `mrsn substrate doctor` is provided by cmd/mrsn-substrate-doctor as a separate binary until the `mrsn` command exists. `--inventory` and `--regions` make validate/evaluate strict: every scope ID of the policy, and of the evaluation context, must be known. The context must also agree with the membership of its device, and it is completed from that membership before anything is evaluated. Every egress rule needs a device of its scope that is granted its gateway, and a gateway that accepts the destination set the rule matches by.
 
 ## 4. Policy artifact
-JSON policy in Git. Current CI validates and evaluates the example with its inventory, checking schema, scope and approved gateway references, and conflicts detectable from that input. Whole-fleet loop and destination-authorization checks are release requirements, not guarantees of the current compiler. A release is an immutable revision with content hash/signature metadata. Rollback creates a new revision; history is not mutated.
+JSON policy in Git. Current CI validates and evaluates the example with its inventory, checking schema, scope and approved gateway references, conflicts between the groups of a device, and whether each egress rule has a device of its scope that is granted its gateway and a gateway that accepts its destination set. A destination set is a named list of matchers with the owner's compliance reference; rules and gateways refer to it by ID. Whole-fleet loop detection, destination probes and the run-time enforcement of a gateway's sets are release requirements, not guarantees of the current compiler. A release is an immutable revision with content hash/signature metadata. Rollback creates a new revision; history is not mutated.
+
+The inventory is a reviewed file as well ([INVENTORY](../08-implementation/INVENTORY.md)): the devices with their region, groups and roles, the egress gateways and their constraints, the grants that say which device may use which gateway, and the destination sets. It is desired state. The enrollment store holds the evidence of approval, and nothing reconciles the two yet.
 
 ## 5. Slow vs fast state
 Slow signed state: membership, public keys, groups, ACL, egress roles, routing rules, DNS and service ACL.

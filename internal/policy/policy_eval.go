@@ -51,7 +51,18 @@ func (c *Compiled) normalizeDestination(d Destination) (Destination, netip.Addr,
 //  2. destination rules: narrowest scope with a match, then the most specific matcher;
 //  3. scoped defaults (bare any rules): narrowest scope;
 //  4. the policy default.
+//
+// For a strict compile the context is first checked against the inventory the policy was compiled
+// with and completed from the membership of its device. The permissive compile has no inventory
+// and evaluates the context as it is given.
 func (c *Compiled) Evaluate(ctx Context, d Destination) (Decision, error) {
+	if c.inventory != nil {
+		resolved, err := c.inventory.resolveContext(ctx)
+		if err != nil {
+			return Decision{}, err
+		}
+		ctx = resolved
+	}
 	d, ip, err := c.normalizeDestination(d)
 	if err != nil {
 		return Decision{}, err
@@ -62,7 +73,7 @@ func (c *Compiled) Evaluate(ctx Context, d Destination) (Decision, error) {
 			continue
 		}
 		if r.Effect == "deny" {
-			return Decision{Action: Action{Kind: "deny"}, RuleIDs: []string{r.ID}, Reason: "security deny rule", ScopeKind: r.Scope.Kind}, nil
+			return Decision{Action: Action{Kind: "deny"}, RuleIDs: []string{r.ID}, Reason: "security deny rule", ScopeKind: r.Scope.Kind, DestinationSet: r.set}, nil
 		}
 		if isScopedDefault(r) {
 			defaults = append(defaults, r)
@@ -93,6 +104,7 @@ func pick(found []compiledRule, reason string) (Decision, error) {
 		return found[i].ID < found[j].ID
 	})
 	best := found[0]
+	tied := []compiledRule{best}
 	ids := []string{best.ID}
 	for _, r := range found[1:] {
 		if r.rank != best.rank || r.specificity != best.specificity {
@@ -102,8 +114,25 @@ func pick(found []compiledRule, reason string) (Decision, error) {
 		if r.Action != best.Action {
 			return Decision{}, fmt.Errorf("policy conflict: equal-precedence rules %s have different actions", strings.Join(ids, ", "))
 		}
+		tied = append(tied, r)
 	}
-	return Decision{Action: best.Action, RuleIDs: ids, Reason: reason, ScopeKind: best.Scope.Kind}, nil
+	return Decision{Action: best.Action, RuleIDs: ids, Reason: reason, ScopeKind: best.Scope.Kind, DestinationSet: destinationTag(tied)}, nil
+}
+
+// destinationTag is the destination set the decision names. The rules of equal precedence that
+// matched share one action, and the compiler has checked that the gateways of that action accept
+// the set of every rule among them that matched by set. Any of these sets is therefore a tag the
+// gateway takes. One is named, by a convention that does not depend on the rule IDs: the smallest
+// set ID. A decision that matched by set only through a rule that did not sort first must not
+// lose its tag; the egress selector refuses a request without one.
+func destinationTag(tied []compiledRule) string {
+	tag := ""
+	for _, r := range tied {
+		if r.set != "" && (tag == "" || r.set < tag) {
+			tag = r.set
+		}
+	}
+	return tag
 }
 
 // matches assumes a destination that normalizeDestination has already accepted.

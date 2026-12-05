@@ -1,13 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
+	"github.com/wmqfl861/MRSN861/internal/inventory"
 	"github.com/wmqfl861/MRSN861/internal/policy"
 	"github.com/wmqfl861/MRSN861/internal/regions"
 	"github.com/wmqfl861/MRSN861/internal/strictjson"
@@ -21,16 +24,6 @@ Flags come before the files. --inventory requires --regions: region codes come f
 // compile never passes for a checked one.
 const noInventoryNotice = "no inventory was supplied: unknown scope IDs are not checked; pass --inventory inventory.json --regions regions.json to check them"
 
-// inventoryFile is the inventory as this command reads it: the known groups and devices, and the
-// devices with an approved EGRESS role. Region codes are not part of it; the region registry is
-// their only source.
-type inventoryFile struct {
-	Version        int      `json:"version"`
-	Groups         []string `json:"groups"`
-	Devices        []string `json:"devices"`
-	EgressGateways []string `json:"egress_gateways"`
-}
-
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
@@ -40,10 +33,25 @@ func fail(stderr io.Writer, format string, args ...any) int {
 	return 2
 }
 
-func readJSON(path string, v any) error {
+// readDocument reads an input document and checks what decoding into a struct cannot tell: the
+// document is one JSON object. JSON null decodes into any struct without an error and leaves it
+// zero. A context written as null, by an upstream lookup that found no device, would then be a
+// context of no scope and be evaluated as if the device had none.
+func readDocument(path string) ([]byte, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return fmt.Errorf("read %s: %w", path, err)
+		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	if !bytes.HasPrefix(bytes.TrimSpace(b), []byte("{")) {
+		return nil, fmt.Errorf("parse %s: the document must be a JSON object", path)
+	}
+	return b, nil
+}
+
+func readJSON(path string, v any) error {
+	b, err := readDocument(path)
+	if err != nil {
+		return err
 	}
 	if err := strictjson.Decode(b, v); err != nil {
 		return fmt.Errorf("parse %s: %w", path, err)
@@ -51,8 +59,35 @@ func readJSON(path string, v any) error {
 	return nil
 }
 
+// readContext reads the evaluation context. A context contains no null anywhere. Null inside the
+// object decodes without an error as well: into a string field as an empty string, and into a
+// list of groups as an empty name. A lookup that found no device and wrote null for device_id
+// dropped the device from the context without a word, and the evaluation answered from the global
+// rules and the default. A scope is left out by leaving its field out.
+func readContext(path string) (policy.Context, error) {
+	b, err := readDocument(path)
+	if err != nil {
+		return policy.Context{}, err
+	}
+	var c policy.Context
+	if err := strictjson.Decode(b, &c); err != nil {
+		return policy.Context{}, fmt.Errorf("parse %s: %w", path, err)
+	}
+	// The document has just been decoded, so the token scan reports no syntax error.
+	tokens := json.NewDecoder(bytes.NewReader(b))
+	for {
+		tok, err := tokens.Token()
+		if err == io.EOF {
+			return c, nil
+		}
+		if tok == nil {
+			return policy.Context{}, fmt.Errorf("parse %s: the context contains null; leave a field out instead of writing null", path)
+		}
+	}
+}
+
 // loadInventory returns nil when no inventory was requested, which keeps the non-strict compile.
-func loadInventory(inventoryPath, regionsPath string) (*policy.Inventory, error) {
+func loadInventory(inventoryPath, regionsPath string) (*inventory.Inventory, error) {
 	if inventoryPath == "" {
 		if regionsPath != "" {
 			return nil, errors.New("--regions is only used together with --inventory")
@@ -60,16 +95,17 @@ func loadInventory(inventoryPath, regionsPath string) (*policy.Inventory, error)
 		return nil, nil
 	}
 	// Without the registry nothing would know which region codes exist, and a misspelled region
-	// scope would compile into a rule that never matches.
+	// scope would compile unchecked.
 	if regionsPath == "" {
 		return nil, errors.New("--inventory requires --regions: without the region registry, region scopes would go unchecked")
 	}
-	var f inventoryFile
-	if err := readJSON(inventoryPath, &f); err != nil {
-		return nil, err
+	data, err := os.ReadFile(inventoryPath)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", inventoryPath, err)
 	}
-	if f.Version != 1 {
-		return nil, fmt.Errorf("unsupported inventory version %d in %s", f.Version, inventoryPath)
+	f, err := inventory.Parse(data)
+	if err != nil {
+		return nil, fmt.Errorf("parse %s: %w", inventoryPath, err)
 	}
 	b, err := os.ReadFile(regionsPath)
 	if err != nil {
@@ -79,9 +115,9 @@ func loadInventory(inventoryPath, regionsPath string) (*policy.Inventory, error)
 	if err != nil {
 		return nil, fmt.Errorf("parse %s: %w", regionsPath, err)
 	}
-	inv := &policy.Inventory{Groups: f.Groups, Devices: f.Devices, EgressGateways: f.EgressGateways}
-	for _, r := range registry.List() {
-		inv.Regions = append(inv.Regions, r.Code)
+	inv, err := inventory.New(f, registry)
+	if err != nil {
+		return nil, fmt.Errorf("invalid inventory %s: %w", inventoryPath, err)
 	}
 	return inv, nil
 }
@@ -94,13 +130,23 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprintln(stderr, usage) }
-	inventoryPath := fs.String("inventory", "", "inventory file: known groups and devices, and devices with an approved EGRESS role")
+	inventoryPath := fs.String("inventory", "", "fleet inventory file: every device with its region, groups and roles")
 	regionsPath := fs.String("regions", "", "region registry file; required together with -inventory")
 	if err := fs.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
 		return 2
+	}
+	// A flag that was passed with an empty value is not a flag that was left out. An automation
+	// with an empty variable must get an error, not the permissive mode and its exit status 0
+	// for a policy nobody checked.
+	given := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
+	for _, f := range []struct{ name, path string }{{"inventory", *inventoryPath}, {"regions", *regionsPath}} {
+		if given[f.name] && strings.TrimSpace(f.path) == "" {
+			return fail(stderr, "--%s needs a path", f.name)
+		}
 	}
 	inv, err := loadInventory(*inventoryPath, *regionsPath)
 	if err != nil {
@@ -129,7 +175,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	compiled, err := policy.Compile(p)
 	if inv != nil {
-		compiled, err = policy.CompileWithInventory(p, inv)
+		compiled, err = policy.CompileWithInventory(p, inv.PolicyInventory())
 	} else {
 		// Printed when the command ends: once, after the result or the error, never on stdout.
 		defer fmt.Fprintln(stderr, noInventoryNotice)
@@ -141,16 +187,20 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "validate":
 		fmt.Fprintln(stdout, "policy valid")
 	case "eval":
-		var c policy.Context
-		var d policy.Destination
-		if err := readJSON(files[1], &c); err != nil {
+		c, err := readContext(files[1])
+		if err != nil {
 			return fail(stderr, "%v", err)
 		}
-		// An unknown device, region or group would fall back to the broader scopes and still get a decision.
+		var d policy.Destination
+		// An unknown device, region or group would fall back to the broader scopes and still get a
+		// decision. The context must also agree with the membership of its device; the inventory
+		// then completes it, so that no scope of the device is left out of the evaluation.
 		if inv != nil {
-			if err := inv.CheckContext(c); err != nil {
+			resolved, err := inv.PolicyInventory().ResolveContext(c)
+			if err != nil {
 				return fail(stderr, "invalid context: %v", err)
 			}
+			c = resolved
 		}
 		if err := readJSON(files[2], &d); err != nil {
 			return fail(stderr, "%v", err)

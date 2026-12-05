@@ -2,7 +2,9 @@ package policy
 
 import (
 	"fmt"
+	"maps"
 	"net/netip"
+	"slices"
 	"strings"
 )
 
@@ -55,35 +57,108 @@ type Decision struct {
 	RuleIDs   []string `json:"rule_ids,omitempty"`
 	Reason    string   `json:"reason"`
 	ScopeKind string   `json:"scope_kind,omitempty"`
+	// DestinationSet is the destination set the rule matched by. It is the tag the egress
+	// selector needs for the gateway. It is empty for a rule with explicit matchers and for the
+	// policy default.
+	DestinationSet string `json:"destination_set,omitempty"`
 }
 
-// Inventory is the owner-maintained inventory and the only source of known scope IDs and of
-// approved egress gateways. Regions holds region codes (CN-MAINLAND, HK, ...), not policy classes.
+// Inventory is the owner-maintained inventory and the only source of known scope IDs, of the
+// membership of every device and of approved egress gateways. Regions holds region codes
+// (CN-MAINLAND, HK, ...), not policy classes.
 type Inventory struct {
 	Regions        []string
 	Groups         []string
 	Devices        []string
 	EgressGateways []string
+
+	// Memberships records, for every device, its region code and its groups. It is required:
+	// without it a context could claim any region or group for a device, and a conflict between
+	// two groups of one device would stay unnoticed until evaluation.
+	Memberships map[string]Membership
+
+	// DestinationSets maps the ID of every destination set to its matchers and to the owner's
+	// confirmation of its destinations. A rule matches a set by its ID.
+	DestinationSets map[string]DestinationSet
+
+	// EgressAuthorizations[source][gateway] is true when the owner authorized source to use
+	// gateway. The EGRESS role of the gateway and this grant are two separate approvals. An
+	// absent or nil map authorizes nobody.
+	EgressAuthorizations map[string]map[string]bool
+
+	// GatewayDestinationSets[gateway] lists the destination sets the gateway forwards to. The
+	// gateway forwards nothing else.
+	GatewayDestinationSets map[string][]string
 }
+
+// Membership is where a device is: its region code and the groups it belongs to.
+type Membership struct {
+	Region string
+	Groups []string
+}
+
+// Clone returns a copy that shares no slice or map with the inventory.
+func (inv *Inventory) Clone() *Inventory {
+	if inv == nil {
+		return nil
+	}
+	out := *inv
+	out.Regions = slices.Clone(inv.Regions)
+	out.Groups = slices.Clone(inv.Groups)
+	out.Devices = slices.Clone(inv.Devices)
+	out.EgressGateways = slices.Clone(inv.EgressGateways)
+	out.Memberships = make(map[string]Membership, len(inv.Memberships))
+	for id, m := range inv.Memberships {
+		m.Groups = slices.Clone(m.Groups)
+		out.Memberships[id] = m
+	}
+	out.DestinationSets = make(map[string]DestinationSet, len(inv.DestinationSets))
+	for id, set := range inv.DestinationSets {
+		set.Matchers = slices.Clone(set.Matchers)
+		out.DestinationSets[id] = set
+	}
+	out.EgressAuthorizations = make(map[string]map[string]bool, len(inv.EgressAuthorizations))
+	for source, gateways := range inv.EgressAuthorizations {
+		out.EgressAuthorizations[source] = maps.Clone(gateways)
+	}
+	out.GatewayDestinationSets = make(map[string][]string, len(inv.GatewayDestinationSets))
+	for gateway, sets := range inv.GatewayDestinationSets {
+		out.GatewayDestinationSets[gateway] = slices.Clone(sets)
+	}
+	return &out
+}
+
 type compiledRule struct {
 	Rule
 	rank, specificity int
 	prefix            netip.Prefix
-}
-type Compiled struct {
-	policy Policy
-	rules  []compiledRule
-	usesL4 bool
+	set               string // the destination set the rule matched by, or ""
 }
 
-// Compile is the permissive form: scope IDs are not checked, so a rule that names a region, group
-// or device that does not exist compiles and can never match. CompileWithInventory rejects it.
+// Compiled is a policy in the form Evaluate reads. A strict compile also keeps the inventory it
+// was compiled against, as a private copy, and checks every context against it.
+type Compiled struct {
+	policy    Policy
+	rules     []compiledRule
+	usesL4    bool
+	inventory *Inventory // nil for the permissive compile
+}
+
+// Compile is the permissive form: scope IDs are not checked, and a context is evaluated exactly
+// as it is given. A rule that names a region, group or device no inventory knows compiles, and
+// matches a context that claims the same ID. A destination set is defined by the inventory, so a
+// rule that matches by set does not compile here.
 func Compile(p Policy) (*Compiled, error) {
 	return compile(p, nil)
 }
 
 // CompileWithInventory compiles strictly: every scope ID of every rule must be known to inv,
-// and the approved egress gateways are those of inv.
+// and the approved egress gateways and the destination sets are those of inv.
+//
+// The result checks every context against the memberships of inv before it evaluates: an unknown
+// device, region or group is an error, a context has to agree with the membership of its device,
+// and it is completed from that membership. A caller therefore cannot skip the deny rules of a
+// scope by leaving it out of the context.
 func CompileWithInventory(p Policy, inv *Inventory) (*Compiled, error) {
 	if inv == nil {
 		return nil, fmt.Errorf("inventory is required")
@@ -123,6 +198,7 @@ func compile(p Policy, inv *Inventory) (*Compiled, error) {
 	}
 	out := &Compiled{policy: p}
 	seen := map[string]bool{}
+	var uses []egressUse
 	for _, r := range p.Rules {
 		if strings.TrimSpace(r.ID) == "" || seen[r.ID] {
 			return nil, fmt.Errorf("empty or duplicate rule ID %q", r.ID)
@@ -135,7 +211,8 @@ func compile(p Policy, inv *Inventory) (*Compiled, error) {
 		if err != nil {
 			return nil, fmt.Errorf("rule %s: %w", r.ID, err)
 		}
-		// A rule scoped to something that does not exist can never match; a deny among them would be silently absent.
+		// A deny rule scoped to something that does not exist would compile, and would be absent
+		// wherever the context does not claim that same ID.
 		if inv != nil && !inv.knows(r.Scope) {
 			return nil, fmt.Errorf("rule %s: %s scope ID %q is not in the inventory", r.ID, r.Scope.Kind, r.Scope.ID)
 		}
@@ -152,33 +229,67 @@ func compile(p Policy, inv *Inventory) (*Compiled, error) {
 				return nil, fmt.Errorf("rule %s: %w", r.ID, err)
 			}
 			// ROUTING-AND-EGRESS.md §10: the owner confirms a destination before egress is enabled to it.
-			if r.Action.Kind == "egress" && strings.TrimSpace(r.ComplianceRef) == "" {
+			// A rule that matches by destination set refers to that confirmation through the set.
+			if r.Action.Kind == "egress" && r.Match.Kind != "set" && strings.TrimSpace(r.ComplianceRef) == "" {
 				return nil, fmt.Errorf("rule %s: an egress rule needs compliance_ref, the owner's confirmation of the destination", r.ID)
 			}
-		}
-		spec, prefix, err := compileMatcher(&r.Match)
-		if err != nil {
-			return nil, fmt.Errorf("rule %s: %w", r.ID, err)
-		}
-		if r.Match.Protocol != "" {
-			r.Match.Protocol = strings.ToLower(r.Match.Protocol)
-			if r.Match.Protocol != "tcp" && r.Match.Protocol != "udp" {
-				return nil, fmt.Errorf("rule %s: protocol must be tcp or udp", r.ID)
+			if r.Action.Kind == "egress" {
+				// Checked against the inventory once every rule has compiled.
+				u := egressUse{id: r.ID, scope: r.Scope, gateway: r.Action.Gateway, backup: r.Action.BackupGateway}
+				if r.Match.Kind == "set" {
+					u.set = r.Match.Value
+				}
+				uses = append(uses, u)
 			}
 		}
-		out.rules = append(out.rules, compiledRule{Rule: r, rank: rank, specificity: spec, prefix: prefix})
+		// A rule that matches by destination set becomes one compiled rule per matcher of the
+		// set. Each takes the specificity of its matcher and the predicates of the rule.
+		members, setID := []Matcher{r.Match}, ""
+		if r.Match.Kind == "set" {
+			set, err := destinationSet(r.Match.Value, inv)
+			if err != nil {
+				return nil, fmt.Errorf("rule %s: %w", r.ID, err)
+			}
+			members, setID = set.Matchers, r.Match.Value
+		}
+		for _, member := range members {
+			m := member
+			m.Protocol, m.Port = r.Match.Protocol, r.Match.Port
+			spec, prefix, err := compileMatcher(&m)
+			if err != nil {
+				return nil, fmt.Errorf("rule %s: %w", r.ID, err)
+			}
+			if m.Protocol != "" {
+				m.Protocol = strings.ToLower(m.Protocol)
+				if m.Protocol != "tcp" && m.Protocol != "udp" {
+					return nil, fmt.Errorf("rule %s: protocol must be tcp or udp", r.ID)
+				}
+			}
+			rule := r
+			rule.Match = m
+			out.rules = append(out.rules, compiledRule{Rule: rule, rank: rank, specificity: spec, prefix: prefix, set: setID})
+		}
 		if r.Match.Protocol != "" || r.Match.Port != 0 {
 			out.usesL4 = true
 		}
 	}
-	if err := checkStaticConflicts(out.rules); err != nil {
+	if err := checkStaticConflicts(out.rules, inv); err != nil {
 		return nil, err
+	}
+	if inv != nil {
+		if err := checkEgressUses(uses, inv); err != nil {
+			return nil, err
+		}
+		// The compiled result keeps its own copy: a later change to the caller's inventory
+		// must not change what the compiled policy checks a context against.
+		out.inventory = inv.Clone()
 	}
 	return out, nil
 }
 
 // validateAction checks an action against the approved gateways and fills in the defaults of an
-// egress action, so that every decision carries what the egress selector needs.
+// egress action, so that a compiled decision carries the modes the egress selector needs. The
+// tag of a selection is not part of the action: it is the destination set a rule matched by.
 func validateAction(a *Action, approved map[string]bool) error {
 	switch a.Kind {
 	case "direct", "deny":
@@ -347,27 +458,60 @@ func scopeMatches(s Scope, c Context) bool {
 	return false
 }
 
-// CheckContext rejects an evaluation context that names a device, region code or group the
-// inventory does not know. Evaluation would otherwise fall back to the broader scopes and report
-// a decision as if it were valid. An empty field means no scope of that kind and is allowed.
-func (inv *Inventory) CheckContext(c Context) error {
+// ResolveContext checks an evaluation context against the inventory and completes it.
+//
+// A context must not name a device, a region code or a group the inventory does not know.
+// Evaluation would otherwise fall back to the broader scopes and still report a decision as if
+// it were valid.
+//
+// For a device the inventory knows, the context must also agree with the device's membership:
+// the region must be the device's region and every group one of its groups. The returned context
+// then carries the whole membership, also where the caller left a field out. A context without
+// the region or a group of its device would skip the deny rules of that scope and could answer
+// allow where the device is denied. Without a device, an empty field means no scope of that kind.
+//
+// Evaluate does this for every context given to a strict compile. ResolveContext is for a caller
+// that wants the completed context, or the error, before it evaluates.
+func (inv *Inventory) ResolveContext(c Context) (Context, error) {
 	if inv == nil {
-		return fmt.Errorf("inventory is required")
+		return Context{}, fmt.Errorf("inventory is required")
 	}
+	if err := inv.validate(); err != nil {
+		return Context{}, err
+	}
+	return inv.resolveContext(c)
+}
+
+// resolveContext is ResolveContext for an inventory that has already been validated, by
+// ResolveContext or by the compile that kept this copy.
+func (inv *Inventory) resolveContext(c Context) (Context, error) {
 	for _, s := range []Scope{{Kind: "device", ID: c.DeviceID}, {Kind: "region", ID: c.Region}} {
 		if s.ID != "" && !inv.knows(s) {
-			return fmt.Errorf("%s %q is not in the inventory", s.Kind, s.ID)
+			return Context{}, fmt.Errorf("%s %q is not in the inventory", s.Kind, s.ID)
 		}
 	}
 	for _, g := range c.Groups {
 		if !inv.knows(Scope{Kind: "group", ID: g}) {
-			return fmt.Errorf("group %q is not in the inventory", g)
+			return Context{}, fmt.Errorf("group %q is not in the inventory", g)
 		}
 	}
-	return nil
+	if m, ok := inv.Memberships[c.DeviceID]; ok {
+		if c.Region != "" && !strings.EqualFold(c.Region, m.Region) {
+			return Context{}, fmt.Errorf("device %q is in region %s, not %q", c.DeviceID, m.Region, c.Region)
+		}
+		for _, g := range c.Groups {
+			if !slices.Contains(m.Groups, g) {
+				return Context{}, fmt.Errorf("device %q is not in group %q", c.DeviceID, g)
+			}
+		}
+		c.Region = m.Region
+		c.Groups = slices.Clone(m.Groups)
+	}
+	return c, nil
 }
 
-// validate rejects IDs that could not be matched exactly, and duplicates.
+// validate rejects IDs that could not be matched exactly, duplicates, and a membership that
+// names something the inventory does not know.
 func (inv *Inventory) validate() error {
 	lists := []struct {
 		name string
@@ -395,7 +539,42 @@ func (inv *Inventory) validate() error {
 			seen[key] = true
 		}
 	}
-	return nil
+	// A gateway is a device of the inventory like every other one: it has a region and may be
+	// the device of a rule or of a context.
+	for _, gw := range inv.EgressGateways {
+		if !slices.Contains(inv.Devices, gw) {
+			return fmt.Errorf("inventory egress gateway %q is not a device", gw)
+		}
+	}
+	// The devices are visited in order, so that the first inconsistent one is reported.
+	for _, id := range inv.Devices {
+		m, ok := inv.Memberships[id]
+		if !ok {
+			return fmt.Errorf("inventory has no membership for device %q", id)
+		}
+		if !inv.knows(Scope{Kind: "region", ID: m.Region}) {
+			return fmt.Errorf("membership of device %q: region %q is not in the inventory", id, m.Region)
+		}
+		seen := make(map[string]bool, len(m.Groups))
+		for _, g := range m.Groups {
+			if !inv.knows(Scope{Kind: "group", ID: g}) {
+				return fmt.Errorf("membership of device %q: group %q is not in the inventory", id, g)
+			}
+			if seen[g] {
+				return fmt.Errorf("membership of device %q lists group %q more than once", id, g)
+			}
+			seen[g] = true
+		}
+	}
+	for id := range inv.Memberships {
+		if !slices.Contains(inv.Devices, id) {
+			return fmt.Errorf("inventory has a membership for the unknown device %q", id)
+		}
+	}
+	if err := inv.validateDestinationSets(); err != nil {
+		return err
+	}
+	return inv.validateEgressGraph()
 }
 
 // knows reports whether a scope names an entry of the inventory, judged as scopeMatches judges it.
@@ -430,18 +609,32 @@ func sameScope(a, b Scope) bool {
 	return a.ID == b.ID
 }
 
-// checkStaticConflicts rejects, at compile time, two allow rules of one scope that can select
-// the same destination with different actions. Protocol and port are predicates, not precedence,
-// so a rule with a predicate overlaps the same rule without it. A bare any rule is a scoped
-// default and never competes with a destination rule. Rules of two different groups compete only
-// for a device in both groups; the inventory does not record memberships, so that conflict
-// stays an evaluation-time error.
-func checkStaticConflicts(rules []compiledRule) error {
+// checkStaticConflicts rejects, at compile time, two allow rules that can select the same
+// destination with different actions for one device. Protocol and port are predicates, not
+// precedence, so a rule with a predicate overlaps the same rule without it. A bare any rule is a
+// scoped default and never competes with a destination rule.
+//
+// The rules must be in the same scope, or in two groups that share a device: ROUTING-AND-EGRESS §4
+// step 4 fails validation for a device that belongs to multiple groups whose equal-precedence
+// rules conflict. Without an inventory there are no memberships, and that conflict is left to
+// evaluation.
+func checkStaticConflicts(rules []compiledRule, inv *Inventory) error {
+	var shared map[string]map[string]bool
+	if inv != nil {
+		shared = sharedGroups(inv)
+	}
 	for i := range rules {
 		a := rules[i]
 		for j := i + 1; j < len(rules); j++ {
 			b := rules[j]
-			if a.Effect != "allow" || b.Effect != "allow" || a.Action == b.Action || !sameScope(a.Scope, b.Scope) {
+			if a.Effect != "allow" || b.Effect != "allow" || a.Action == b.Action {
+				continue
+			}
+			same := sameScope(a.Scope, b.Scope)
+			// Two groups compete for a device only when both scopes are groups. A region and a
+			// group may share an ID; they are different scopes, and the group wins by precedence.
+			twoGroups := a.Scope.Kind == "group" && b.Scope.Kind == "group"
+			if !same && !(twoGroups && shared[a.Scope.ID][b.Scope.ID]) {
 				continue
 			}
 			if a.Match.Kind != b.Match.Kind || a.Match.Value != b.Match.Value || isScopedDefault(a) != isScopedDefault(b) {
@@ -450,6 +643,9 @@ func checkStaticConflicts(rules []compiledRule) error {
 			protoOverlap := a.Match.Protocol == "" || b.Match.Protocol == "" || a.Match.Protocol == b.Match.Protocol
 			portOverlap := a.Match.Port == 0 || b.Match.Port == 0 || a.Match.Port == b.Match.Port
 			if protoOverlap && portOverlap {
+				if !same {
+					return fmt.Errorf("policy conflict: rules %s and %s select different actions for the same destinations for a device in groups %s and %s", a.ID, b.ID, a.Scope.ID, b.Scope.ID)
+				}
 				scope := a.Scope.Kind
 				if a.Scope.ID != "" {
 					scope = a.Scope.Kind + " " + a.Scope.ID
@@ -459,4 +655,22 @@ func checkStaticConflicts(rules []compiledRule) error {
 		}
 	}
 	return nil
+}
+
+// sharedGroups reports, for each group, the other groups that share a device with it.
+func sharedGroups(inv *Inventory) map[string]map[string]bool {
+	shared := make(map[string]map[string]bool)
+	for _, m := range inv.Memberships {
+		for _, a := range m.Groups {
+			for _, b := range m.Groups {
+				if a != b {
+					if shared[a] == nil {
+						shared[a] = make(map[string]bool)
+					}
+					shared[a][b] = true
+				}
+			}
+		}
+	}
+	return shared
 }

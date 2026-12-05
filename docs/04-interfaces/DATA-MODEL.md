@@ -34,6 +34,11 @@ The substrate owns peer identity, peer connectivity, network map and its interna
 ## Storage
 For 10–30 nodes, use SQLite for MRSN thin-layer state initially, with encrypted backups and migration path. NetBird CE uses its own datastore. Do not force PostgreSQL into the thin layer until concurrency/HA requirements justify it.
 
+## Declarative inventory
+`devices`, `device_groups`, `device_group_memberships`, `approved_roles`, `egress_candidates` and `destination_sets` are declared in one reviewed file instead of being written through an API; [INVENTORY](../08-implementation/INVENTORY.md) defines it. It is the source the policy compiler and the egress selector read for scope IDs, memberships, the EGRESS role of a gateway, the grant of a source to use a gateway, and the destinations a gateway forwards to. It records no priority for a candidate: the primary and the backup of a route are the action of the policy rule. The grant of a source is a separate approval from the EGRESS role of the gateway.
+
+The enrollment store keeps the evidence of approval, in SQLite: who approved which roles, after which fingerprint, and which peer was observed. The inventory is the desired state that has to agree with it. Nothing writes the device record when a request becomes ACTIVE, and nothing reconciles the inventory with the enrollment records yet.
+
 
 ## 2.1 Concrete region registry
 Concrete deployment regions are data-driven and separate from the policy classes MAINLAND_CHINA, HONG_KONG and OVERSEAS. Initial codes are CN-MAINLAND, HK, MY and US. Future regions are added through registry configuration, not source changes. Region membership is metadata and never grants access or proves reachability.

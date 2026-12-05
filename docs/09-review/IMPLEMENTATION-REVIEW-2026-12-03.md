@@ -1,11 +1,59 @@
 # MRSN Implementation Review — 2026-12-03
 
-## Current status (2026-12-04)
+## Current status (2026-12-05)
 The [independent code review](INDEPENDENT-CODE-REVIEW-2026-12-03.md) identified CR-01 through CR-25. The first repair pass ended at `83e6f2f` on the local branch `fix/code-review-2026-12-04`. Five further read-only Codex reviews each led to fixes; the sixth, of `cd63e12`, recommended merging the local code with no high- or medium-priority blockers outstanding. None of the reviews executed tests, and none covered live integration. See the review sections below for what each pass found and what remains a release gate.
+
+The first development increment after that pass, the fleet inventory, is recorded in its own section below. Neither branch is pushed: the push of the fix branch was refused by GitHub because the local credential has no `workflow` scope and the branch changes workflow files.
 
 This section tracks implementation and verification separately. The original review follows below the history line, unchanged.
 
 No privileged networking integration exists, so none was reviewed. No live NetBird instance and no real host were used, and neither nftables nor the Windows firewall was executed. See the verification notes below.
+
+### Development after the review: the fleet inventory (`feature/inventory-layer`)
+The increment adds the inventory layer that three contracts above had left to "the inventory layer": [INVENTORY](../08-implementation/INVENTORY.md) is the reviewed record of every device with its region, groups and roles, the egress gateways and their constraints, the grants that say which device may use which gateway, and the destination sets. It gives the policy compiler memberships, destination sets and grants ([POLICY-COMPILER](../08-implementation/POLICY-COMPILER.md)), the egress selector an authorization snapshot and a binding from a policy action to a selector request ([EGRESS-SELECTOR](../08-implementation/EGRESS-SELECTOR.md)), and it refuses a device ID that is listed twice ([ENROLLMENT-STATE-MACHINE](../08-implementation/ENROLLMENT-STATE-MACHINE.md)). It changes nothing on a host and contacts no substrate.
+
+| Commit | Step |
+| --- | --- |
+| `0a72fb8` | feat(inventory): the declarative fleet inventory; the CLI reads it for `--inventory` |
+| `ca6c71e` | feat(policy): memberships; a strict compile completes and checks every context; a conflict between two groups of one device is found at compile time |
+| `74e77bb` | feat(policy): destination sets and the `set` matcher |
+| `e85f40f` | feat(inventory): egress grants, gateway constraints and destination sets; the authorization snapshot and the gateway candidates for the selector |
+| `f9cf880`, `9958b71` | feat(policy): an egress rule needs a device of its scope that is granted its gateway, and a gateway that accepts its set; tests for deny-by-set and scoped defaults |
+| `c14f3ea` | docs: the inventory contract and the compiler's use of it |
+| `8ab0f40` | fix(egress): destination tags compare exactly (review 7, high) |
+| `3c898ab` | fix(policy): a strict compile resolves the context inside `Evaluate` |
+| `cbd12c1` | fix(policy): a conflict through a shared device is between two groups only |
+| `55121f5` | fix(policy): the gateways of a rule are not devices that can use it |
+| `f367753` | fix(examples): every egress rule of the shipped policy matches by a set its gateway accepts; the decision names the set |
+| `efdb6ff` | fix(cli): an empty path flag is an error; a document that is not an object is an error |
+| `81163e3`, `715655a`, `883b02e` | review 8: tied rules keep the destination set; a set cannot be named `*`; a policy action is bound to a FIXED selector request; a context contains no null |
+| `9ca6b50`, `09f7f6a` | review 9: a binding evaluates for the device that uses the request; test assertions made exact |
+| `301baae` | review 10: the binding is compiled by the inventory itself, from its private view; the version digest and `Bind` added for review 9 are removed |
+| `96e254a`, `f32faf8` | reviews 11 and 12: the binding keeps its own copy of the inventory; the reload test tells a revoked grant from a disabled gateway |
+
+### Codex reviews of the inventory layer
+Six read-only reviews, each of the range produced by the one before. Each finding was checked against the code before it was fixed. A fix in code was written as a failing test first, with two exceptions that say so in their commit messages: the two characterization tests of `9958b71` passed as soon as they were written. None of the reviews executed tests.
+
+| Round | Range | Recommendation | Findings | Fixed by |
+| --- | --- | --- | --- | --- |
+| 7 | `c191866..c14f3ea` | hold | 1 high: the selector compared destination tags case-insensitively, while the inventory distinguishes set IDs exactly, so it could select a gateway the compiler had refused. 3 medium: a strict compile did not check the context itself; a region rule and a group rule with the same ID were reported as a conflict; the gateways of a rule counted as devices that can use it. 3 medium more: the example routed an explicit CIDR that its gateway could not tag; an empty `--inventory` value and a `null` context degraded the CLI silently. 2 low. | `8ab0f40` to `efdb6ff` |
+| 8 | `c14f3ea..efdb6ff` | hold | 2 medium: tied rules lost their destination set when the explicit rule sorted first; the FIXED mode that validation assumed was enforced nowhere. 2 medium in the baseline: a set could be named `*` in an inventory built in Go; `null` inside a context. Low: wording, and a test that passed for the wrong reason. | `81163e3`, `715655a`, `883b02e` |
+| 9 | `efdb6ff..883b02e` | hold | No high. 2 medium, both in the entry added for round 8: a decision made for one device could be handed to another; a decision kept across a change of the inventory named a set by ID only. Low: documentation scope, test fixtures. | `9ca6b50`, `09f7f6a` |
+| 10 | `883b02e..09f7f6a` | hold | No high. 3 medium, all in the version digest added for round 9: it trusted a version string the caller could keep while changing the view; the order of the members of one set and an omitted list written as `[]` changed it. Low: test coverage, wording, the address family of an IPv6 literal. | `301baae` |
+| 11 | `09f7f6a..301baae` | hold | No high. 1 medium: a reload that assigned the new inventory over the old object left the binding reading grants and gateway states from the new inventory. Low: wording, two assertions that checked one side. | `96e254a` |
+| 12 | `301baae..96e254a` | merge | No high or medium blocker and no regression. 4 low: a test fixture, two comments, and a claim that the original inventory object cannot change. | `f32faf8` |
+
+Decisions made in the increment without asking the owner, reported so that they can be changed:
+- The inventory is a file reviewed in Git, the desired state. Nothing reconciles it with the enrollment records yet.
+- A destination set carries the owner's compliance reference, and a rule that matches by set needs no second one. A rule with explicit matchers still needs its own.
+- An egress rule is usable when at least one device of its scope is granted its gateway; the others cannot select that gateway.
+- The primary and the backup of a policy action are a FIXED selection. This is a compatibility change: an inventory in which only the primary gateway itself was granted the backup compiled before and does not now.
+- An egress decision that no winning rule names a set for cannot be turned into a selector request: a rule with explicit matchers alone, or a bare `any` rule. The shipped policy therefore matches every egress rule by set, and the permissive mode of the CLI, which has no inventory, cannot read it; the commands say so.
+
+### Verification of the inventory layer (`f32faf8`)
+A detached checkout on Windows amd64 with Go 1.26.11 passed `gofmt -l`, `go mod tidy -diff`, `go mod verify`, `go build`, `go vet`, `go test -race -count=1 ./...`, staticcheck, actionlint, both `mrsn-policy-check` commands on `examples/` with the inventory and the region registry, and govulncheck v1.10.0, which found no vulnerability. The same commit built without cgo for windows and for linux/amd64, and its tests passed with Go 1.26.0. The reports of the twelve Codex reviews are not part of the repository; this table is the record.
+
+Not verified: hosted CI, because the branch is not pushed; any execution on Linux, which was only cross-built; a live NetBird instance; a host firewall; the reconciliation of the inventory with the enrollment records.
 
 ### First repair pass (`bda2352` to `83e6f2f`)
 | Commit | Step | Findings |
