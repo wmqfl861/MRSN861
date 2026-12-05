@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -593,6 +594,82 @@ func normalizeRoles(roles []string) ([]string, error) {
 	}
 	return out, nil
 }
+
+// ValidRecord reports whether r is a record the lifecycle could have written. It is for a
+// reader that uses stored requests as evidence, and must not be answered by a record nobody
+// wrote through the service. It reads nothing and changes nothing.
+//
+// A status nothing knows is refused. A request that ended, or that the migration put in
+// quarantine, is judged by its status alone: it authorizes nothing, and the migration keeps such
+// records as it finds them. A request that is pending, approved, provisioning or active has to
+// carry the device, the key and the roles the issue bound it to, and no evidence beyond what
+// its status has reached: an approval has an approver, a time and roles that were all requested;
+// a redemption came after the approval and before the deadline; an activation has a bound setup
+// key and a committed peer.
+func ValidRecord(r Request) error {
+	invalid := func(what string) error {
+		return fmt.Errorf("%w: request %s of device %s: %s", ErrInvalidInput, r.ID, r.DeviceID, what)
+	}
+	switch r.Status {
+	case StatusRejected, StatusExpired, StatusRevoked, StatusLegacyReconciliation:
+		return nil
+	case StatusPending, StatusApproved, StatusProvisioning, StatusActive:
+	default:
+		return invalid("unknown status " + strconv.Quote(string(r.Status)))
+	}
+	if !idPattern.MatchString(r.DeviceID) {
+		return invalid("device ID " + strconv.Quote(r.DeviceID) + " does not match " + idPattern.String())
+	}
+	if !validDevicePublicKey(r.DevicePublicKey[:]) || r.DeviceKeyFingerprint != fmt.Sprintf("%x", sha256.Sum256(r.DevicePublicKey[:])) {
+		return invalid("device key or fingerprint is not the one the issue bound")
+	}
+	if !validStoredRoles(r.RequestedRoles) {
+		return invalid("requested roles are not the ones the issue records")
+	}
+	if !validEnrollmentTTL(r.ExpiresAt.Sub(r.CreatedAt)) {
+		return invalid("lifetime is not one the issue allows")
+	}
+	approval := validStoredApproval(r)
+	switch r.Status {
+	case StatusPending:
+		if r.ApprovedAt != nil || r.ApprovedBy != "" || len(r.ApprovedRoles) != 0 || r.ConsumedAt != nil || r.ActivatedAt != nil ||
+			r.RejectedAt != nil || r.RevokedAt != nil || r.SubstrateSetupKeyID != "" || r.SubstratePeerID != "" {
+			return invalid("PENDING request carries evidence of a transition it has not reached")
+		}
+	case StatusApproved:
+		if !approval {
+			return invalid("approval is not evidence the service records")
+		}
+		if r.ConsumedAt != nil || r.ActivatedAt != nil || r.SubstrateSetupKeyID != "" || r.SubstratePeerID != "" {
+			return invalid("APPROVED request carries evidence of a transition it has not reached")
+		}
+	case StatusProvisioning:
+		if !approval {
+			return invalid("approval is not evidence the service records")
+		}
+		if !enrollmentTimeInRange(r.ConsumedAt, *r.ApprovedAt, r.ExpiresAt) {
+			return invalid("redemption is not evidence the service records")
+		}
+		if r.ActivatedAt != nil || r.SubstratePeerID != "" {
+			return invalid("PROVISIONING request carries evidence of a transition it has not reached")
+		}
+	case StatusActive:
+		if !approval {
+			return invalid("approval is not evidence the service records")
+		}
+		if !enrollmentTimeInRange(r.ConsumedAt, *r.ApprovedAt, r.ExpiresAt) {
+			return invalid("redemption is not evidence the service records")
+		}
+		if r.ActivatedAt == nil || !idPattern.MatchString(r.SubstrateSetupKeyID) || !idPattern.MatchString(r.SubstratePeerID) {
+			return invalid("activation is not evidence the service records")
+		}
+		if r.RejectedAt != nil || r.RevokedAt != nil {
+			return invalid("ACTIVE request carries evidence of a transition that ends it")
+		}
+	}
+	return nil
+}
+
 func newID() (string, error) {
 	b := make([]byte, 16)
 	if _, e := rand.Read(b); e != nil {
