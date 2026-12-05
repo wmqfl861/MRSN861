@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -40,7 +41,9 @@ func NewSQLiteStore(db *sql.DB) (*SQLiteStore, error) {
 //
 // Everything else stays at the driver's defaults, in particular synchronous=FULL: the
 // store only runs short statements, so flushing every commit costs nothing.
-const sqliteOpenOptions = "_busy_timeout=10000&_journal_mode=WAL"
+const sqliteBusyTimeout = "_busy_timeout=10000"
+
+const sqliteOpenOptions = sqliteBusyTimeout + "&_journal_mode=WAL"
 
 const sqliteOpenTimeout = 5 * time.Second
 
@@ -48,30 +51,118 @@ const sqliteOpenTimeout = 5 * time.Second
 // driver, configured the way the store needs it. The database is contacted at once, so a
 // path that cannot be opened fails here instead of on the first statement.
 func OpenSQLite(path string) (*sql.DB, error) {
-	if strings.TrimSpace(path) == "" {
-		return nil, fmt.Errorf("%w: database path required", ErrInvalidInput)
-	}
-	abs, err := filepath.Abs(path)
+	abs, err := databasePath(path)
 	if err != nil {
-		return nil, fmt.Errorf("resolve database path: %w", err)
+		return nil, err
 	}
-	// A file: URI keeps a '#' or a '?' in the path out of the connection parameters.
-	name := filepath.ToSlash(abs)
-	if !strings.HasPrefix(name, "/") {
-		name = "/" + name
-	}
-	dsn := (&url.URL{Scheme: "file", Path: name, RawQuery: sqliteOpenOptions}).String()
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open("sqlite", sqliteURI(abs, sqliteOpenOptions))
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite database: %w", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), sqliteOpenTimeout)
-	defer cancel()
-	if err = db.PingContext(ctx); err != nil {
-		db.Close()
+	return contactDatabase(db, abs)
+}
+
+// OpenSQLiteReadOnly opens an existing SQLite database at path to read it, on the pinned
+// driver and with the busy timeout of the store. It does not create the file, and it changes
+// nothing in it: not the journal mode, which the opener of the service sets, and not the schema.
+// It is for a command that only inspects the store. A path without a database is an error that
+// matches os.ErrNotExist; a directory is refused.
+func OpenSQLiteReadOnly(path string) (*sql.DB, error) {
+	abs, err := databasePath(path)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
 		return nil, fmt.Errorf("open sqlite database %s: %w", abs, err)
 	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("open sqlite database %s: not a regular file", abs)
+	}
+	db, err := sql.Open("sqlite", sqliteURI(abs, "mode=ro&"+sqliteBusyTimeout))
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite database: %w", err)
+	}
+	return contactDatabase(db, abs)
+}
+
+// databasePath is the absolute path of the database the caller named.
+func databasePath(path string) (string, error) {
+	if strings.TrimSpace(path) == "" {
+		return "", fmt.Errorf("%w: database path required", ErrInvalidInput)
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", fmt.Errorf("resolve database path: %w", err)
+	}
+	return abs, nil
+}
+
+// sqliteURI is the file: URI of an absolute path with the given connection parameters. A file:
+// URI keeps a '#', a '?' or a '%' in the path out of the connection parameters.
+func sqliteURI(path, options string) string {
+	name := filepath.ToSlash(path)
+	if !strings.HasPrefix(name, "/") {
+		name = "/" + name
+	}
+	return (&url.URL{Scheme: "file", Path: name, RawQuery: options}).String()
+}
+
+// contactDatabase reaches the database, so that a path that cannot be opened fails here instead
+// of on the first statement.
+func contactDatabase(db *sql.DB, path string) (*sql.DB, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), sqliteOpenTimeout)
+	defer cancel()
+	if err := db.PingContext(ctx); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("open sqlite database %s: %w", path, err)
+	}
 	return db, nil
+}
+
+// CurrentSchemaVersion is the schema version Init brings a database to, and the version a reader
+// of the store reads. A database at another version is not read: it is upgraded by Init first.
+const CurrentSchemaVersion = enrollmentSchemaV3
+
+// SchemaVersion reports the version of the enrollment schema of the database, and 0 when it has
+// no enrollment schema version table: a database that was never initialized, or no enrollment
+// database at all. It reads the schema and writes nothing. A version table that is not the one
+// the store writes, or that has other than one row, is an error and not a version.
+func SchemaVersion(db *sql.DB) (int, error) {
+	if db == nil {
+		return 0, fmt.Errorf("%w: database connection is required", ErrInvalidInput)
+	}
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("open a connection to the enrollment database: %w", err)
+	}
+	defer conn.Close()
+	version, err := schemaVersion(ctx, conn)
+	if err != nil {
+		return 0, err
+	}
+	if version != 0 {
+		if err := rejectEnrollmentTriggers(ctx, conn, versionTable); err != nil {
+			return 0, err
+		}
+	}
+	return version, nil
+}
+
+// schemaVersion is the version marker as Init reads it: 0 when there is none.
+func schemaVersion(ctx context.Context, conn *sql.Conn) (int, error) {
+	marker, err := enrollmentTableDefinition(ctx, conn, versionTable)
+	if err != nil {
+		return 0, err
+	}
+	if marker == "" {
+		return 0, nil
+	}
+	if canonicalEnrollmentDDL(marker) != canonicalEnrollmentDDL(strings.Replace(createVersionSQL, "main.", "", 1)) {
+		return 0, errors.New("unrecognized enrollment schema version table")
+	}
+	return readEnrollmentVersion(ctx, conn)
 }
 
 // storedTimeLayout is fixed width and UTC, so text order equals time order for the
@@ -189,19 +280,11 @@ func initEnrollmentSchema(ctx context.Context, conn *sql.Conn) error {
 	if err != nil {
 		return err
 	}
-	marker, err := enrollmentTableDefinition(ctx, conn, versionTable)
+	version, err := schemaVersion(ctx, conn)
 	if err != nil {
 		return err
 	}
-	version := 0
-	if marker != "" {
-		if canonicalEnrollmentDDL(marker) != canonicalEnrollmentDDL(strings.Replace(createVersionSQL, "main.", "", 1)) {
-			return errors.New("unrecognized enrollment schema version table")
-		}
-		var err error
-		if version, err = readEnrollmentVersion(ctx, conn); err != nil {
-			return err
-		}
+	if version != 0 {
 		if version != enrollmentSchemaV1 && version != enrollmentSchemaV2 && version != enrollmentSchemaV3 {
 			return fmt.Errorf("unsupported enrollment schema version: %d", version)
 		}
