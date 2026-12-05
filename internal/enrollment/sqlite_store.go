@@ -972,7 +972,9 @@ func readAll(ctx context.Context, q queryer) ([]Request, error) {
 		}
 		r, err := decodeRequestRow(id, status, payload, hash, expires, created, setupKey)
 		if err != nil {
-			return nil, fmt.Errorf("enrollment request %s: %w", id, err)
+			// The ID is quoted: it comes out of a row that was refused, and a damaged one can
+			// hold anything, a line break included.
+			return nil, fmt.Errorf("enrollment request %q: %w", id, err)
 		}
 		out = append(out, r)
 	}
