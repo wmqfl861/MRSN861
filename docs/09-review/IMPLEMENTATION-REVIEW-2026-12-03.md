@@ -7,6 +7,10 @@ The first development increment after that pass, the fleet inventory, is recorde
 
 The second increment was reviewed five times after that push, rounds 13 to 17. The last recommends merging it, on one condition that only the owner can confirm; it is stated under "Open for the owner" below. The commits of those rounds were pushed later on 2026-12-05, and the hosted checks ran on them; see the last section.
 
+The stack has a bottom below those three. [Pull request 1](https://github.com/wmqfl861/MRSN861/pull/1) is `feature/route-a-foundation` into `main`, a draft opened on 2026-12-03, before any review on this page. Four pull requests wait, then, and the order is 1, 2, 3, 4. On 2026-12-05 the owner answered the condition of review 17 with a general delegation, and a question that named the merge went unanswered. Nothing is merged.
+
+A third increment, the listing of the enrollment store, stands on the second and was reviewed twice, rounds 18 and 19. The last recommends merging it. It is [pull request 5](https://github.com/wmqfl861/MRSN861/pull/5), a draft.
+
 This section tracks implementation and verification separately. The original review follows below the history line, unchanged.
 
 No privileged networking integration exists, so none was reviewed. No live NetBird instance and no real host were used, and neither nftables nor the Windows firewall was executed. See the verification notes below.
@@ -112,6 +116,53 @@ Decisions made in the increment without asking the owner, reported so that they 
 - No step repairs a live record the reader refuses.
 - The check compares device IDs and roles. It does not compare the device key, or the region reported at enrollment, and does not read NetBird. It resolves nothing, and the inventory is still edited by hand when a request becomes `ACTIVE`.
 
+### Development after the review: the listing of the enrollment store (`feature/enrollment-list`)
+The reconciliation names a record it refuses, and there was no command with which to look at it. The third increment is that command and nothing more: `mrsn enrollment list` prints the requests of an enrollment database as JSON, the oldest first, and changes nothing ([CONTROL-API](../04-interfaces/CONTROL-API.md); [ENROLLMENT-STATE-MACHINE](../08-implementation/ENROLLMENT-STATE-MACHINE.md), "Reading the store"). It was chosen from what the control contract still lists because it needs no deployment and no decision the owner has not made. `approve` and `reject` were left out: they write to the store, and who counts as the actor is a question of trust for the owner to see first.
+
+| Commit | Step |
+| --- | --- |
+| `459ed0c` | the refusal of a stored record is a type, `InvalidRecord`, with the request, the device and the reason as fields; its text is what it was |
+| `84affe0` | one usage error and one read of the store for the commands of mrsn; no change in behaviour |
+| `2c7ca38` | `mrsn enrollment list` |
+| `bfb129d` | the contracts of the listing |
+| `83927d4` | own pass before review 18: `--device` that is passed and blank is a usage error; a list of roles is never null |
+| `eb3e2ae`, `f6bda49`, `d45dda4` | review 18: the ID of a refused row is quoted; what would not print is an escape; a time JSON cannot write is printed as text; the listing is rendered an entry at a time; the tests read with a type of their own; the contracts say the record is shown as stored |
+| `c8ed0fd`, `da5a9dc`, `adc4601` | review 19: a key of a JSON error path is quoted when it is not a plain identifier; the tests read whole documents and every field of every entry; the wording of `valid`, of the escaping and of the exit codes |
+
+### Codex reviews of the listing
+Two read-only reviews, handled as the seventeen before them. Each finding was checked against the code before it was fixed, and each medium was reproduced by a test that failed first.
+
+| Round | Range | Recommendation | Findings | Fixed by |
+| --- | --- | --- | --- | --- |
+| 18 | `e076453..83927d4` | fix first | No high. 2 medium: the label, the region and the OS are what a device supplied when it asked to enroll, and a DEL, a control of the upper range or a bidirectional override in them reached the terminal as it was, in a listing the owner reads to decide about that device; a record with a time JSON reads and refuses to write, one with an offset of 24 hours, emptied the listing and reported a write failure. 5 low: memory on a large store; the actors described as the transitions reached; a lookup command in the reconciliation contract that lacked its database flag; a leak test that some serializations would pass; tests that could pass without the entry they were about. | `eb3e2ae` to `d45dda4` |
+| 19 | `83927d4..d45dda4` | merge | No high and no medium. Lows: a key of a JSON error path written as it was, which a damaged payload could carry to stderr; the promise of the escaping and of reading back written too broadly; `valid` in the shorter documents read as proof of where a record came from; an exit code that left out a listing that cannot be written; tests that could pass for nothing, among them a control character that was looked for and never written. | `c8ed0fd` to `adc4601` |
+
+### Verification of the listing (`adc4601`)
+A detached checkout on Windows amd64 with Go 1.26.11 passed `gofmt -l`, `go mod tidy -diff`, `go mod verify`, `go build`, `go vet`, `go test -race -count=1 ./...`, staticcheck, actionlint, both `mrsn-policy-check` commands on `examples/` with the inventory and the region registry, and govulncheck v1.10.0, which found no vulnerability. The same commit built without cgo for windows and for linux/amd64, and its tests passed with Go 1.26.0. Every commit that changes code was also built, vetted and tested on its own in a clean checkout. Linux: see the last section.
+
+What the tests show that is new in this increment:
+- The listing is the store in the order of the store. Every entry is compared with an entry the test works out from the record, field for field; the fields are held to the ones the listing promises, and no number is in the document. The token hash and the device key are looked for in hex and in base64.
+- A label, a region and an OS with a DEL, a C1 control, a right-to-left override, a right-to-left mark, a no-break space, a zero-width joiner, a soft hyphen, an ESC and a line break are listed without one of them as it is, and read back as stored.
+- A record whose approval time is written with an offset of 24 hours is listed, with the time as text, and the six other requests with it.
+- A store the listing cannot read is refused in the words the reconciliation refuses it, and the file is left as it was found.
+
+Decisions made in the increment without asking the owner, reported so that they can be changed:
+- A listing is a view of the store. A record the reader refuses is printed with the reason and the command exits with 0; whether the store reconciles is for the reconciliation to say.
+- The device public key is not printed. The fingerprint is.
+- Every character inside a string that would not print, in the sense of `strconv.IsPrint`, is an escape. Text that prints is printed as it is, mixed-direction text and characters that look alike included.
+- A time JSON cannot write is printed as text, and the listing goes on.
+- The listing is rendered whole before any of it is written.
+- Nothing bounds the length of the label, the region or the OS of a request. That is left to the design of the enrollment service, which does not exist yet.
+- `mrsn enrollment approve/reject` are not built.
+
+### Where the development stands
+Three increments are reviewed and wait to be merged. What is left of MRSN, and what each piece waits for:
+
+- **Phase 0 and its G0.** The owner's hosts, a pinned NetBird CE lab and the tests that need them: the region-pair paths, relay over TCP 443, a console recovery drill on a canary, the licensing review. No component has run against a real substrate.
+- **The enrollment gate as something that runs.** The domain package and the store are reviewed. No program issues a request or redeems a token, and there is no `approve` or `reject`. It waits on where the service runs, how a device that is not on the overlay yet reaches it, and who the actor is when the owner approves.
+- **Health checks and measurements.** The egress selector takes measurements as input, and nothing measures. It waits on the overlay address of each gateway, which the inventory does not hold.
+- **The fail-closed proxy, the audit collector, `policy plan/apply` and the executor of the firewall planner.** None is started. They are M2, M3 and M4, and the executor needs a host with a recovery path that was tested.
+
 ### Hosted CI after the push (2026-12-05)
 GitHub Actions ran the `Go checks` workflow on every branch at the commit it was pushed at. Each run has three jobs, and all of them succeeded: `Test (ubuntu-latest)`, `Test (windows-latest)` and `staticcheck and govulncheck`.
 
@@ -124,8 +175,10 @@ GitHub Actions ran the `Go checks` workflow on every branch at the commit it was
 | `feature/enrollment-reconcile`, `f29bd88` | pull request 4 | [47497049456](https://github.com/wmqfl861/MRSN861/actions/runs/47497049456) |
 | `feature/enrollment-reconcile`, `6aa2c3a` | push | [47516316878](https://github.com/wmqfl861/MRSN861/actions/runs/47516316878) |
 | `feature/enrollment-reconcile`, `6aa2c3a` | pull request 4 | [47516319330](https://github.com/wmqfl861/MRSN861/actions/runs/47516319330) |
+| `feature/enrollment-list`, `adc4601` | push | [47532787612](https://github.com/wmqfl861/MRSN861/actions/runs/47532787612) |
+| `feature/enrollment-list`, `adc4601` | pull request 5 | [47532846879](https://github.com/wmqfl861/MRSN861/actions/runs/47532846879) |
 
-The two runs at `6aa2c3a` carry the twenty-two commits of rounds 13 to 17 and their fixes. They are the first on Linux of the tests that the second increment added, and they passed under the race detector on Ubuntu as on Windows: what opening a database to read leaves beside it, a copy of the file alone against a copy taken with `VACUUM INTO`, a read that takes no write lock on a connection set to hold it, and the reads against a store that changes under them.
+The two runs at `6aa2c3a` carry the twenty-two commits of rounds 13 to 17 and their fixes. They are the first on Linux of the tests that the second increment added, and they passed under the race detector on Ubuntu as on Windows: what opening a database to read leaves beside it, a copy of the file alone against a copy taken with `VACUUM INTO`, a read that takes no write lock on a connection set to hold it, and the reads against a store that changes under them. The two runs at `adc4601` carry the third increment on top, and passed the same way.
 
 Pull request 3 has no run of its own. The workflow's `pull_request` trigger matches the target branch against `main` and `feature/**`, and that request targets `fix/code-review-2026-12-04`. Its checks are the ones of the push run on the same commit.
 
