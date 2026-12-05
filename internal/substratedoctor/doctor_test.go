@@ -1,4 +1,4 @@
-package main
+package substratedoctor
 
 import (
 	"bytes"
@@ -114,7 +114,7 @@ func runDoctor(t *testing.T, srv *httptest.Server, args []string, env map[string
 	if srv != nil {
 		client = srv.Client()
 	}
-	code := run(args, command{getenv: func(key string) string { return env[key] }, client: client, stdout: &stdout, stderr: &stderr})
+	code := Run(args, Command{Getenv: func(key string) string { return env[key] }, Client: client, Stdout: &stdout, Stderr: &stderr})
 	out := outcome{code: code, stdout: stdout.String(), stderr: stderr.String()}
 	if strings.Contains(out.stdout, token) || strings.Contains(out.stderr, token) {
 		t.Errorf("output leaks the API token: stdout=%q stderr=%q", out.stdout, out.stderr)

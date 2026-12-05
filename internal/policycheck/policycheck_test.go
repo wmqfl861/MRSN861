@@ -1,4 +1,4 @@
-package main
+package policycheck
 
 import (
 	"bytes"
@@ -24,7 +24,7 @@ const (
 func cli(t *testing.T, args ...string) (int, string, string) {
 	t.Helper()
 	var stdout, stderr bytes.Buffer
-	code := run(args, &stdout, &stderr)
+	code := Run(args, &stdout, &stderr)
 	return code, stdout.String(), stderr.String()
 }
 
