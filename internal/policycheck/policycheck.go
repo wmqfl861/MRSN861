@@ -15,7 +15,6 @@ import (
 
 	"github.com/wmqfl861/MRSN861/internal/inventory"
 	"github.com/wmqfl861/MRSN861/internal/policy"
-	"github.com/wmqfl861/MRSN861/internal/regions"
 	"github.com/wmqfl861/MRSN861/internal/strictjson"
 )
 
@@ -94,27 +93,7 @@ func loadInventory(inventoryPath, regionsPath string) (*inventory.Inventory, err
 	if regionsPath == "" {
 		return nil, errors.New("--inventory requires --regions: without the region registry, region scopes would go unchecked")
 	}
-	data, err := os.ReadFile(inventoryPath)
-	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", inventoryPath, err)
-	}
-	f, err := inventory.Parse(data)
-	if err != nil {
-		return nil, fmt.Errorf("parse %s: %w", inventoryPath, err)
-	}
-	b, err := os.ReadFile(regionsPath)
-	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", regionsPath, err)
-	}
-	registry, err := regions.Load(b)
-	if err != nil {
-		return nil, fmt.Errorf("parse %s: %w", regionsPath, err)
-	}
-	inv, err := inventory.New(f, registry)
-	if err != nil {
-		return nil, fmt.Errorf("invalid inventory %s: %w", inventoryPath, err)
-	}
-	return inv, nil
+	return inventory.LoadFiles(inventoryPath, regionsPath)
 }
 
 // usageFor is the usage of the command under the name it was called as.
