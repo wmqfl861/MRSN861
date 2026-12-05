@@ -639,6 +639,21 @@ func normalizeRoles(roles []string) ([]string, error) {
 	return out, nil
 }
 
+// InvalidRecord is the refusal of a stored request that is not one the lifecycle could have
+// written. It says which request it is about and what is wrong with it, apart from the text, so
+// that a reader can show the reason next to the request. It is an ErrInvalidInput.
+type InvalidRecord struct {
+	Request string
+	Device  string
+	Reason  string
+}
+
+func (e *InvalidRecord) Error() string {
+	return fmt.Sprintf("%s: request %s of device %s: %s", ErrInvalidInput, strconv.Quote(e.Request), strconv.Quote(e.Device), e.Reason)
+}
+
+func (e *InvalidRecord) Unwrap() error { return ErrInvalidInput }
+
 // ValidRecord reports whether r is a record the lifecycle could have written. It is for a
 // reader that uses stored requests as evidence, and must not be answered by a record nobody
 // wrote through the service. It reads nothing and changes nothing.
@@ -669,7 +684,7 @@ func normalizeRoles(roles []string) ([]string, error) {
 // earlier than the approval. That is a record the lifecycle wrote.
 func ValidRecord(r Request) error {
 	invalid := func(what string) error {
-		return fmt.Errorf("%w: request %s of device %s: %s", ErrInvalidInput, strconv.Quote(r.ID), strconv.Quote(r.DeviceID), what)
+		return &InvalidRecord{Request: r.ID, Device: r.DeviceID, Reason: what}
 	}
 	switch r.Status {
 	case StatusRejected, StatusExpired, StatusRevoked, StatusLegacyReconciliation:
