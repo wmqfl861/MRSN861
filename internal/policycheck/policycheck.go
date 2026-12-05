@@ -19,10 +19,6 @@ import (
 	"github.com/wmqfl861/MRSN861/internal/strictjson"
 )
 
-const usage = `usage: mrsn-policy-check validate [--inventory inventory.json --regions regions.json] <policy.json>
-       mrsn-policy-check eval [--inventory inventory.json --regions regions.json] <policy.json> <context.json> <destination.json>
-Flags come before the files. --inventory requires --regions: region codes come from the region registry.`
-
 // noInventoryNotice is the one line the non-strict mode adds to stderr, so that a permissive
 // compile never passes for a checked one.
 const noInventoryNotice = "no inventory was supplied: unknown scope IDs are not checked; pass --inventory inventory.json --regions regions.json to check them"
@@ -121,15 +117,23 @@ func loadInventory(inventoryPath, regionsPath string) (*inventory.Inventory, err
 	return inv, nil
 }
 
-// Run is the command: args are the arguments without the program name.
-func Run(args []string, stdout, stderr io.Writer) int {
+// usageFor is the usage of the command under the name it was called as.
+func usageFor(name string) string {
+	return `usage: ` + name + ` validate [--inventory inventory.json --regions regions.json] <policy.json>
+       ` + name + ` evaluate [--inventory inventory.json --regions regions.json] <policy.json> <context.json> <destination.json>
+eval is the short spelling of evaluate. Flags come before the files. --inventory requires --regions: region codes come from the region registry.`
+}
+
+// Run is the command. name is what it was called as, for the usage; args are the arguments
+// without it.
+func Run(name string, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, usage)
+		fmt.Fprintln(stderr, usageFor(name))
 		return 2
 	}
 	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	fs.Usage = func() { fmt.Fprintln(stderr, usage) }
+	fs.Usage = func() { fmt.Fprintln(stderr, usageFor(name)) }
 	inventoryPath := fs.String("inventory", "", "fleet inventory file: every device with its region, groups and roles")
 	regionsPath := fs.String("regions", "", "region registry file; required together with -inventory")
 	if err := fs.Parse(args[1:]); err != nil {
@@ -157,16 +161,16 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	switch cmd {
 	case "validate":
 		want = 1
-	case "eval":
+	case "eval", "evaluate":
 		want = 3
 	default:
 		return fail(stderr, "unknown command %q", cmd)
 	}
 	if len(files) != want {
-		if cmd == "eval" && len(files) < want {
-			return fail(stderr, "eval requires context.json and destination.json")
+		if want == 3 && len(files) < want {
+			return fail(stderr, "%s requires context.json and destination.json", cmd)
 		}
-		fmt.Fprintln(stderr, usage)
+		fmt.Fprintln(stderr, usageFor(name))
 		return 2
 	}
 	var p policy.Policy
@@ -186,7 +190,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	switch cmd {
 	case "validate":
 		fmt.Fprintln(stdout, "policy valid")
-	case "eval":
+	case "eval", "evaluate":
 		c, err := readContext(files[1])
 		if err != nil {
 			return fail(stderr, "%v", err)

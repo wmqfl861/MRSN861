@@ -23,9 +23,41 @@ const (
 
 func cli(t *testing.T, args ...string) (int, string, string) {
 	t.Helper()
+	return cliAs(t, "mrsn-policy-check", args...)
+}
+
+// cliAs runs the command under the given name: it is reached as mrsn-policy-check and as
+// `mrsn policy`.
+func cliAs(t *testing.T, name string, args ...string) (int, string, string) {
+	t.Helper()
 	var stdout, stderr bytes.Buffer
-	code := Run(args, &stdout, &stderr)
+	code := Run(name, args, &stdout, &stderr)
 	return code, stdout.String(), stderr.String()
+}
+
+// The command is reached under two names. Its usage names the one it was called as, and
+// evaluate is the spelling the usage shows; eval is accepted as its short form.
+func TestTheCommandNamesItselfAfterItsCaller(t *testing.T) {
+	for _, name := range []string{"mrsn-policy-check", "mrsn policy"} {
+		code, stdout, stderr := cliAs(t, name)
+		if code != 2 || stdout != "" {
+			t.Errorf("%s: without arguments: want exit 2 and nothing on stdout, got exit %d, stdout %q", name, code, stdout)
+		}
+		for _, want := range []string{"usage: " + name + " validate ", name + " evaluate ", "eval is the short spelling of evaluate"} {
+			if !strings.Contains(stderr, want) {
+				t.Errorf("%s: usage must contain %q, got %q", name, want, stderr)
+			}
+		}
+	}
+	files := []string{filepath.Join(examples, "policy.json"), filepath.Join(examples, "context.json"), filepath.Join(examples, "destination.json")}
+	_, short, _ := cli(t, append(append([]string{"eval"}, inventoryFlags...), files...)...)
+	_, long, _ := cli(t, append(append([]string{"evaluate"}, inventoryFlags...), files...)...)
+	if short == "" || short != long {
+		t.Errorf("evaluate must be the same command as eval:\n%q\n%q", short, long)
+	}
+	if _, stdout, stderr := cli(t, "evaluate", filepath.Join(examples, "policy.json")); stderr == "" || !strings.Contains(stderr, "evaluate requires context.json and destination.json") {
+		t.Errorf("evaluate without its files: want the usage error under its own name, got %q, stderr %q", stdout, stderr)
+	}
 }
 
 func writeFile(t *testing.T, name, content string) string {

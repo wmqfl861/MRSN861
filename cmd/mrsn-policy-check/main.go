@@ -10,5 +10,5 @@ import (
 )
 
 func main() {
-	os.Exit(policycheck.Run(os.Args[1:], os.Stdout, os.Stderr))
+	os.Exit(policycheck.Run("mrsn-policy-check", os.Args[1:], os.Stdout, os.Stderr))
 }

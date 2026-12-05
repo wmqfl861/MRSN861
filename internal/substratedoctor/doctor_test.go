@@ -122,6 +122,41 @@ func runDoctor(t *testing.T, srv *httptest.Server, args []string, env map[string
 	return out
 }
 
+// runDoctorAs is runDoctor for a command that was called under the given name.
+func runDoctorAs(t *testing.T, name string, srv *httptest.Server, args []string, env map[string]string) outcome {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	client := (*http.Client)(nil)
+	if srv != nil {
+		client = srv.Client()
+	}
+	code := Run(args, Command{Name: name, Getenv: func(key string) string { return env[key] }, Client: client, Stdout: &stdout, Stderr: &stderr})
+	out := outcome{code: code, stdout: stdout.String(), stderr: stderr.String()}
+	if strings.Contains(out.stdout, token) || strings.Contains(out.stderr, token) {
+		t.Errorf("output leaks the API token: stdout=%q stderr=%q", out.stdout, out.stderr)
+	}
+	return out
+}
+
+// The command is reached under two names: as mrsn-substrate-doctor, and as `mrsn substrate
+// doctor`. Its messages and its usage name the one it was called as.
+func TestTheDoctorNamesItselfAfterItsCaller(t *testing.T) {
+	srv := startNetBird(t, hardenedReplies())
+	for name, want := range map[string]string{"": "mrsn-substrate-doctor", "mrsn substrate doctor": "mrsn substrate doctor"} {
+		out := runDoctorAs(t, name, srv, []string{"-url", srv.URL}, nil)
+		// A missing token prints its message and no usage, as it always has.
+		if out.code != exitUsage || out.stdout != "" || out.stderr != want+": "+TokenEnv+" is not set\n" {
+			t.Errorf("%q, missing token: want the message under %q, got exit %d, stdout %q, stderr %q", name, want, out.code, out.stdout, out.stderr)
+		}
+		if out = runDoctorAs(t, name, srv, []string{"-url", srv.URL, "extra"}, withToken()); out.code != exitUsage || !strings.Contains(out.stderr, "Usage:\n  "+want+" -url <") {
+			t.Errorf("%q, unexpected argument: want the usage under %q, got exit %d, stderr %q", name, want, out.code, out.stderr)
+		}
+		if out = runDoctorAs(t, name, srv, []string{"--bogus"}, withToken()); out.code != exitUsage || !strings.Contains(out.stderr, want+": invalid arguments\n") {
+			t.Errorf("%q, invalid arguments: want the message under %q, got exit %d, stderr %q", name, want, out.code, out.stderr)
+		}
+	}
+}
+
 func withToken() map[string]string { return map[string]string{TokenEnv: token} }
 
 type reportJSON struct {
