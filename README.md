@@ -58,12 +58,13 @@ go run ./cmd/mrsn policy evaluate --inventory examples/inventory.json --regions 
 ```
 `--inventory` and `--regions` make both policy commands strict: every scope ID in the policy and in the evaluation context must be known, the context must agree with the region and the groups of its device, and every egress rule needs a device of its scope that is granted its gateway. Without them the checks that need the inventory are skipped (the schema, the matchers and the conflicts inside one scope are still checked), the commands say so on stderr, and a rule that matches by destination set cannot be resolved at all. In that mode a rule scoped to an ID that exists nowhere still compiles, and it matches a context that claims the same ID.
 
-To check that the inventory and the enrollment records agree. The enrollment database is read and not changed: the command neither creates it nor upgrades it. It exits with 1 when the two disagree and with 2 when an input cannot be read. Build the command where that difference matters, as in a script: `go run` exits with 1 whenever the command exits with anything but 0, so it does not tell a disagreement from an input that could not be read.
+To check that the inventory and the enrollment records agree. The enrollment database is read and not changed: the command neither creates it nor upgrades it. It exits with 1 when the two disagree and with 2 when an input cannot be used. Build the command where that difference matters, as in a script: `go run` exits with 1 whenever the command exits with anything but 0, so it does not tell a disagreement from an input that could not be read.
 ```bash
 go build -o mrsn ./cmd/mrsn
 ./mrsn inventory reconcile --inventory examples/inventory.json --regions configs/regions.json --enrollment-db enrollment.db
-echo $?   # 0 the two agree, 1 they disagree, 2 a usage error or an input that could not be read
+echo $?   # 0 the two agree, 1 they disagree, 2 a usage error or an input the command cannot use
 ```
+The last line is for looking at the status of the command in an interactive shell. A script whose own exit status should be the command's does not print it: it captures it (`status=$?`) and exits with it.
 
 To check a NetBird instance without changing anything on it (the token must belong to an admin or an owner):
 ```bash

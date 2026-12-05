@@ -106,9 +106,10 @@ eval is the short spelling of evaluate. Flags come before the files. --inventory
 // Run is the command. name is what it was called as, for the usage; args are the arguments
 // without it.
 //
-// The verb is read before any flag is. So help, wherever it is asked for, is the usage on
-// stdout and exit 0, and a verb the command does not have is refused with the help flag as
-// without it.
+// The verb is read before any flag is, so an unknown one is refused with a help flag as without
+// it. Help is `help` before the verb, and `-h` or `--help` before the verb or among the flags
+// after it: it is the usage on stdout and exit 0. After the first file a `--help` is a file
+// name, and a file may be called help.
 func Run(name string, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		fmt.Fprintln(stderr, usageFor(name))

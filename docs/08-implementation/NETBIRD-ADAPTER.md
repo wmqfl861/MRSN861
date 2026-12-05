@@ -29,7 +29,7 @@ The pinned handlers acknowledge DELETE of a peer, policy or setup key with `200 
 
 ## Doctor
 
-`go run ./cmd/mrsn-substrate-doctor -url https://<management host>` reads `NETBIRD_API_TOKEN` from the environment only. Use an admin or owner token for the intended account. The report is one JSON document on stdout, with only the origin as `base_url`. Exit code 0 means all checks passed; 1 means at least one failed or could not be verified; 2 means a usage or configuration error. `-h` prints the usage on stdout, exits with 0, and reads no token.
+`mrsn substrate doctor -url https://<management host>` (built with `go build -o mrsn ./cmd/mrsn`; `mrsn-substrate-doctor` is the same command under its old name) reads `NETBIRD_API_TOKEN` from the environment only. Use an admin or owner token for the intended account. The report is one JSON document on stdout, with only the origin as `base_url`. Exit code 0 means all checks passed; 1 means at least one failed or could not be verified; 2 means a usage or configuration error. `-h` prints the usage on stdout, exits with 0, and reads no token. These are the exit codes of the built command: `go run` exits with 1 whenever the command exits with anything but 0, so a script that has to tell a failed check from a usage error builds the command first.
 
 | Check | `pass` | `fail` | `unknown` |
 | --- | --- | --- | --- |

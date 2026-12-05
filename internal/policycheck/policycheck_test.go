@@ -556,6 +556,8 @@ func TestUsageErrors(t *testing.T) {
 		"inventory without regions":       {[]string{"validate", "--inventory", filepath.Join(examples, "inventory.json"), policyPath}, "--inventory requires --regions"},
 		"regions without inventory":       {[]string{"validate", "--regions", regionsFile, policyPath}, "--regions is only used together with --inventory"},
 		"unknown flag":                    {[]string{"validate", "--bogus", policyPath}, "flag provided but not defined"},
+		"help after a file is a file":     {[]string{"validate", policyPath, "--help"}, "usage: mrsn-policy-check"},
+		"a file called help":              {[]string{"validate", "help"}, "read help"},
 		"missing policy file":             {[]string{"validate", filepath.Join(t.TempDir(), "missing.json")}, "read "},
 	}
 	for name, tc := range cases {
@@ -567,9 +569,10 @@ func TestUsageErrors(t *testing.T) {
 }
 
 // Asking for help is not a usage error. Under either name, help is the usage on stdout and exit
-// 0: before the verb, and after a verb the command has, wherever it stands among the flags. A
-// verb the command does not have is refused with the help flag as without it, because the verb
-// is read before any flag is: help cannot tell a misspelt verb from a right one.
+// 0: `help` before the verb, and `-h` or `--help` before the verb or among the flags after it.
+// A verb the command does not have is refused with the help flag as without it, because the verb
+// is read before any flag is: help cannot tell a misspelt verb from a right one. After the first
+// file, a `--help` is a file name, and a file may be called help.
 func TestHelpIsOnStdoutAndIsNotAUsageError(t *testing.T) {
 	asks := map[string][]string{
 		"the short flag": {"-h"},
