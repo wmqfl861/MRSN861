@@ -30,8 +30,9 @@ mrsn substrate doctor checks, without changing anything on it, that a NetBird in
 
 Exit codes: mrsn policy exits with 2 on a usage error or an invalid input. mrsn inventory
 reconcile exits with 0 when the two agree, 1 when they do not, and 2 on a usage error or an
-input that could not be read. mrsn substrate doctor exits with 0 when every check passed, 1
-when a check failed or could not be verified, and 2 on a usage error.
+input it cannot use: one it cannot read, or an enrollment record the service could not have
+written. mrsn substrate doctor exits with 0 when every check passed, 1 when a check failed or
+could not be verified, and 2 on a usage error.
 `
 
 const (

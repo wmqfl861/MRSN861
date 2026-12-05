@@ -21,8 +21,9 @@ const reconcileUsage = "usage: mrsn inventory reconcile --inventory inventory.js
 // inventory, the region registry and the enrollment database, prints the report as JSON, and
 // changes nothing: the database is opened to read, and is neither created nor upgraded.
 //
-// Exit codes: 0 the two agree, 1 they disagree, 2 a usage error or an input that could not be
-// read. A store that cannot be read completely is never a report: it is an error.
+// Exit codes: 0 the two agree, 1 they disagree, 2 a usage error or an input the command cannot
+// use. A store that cannot be read completely, and a record the enrollment lifecycle could not
+// have written, are errors and never a report.
 func reconcileInventory(args []string, cmd command) int {
 	flags := flag.NewFlagSet(reconcileCommand, flag.ContinueOnError)
 	flags.SetOutput(cmd.stderr)
