@@ -36,6 +36,17 @@ func enrollmentList(args []string, cmd command) int {
 	if strings.TrimSpace(*dbPath) == "" {
 		return commandUsageError(cmd.stderr, enrollmentCommand, enrollmentListUsage, "--enrollment-db is required")
 	}
+	// A device that was passed and is blank would list nothing, and answer with an empty list
+	// and exit 0: a script with an empty variable must be told, not answered.
+	given := false
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "device" {
+			given = true
+		}
+	})
+	if given && strings.TrimSpace(*device) == "" {
+		return commandUsageError(cmd.stderr, enrollmentCommand, enrollmentListUsage, "--device needs a device ID")
+	}
 	if flags.NArg() != 0 {
 		return commandUsageError(cmd.stderr, enrollmentCommand, enrollmentListUsage, "takes no arguments")
 	}
@@ -91,9 +102,15 @@ type listedRequest struct {
 // listed is a request as the listing prints it. Evidence says whether the request is a record
 // the enrollment lifecycle could have written, and if it is not, what is wrong with it.
 func listed(r enrollment.Request) listedRequest {
+	// A list of roles is printed as a list, also where a damaged record has none: whoever reads
+	// the JSON reads one shape.
+	roles := r.RequestedRoles
+	if roles == nil {
+		roles = []string{}
+	}
 	out := listedRequest{
 		ID: r.ID, Device: r.DeviceID, Status: r.Status, Label: r.Label, Region: r.Region, OS: r.OS,
-		Fingerprint: r.DeviceKeyFingerprint, RequestedRoles: r.RequestedRoles, ApprovedRoles: r.ApprovedRoles,
+		Fingerprint: r.DeviceKeyFingerprint, RequestedRoles: roles, ApprovedRoles: r.ApprovedRoles,
 		CreatedAt: r.CreatedAt, ExpiresAt: r.ExpiresAt,
 		ApprovedAt: r.ApprovedAt, ApprovedBy: r.ApprovedBy, ConsumedAt: r.ConsumedAt, ActivatedAt: r.ActivatedAt,
 		RejectedAt: r.RejectedAt, RejectedBy: r.RejectedBy, RevokedAt: r.RevokedAt, RevokedBy: r.RevokedBy,

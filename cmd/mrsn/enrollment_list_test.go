@@ -169,6 +169,33 @@ func TestEnrollmentListOfOneDevice(t *testing.T) {
 	}
 }
 
+// A list of roles is a list in the listing, also where the record has none: whoever reads the
+// JSON reads one shape, for a record the lifecycle wrote and for one it did not.
+func TestEnrollmentListPrintsAnEmptyListOfRolesAsAList(t *testing.T) {
+	store := aStore(t)
+	its := store.Active(t, "my-server-01")
+	damage := its
+	damage.RequestedRoles = nil
+	if err := store.Store().CompareAndSwap(damage.ID, damage.Status, damage); err != nil {
+		t.Fatal(err)
+	}
+	store.Close(t)
+
+	code, stdout, stderr := cli(t, "enrollment", "list", "--enrollment-db", store.Path())
+	if code != 0 || stderr != "" {
+		t.Fatalf("want exit 0 and nothing on stderr, got exit %d, stderr %q", code, stderr)
+	}
+	if strings.Contains(stdout, "null") {
+		t.Errorf("the listing is a list or an empty list wherever it is a list, never null: %q", stdout)
+	}
+	_, listed, _ := listEnrollment(t, "--enrollment-db", store.Path())
+	for _, got := range listed {
+		if got.ID == its.ID && (got.RequestedRoles == nil || got.Evidence != "requested roles are not the ones the issue records") {
+			t.Errorf("the damaged request: want an empty list of requested roles and the reason it is refused, got %+v", got)
+		}
+	}
+}
+
 // The command reads a store the service wrote, and nothing else. What it cannot read is an
 // error and never a list: it says which database and why, prints nothing on stdout, and leaves
 // the file as it found it.
@@ -231,6 +258,7 @@ func TestEnrollmentListUsageErrors(t *testing.T) {
 		"no flags":                          {[]string{"enrollment", "list"}, enrollmentListUsageText},
 		"without the enrollment database":   {[]string{"enrollment", "list", "--device", "d"}, "mrsn enrollment list: --enrollment-db is required\n"},
 		"an empty database path":            {[]string{"enrollment", "list", "--enrollment-db", " "}, "mrsn enrollment list: --enrollment-db is required\n"},
+		"a blank device":                    {[]string{"enrollment", "list", "--enrollment-db", store.Path(), "--device", " "}, "mrsn enrollment list: --device needs a device ID\n"},
 		"an unexpected argument":            {[]string{"enrollment", "list", "--enrollment-db", store.Path(), "extra"}, "mrsn enrollment list: takes no arguments\n" + enrollmentListUsageText},
 		"an unknown flag":                   {[]string{"enrollment", "list", "--bogus"}, "flag provided but not defined"},
 	}
