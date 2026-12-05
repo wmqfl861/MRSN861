@@ -182,10 +182,12 @@ func ReadCurrent(db *sql.DB) ([]Request, error) {
 }
 
 // inOneRead runs read inside one read transaction of the database, so that everything it reads
-// is one state of the store. The transaction writes nothing.
+// is one state of the store. The transaction writes nothing, and takes no lock to write with:
+// it is begun as a read-only one, so that a connection set to begin its transactions with the
+// write lock held (_txlock) does not hold it for the whole read.
 func inOneRead(db *sql.DB, read func(ctx context.Context, q queryer) error) error {
 	ctx := context.Background()
-	tx, err := db.Begin()
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return fmt.Errorf("begin reading the enrollment records: %w", err)
 	}

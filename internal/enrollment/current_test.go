@@ -233,10 +233,10 @@ func TestReadCurrentReadsARowAsItIsStored(t *testing.T) {
 	if after, afterAt := fileDigest(t, path), fileModTime(t, path); after != before || !afterAt.Equal(beforeAt) {
 		t.Error("the file changed")
 	}
-	// The other side of the rule: a database the service wrote and left current is one that
+	// The other side of the rule: a database at the current schema, with rows in it, is one that
 	// Init has nothing to write to, and one this reader takes.
 	if err := initThroughReadOnly(t, path); err != nil {
-		t.Errorf("a store the service wrote is one Init leaves alone: %v", err)
+		t.Errorf("a database at the current schema is one Init leaves alone: %v", err)
 	}
 
 	if _, err := ReadCurrent(nil); !errors.Is(err, ErrInvalidInput) {
@@ -365,7 +365,99 @@ func TestReadCurrentReadsAStoreThatInitUpgraded(t *testing.T) {
 	}
 }
 
-// requestLister serves the requests given, so that assertListed can read each one back.
+// The same guarantee through the entry the command calls, and not only through the mechanism
+// under it: whatever the service commits meanwhile, one ReadCurrent returns one state of the
+// store. The service alternates between two states, r1 active with r2 revoked and the other way
+// round, through a moment in which both are revoked, while the read runs against it on another
+// connection. The two requests are never active together, so no read may return them so.
+func TestReadCurrentUnderAStoreThatChanges(t *testing.T) {
+	path := sqlitePath(t)
+	service, err := OpenSQLite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	writer, err := NewSQLiteStore(service)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Init(); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range []Request{testRequest("r1", StatusActive), testRequest("r2", StatusRevoked)} {
+		if err := writer.Create(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reader, err := OpenSQLiteReadOnly(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+
+	stop := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		flip := func(id string, from, to Status) error {
+			r, err := writer.Get(id)
+			if err != nil {
+				return err
+			}
+			r.Status = to
+			return writer.CompareAndSwap(id, from, r)
+		}
+		for {
+			select {
+			case <-stop:
+				done <- nil
+				return
+			default:
+			}
+			for _, step := range []struct {
+				id       string
+				from, to Status
+			}{{"r1", StatusActive, StatusRevoked}, {"r2", StatusRevoked, StatusActive}, {"r2", StatusActive, StatusRevoked}, {"r1", StatusRevoked, StatusActive}} {
+				if err := flip(step.id, step.from, step.to); err != nil {
+					done <- err
+					return
+				}
+			}
+		}
+	}()
+	const reads = 200
+	var together, bothEnded int
+	for i := 0; i < reads; i++ {
+		requests, err := ReadCurrent(reader)
+		if err != nil {
+			close(stop)
+			t.Fatalf("read %d: %v", i, err)
+		}
+		status := map[string]Status{}
+		for _, r := range requests {
+			status[r.ID] = r.Status
+		}
+		switch {
+		case len(requests) != 2:
+			close(stop)
+			t.Fatalf("read %d: want both requests, got %+v", i, requests)
+		case status["r1"] == StatusActive && status["r2"] == StatusActive:
+			together++
+		case status["r1"] == StatusRevoked && status["r2"] == StatusRevoked:
+			bothEnded++
+		}
+	}
+	close(stop)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if together != 0 {
+		t.Errorf("%d of %d reads returned two requests as ACTIVE together that never were: a read is not one state of the store", together, reads)
+	}
+	// That the reads met the service in between its states: some saw the moment in which both
+	// are revoked. A run that saw none was not looking while anything changed.
+	t.Logf("%d of %d reads saw the moment in which both requests are revoked", bothEnded, reads)
+}
+
 type requestLister []Request
 
 func (l requestLister) List() ([]Request, error) { return []Request(l), nil }
@@ -382,6 +474,63 @@ func (requestLister) CompareAndSwap(string, Status, Request) error {
 	return errors.New("not written")
 }
 func (requestLister) BindSetupKey(string, Status, string) error { return errors.New("not written") }
+
+// The read transaction of a listing read is begun as a read-only one, whatever the connection is
+// set to. A connection configured to begin its transactions with the write lock held (_txlock)
+// would otherwise hold that lock for the whole read, and the service, writing through such a
+// connection, would wait on a read of its own store.
+func TestAReadTakesNoWriteLockHoweverTheConnectionBeginsTransactions(t *testing.T) {
+	path := sqlitePath(t)
+	// The connection the read is taken through: set to begin with the write lock held.
+	immediate, err := sql.Open("sqlite", sqliteURI(path, "_txlock=immediate&"+sqliteOpenOptions))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer immediate.Close()
+	store, err := NewSQLiteStore(immediate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Init(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Create(testRequest("r1", StatusPending)); err != nil {
+		t.Fatal(err)
+	}
+	// The service's connection, with a short wait for the lock, so that a refused write is
+	// refused at once.
+	service, err := sql.Open("sqlite", sqliteURI(path, "_busy_timeout=100"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	writer, err := NewSQLiteStore(service)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// That the setting takes: a transaction begun the plain way holds the write lock.
+	tx, err := immediate.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = writer.Create(testRequest("r2", StatusPending))
+	_ = tx.Rollback()
+	if err == nil {
+		t.Fatal("a plain Begin on this connection holds no write lock: the test would show nothing")
+	}
+
+	// The read: a write goes through while it is open.
+	err = inOneRead(immediate, func(ctx context.Context, q queryer) error {
+		return writer.Create(testRequest("r3", StatusPending))
+	})
+	if err != nil {
+		t.Errorf("a write must go through while the read is open: %v", err)
+	}
+	if got, err := store.List(); err != nil || len(got) != 2 {
+		t.Errorf("the store must hold r1 and r3, and not r2, whose write the lock refused: %+v, %v", got, err)
+	}
+}
 
 // Everything a command reads is one state of the store. The rows come from one statement, and
 // the schema checks and that statement share one read transaction. This shows the mechanism the

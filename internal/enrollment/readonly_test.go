@@ -138,8 +138,8 @@ func TestOpenSQLiteReadOnlyChangesNothingInTheFile(t *testing.T) {
 	}
 }
 
-// Through the read-only connection a store reads what the service wrote, and nothing it does
-// can change the store: a swap, a bind and a create all fail.
+// Through the read-only connection a store reads the rows put into its table, and nothing it
+// does can change the store: a swap, a bind and a create all fail.
 //
 // SQLite lets a transaction that writes nothing begin on a read-only connection. So Init through
 // that connection does nothing and succeeds on a database that is already at the current
@@ -175,7 +175,7 @@ func TestAStoreOnTheReadOnlyConnectionReadsAndCannotWrite(t *testing.T) {
 	}
 	got, err := reader.List()
 	if err != nil || len(got) != 1 || got[0].ID != "r1" {
-		t.Fatalf("the reader must read the request the service wrote: %+v, %v", got, err)
+		t.Fatalf("the reader must read the request put into the table: %+v, %v", got, err)
 	}
 	if current, err := ReadCurrent(db); err != nil || len(current) != 1 || current[0].ID != "r1" {
 		t.Errorf("ReadCurrent must read it too: %+v, %v", current, err)
