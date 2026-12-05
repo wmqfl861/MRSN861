@@ -95,14 +95,14 @@ func TestReadCurrentRefusesAMarkerOverAnIncompleteTable(t *testing.T) {
 	}
 }
 
-// A database that is not as Init leaves the current one is not read: its version, its marker
-// table, its request table, its audit table and its index are checked as Init checks them. The
-// refusals are Init's own. On every one of these databases Init fails as well, taken read-only,
-// where it succeeds exactly on a database that it has nothing to write to. Each refusal leaves
-// the file as it found it.
-func TestReadCurrentRefusesADatabaseThatIsNotAsInitLeavesIt(t *testing.T) {
+// notCurrentDatabases is a database for each way a database is not one Init leaves alone, and
+// what a reader says of it.
+func notCurrentDatabases() map[string]struct {
+	ddl  []string
+	want string
+} {
 	const marker3 = `INSERT INTO mrsn_enrollment_schema_version VALUES (3)`
-	cases := map[string]struct {
+	return map[string]struct {
 		ddl  []string
 		want string
 	}{
@@ -152,7 +152,15 @@ func TestReadCurrentRefusesADatabaseThatIsNotAsInitLeavesIt(t *testing.T) {
 			[]string{currentTableDDL, currentMarkerDDL, marker3, currentAuditDDL, enrollmentIndexSQL, `CREATE TRIGGER marker_trigger BEFORE UPDATE ON mrsn_enrollment_schema_version BEGIN SELECT 1; END`},
 			"unexpected trigger on mrsn_enrollment_schema_version"},
 	}
-	for name, tc := range cases {
+}
+
+// A database that is not one Init leaves alone is not read: its version, its marker table, its
+// request table, its audit table and its index are checked as Init checks them. The refusals
+// are Init's own. On every one of these databases Init fails as well, taken read-only, where it
+// succeeds exactly on a database that it has nothing to write to. Each refusal leaves the file
+// as it found it.
+func TestReadCurrentRefusesADatabaseThatIsNotAsInitLeavesIt(t *testing.T) {
+	for name, tc := range notCurrentDatabases() {
 		t.Run(name, func(t *testing.T) {
 			path := aDatabaseWith(t, tc.ddl...)
 			before, beforeAt := fileDigest(t, path), fileModTime(t, path)
@@ -170,9 +178,32 @@ func TestReadCurrentRefusesADatabaseThatIsNotAsInitLeavesIt(t *testing.T) {
 	}
 }
 
-// Through the read-only connection, a database the service wrote reads as the service would
-// read it, and nothing is written: not the bytes of the file, not its modification time.
-func TestReadCurrentReadsWhatTheServiceWrote(t *testing.T) {
+// List is ReadCurrent on the store's own database, the gate on the schema included. A caller
+// that lists a store and compares what it holds has no way around the gate: the listing of a
+// store refuses every database the reader refuses, and says the same of it.
+func TestListRefusesWhatReadCurrentRefuses(t *testing.T) {
+	for name, tc := range notCurrentDatabases() {
+		t.Run(name, func(t *testing.T) {
+			db, err := OpenSQLiteReadOnly(aDatabaseWith(t, tc.ddl...))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			store, err := NewSQLiteStore(db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if requests, err := store.List(); err == nil || requests != nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("want List to refuse the database as ReadCurrent does, got %+v, %v", requests, err)
+			}
+		})
+	}
+}
+
+// Through the read-only connection, rows put into the table with Create are read as Get reads
+// them, as they are stored, and nothing is written: not the bytes of the file, not its
+// modification time.
+func TestReadCurrentReadsARowAsItIsStored(t *testing.T) {
 	path := sqlitePath(t)
 	service, err := OpenSQLite(path)
 	if err != nil {
@@ -298,6 +329,15 @@ func TestReadCurrentReadsAStoreThatInitUpgraded(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := tc.seed(t, service)
+			// Before the upgrade, neither read takes the old store. Its rows are all there, an
+			// ACTIVE one among them: the row a comparison must not take as evidence, because the
+			// migration quarantines it.
+			if requests, err := store.List(); err == nil || requests != nil {
+				t.Errorf("List must refuse the store before the upgrade, got %+v, %v", requests, err)
+			}
+			if requests, err := ReadCurrent(service); err == nil || requests != nil {
+				t.Errorf("ReadCurrent must refuse the store before the upgrade, got %+v, %v", requests, err)
+			}
 			if err := store.Init(); err != nil {
 				t.Fatalf("the upgrade: %v", err)
 			}

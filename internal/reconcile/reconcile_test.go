@@ -212,6 +212,27 @@ func TestFindingsAreInOneOrder(t *testing.T) {
 	}
 }
 
+// Which of a device's requests is the latest does not depend on the order the records come in.
+func TestTheLatestRequestIsTheLatestWhateverTheOrder(t *testing.T) {
+	r := enrollmenttest.New(t)
+	othersAgree(t, r)
+	r.Expired(t, "srv-01")
+	r.Revoked(t, "srv-01")
+	all := r.All(t)
+	want := []Finding{{NotActive, "srv-01", "the inventory gives it PEER, and no request for it is ACTIVE; the latest one is REVOKED"}}
+	for name, order := range map[string][]int{"as written": {0, 1, 2, 3}, "newest first": {3, 2, 1, 0}, "otherwise": {2, 0, 3, 1}} {
+		t.Run(name, func(t *testing.T) {
+			var shuffled []enrollment.Request
+			for _, i := range order {
+				shuffled = append(shuffled, all[i])
+			}
+			if got := check(t, shuffled).Findings; !reflect.DeepEqual(got, want) {
+				t.Errorf("got %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
 // A finding names the device and the role or count in question, and nothing else of a record.
 // Not the ID of a request, not its label, not the fingerprint or the key, not the setup key or
 // the peer. The records here carry values that are easy to tell from everything else.

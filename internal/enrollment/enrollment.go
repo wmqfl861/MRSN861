@@ -103,17 +103,19 @@ type Store interface {
 	BindSetupKey(id string, expected Status, keyID string) error
 }
 
-// Lister is a store that also lists every request. Reconciliation between the inventory and the
-// enrollment records reads it, and so does the listing of requests. List is kept apart from
-// Store: the lifecycle of a request never needs it, so a store used only for the lifecycle does
-// not have to have it.
+// Lister is a store that also lists every request: the oldest first, two created at the same
+// instant by ID, each the authoritative state as Get reads it. It is kept apart from Store: the
+// lifecycle of a request never needs it, so a store used only for the lifecycle does not have
+// to have it.
+//
+// The requests are one state of the store, and a row that Get refuses is an error and never a
+// request left out. On a database, List is ReadCurrent: it refuses a database that is not one
+// Init leaves alone, so there is no listing of a store that skips what the reader checks. A
+// reader that uses requests as evidence hands them to reconcile.Check from ReadCurrent or from
+// here, and from nowhere else: Check takes a slice and cannot see where it came from.
 type Lister interface {
 	Store
 
-	// List returns every request, the oldest first; two created at the same instant are ordered
-	// by ID. Each is the authoritative state, as Get reads it. A row that Get refuses is an
-	// error and never a request left out: a reconciliation must not pass on a store it could
-	// not read completely.
 	List() ([]Request, error)
 }
 

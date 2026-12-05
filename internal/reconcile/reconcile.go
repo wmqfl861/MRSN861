@@ -8,8 +8,10 @@
 // state does not describe.
 //
 // Check compares the two and reports. It reads no store and changes nothing: the caller hands it
-// the records of one state of the store, which enrollment.ReadCurrent reads, and the records
-// have to be ones the enrollment lifecycle could have written.
+// the records. It cannot see where they came from, so where they come from is the caller's to
+// see to: every request of one state of a store at the current schema, which
+// enrollment.ReadCurrent reads, or List on a store, which is the same read. Each record has to
+// be one the enrollment lifecycle could have written, and Check does see to that itself.
 package reconcile
 
 import (
@@ -67,10 +69,17 @@ type Report struct {
 // Agree reports that the check made no finding.
 func (r Report) Agree() bool { return len(r.Findings) == 0 }
 
-// Check compares the inventory with the enrollment records of one state of the store. It fails
-// when a record is not one the enrollment lifecycle could have written: the status and the roles
-// of such a record are not evidence, and answering from them could report agreement where there
-// is none. It also fails without an inventory.
+// Check compares the inventory with the enrollment records. It fails when a record is not one
+// the enrollment lifecycle could have written: the status and the roles of such a record are not
+// evidence, and answering from them could report agreement where there is none. It also fails
+// without an inventory.
+//
+// What Check cannot check is where the records come from. records has to be every request of
+// one state of a store at the current schema, as enrollment.ReadCurrent reads it: a part of a
+// store would report a device as never enrolled, rows of one moment with rows of another could
+// report two requests ACTIVE together that never were, and the rows of an older store do not
+// mean what the current ones do. The command reads them through ReadCurrent and hands Check
+// nothing else.
 func Check(inv *inventory.Inventory, records []enrollment.Request) (Report, error) {
 	if inv == nil {
 		return Report{}, errors.New("the inventory is required")
@@ -111,8 +120,8 @@ func Check(inv *inventory.Inventory, records []enrollment.Request) (Report, erro
 	return report, nil
 }
 
-// deviceFindings compares one device of the inventory with the requests for it. The order of the
-// requests is the order of the store, the oldest first, when there is one.
+// deviceFindings compares one device of the inventory with the requests for it, whatever order
+// they come in.
 func deviceFindings(d inventory.Device, rs []enrollment.Request) []Finding {
 	roles := strings.Join(d.Roles, ", ")
 	if len(rs) == 0 {
@@ -145,10 +154,16 @@ func deviceFindings(d inventory.Device, rs []enrollment.Request) []Finding {
 	return findings
 }
 
-// latestStatus is the status of the request that was issued last. The store lists its requests
-// oldest first; a caller that lists them in another order gives the last of its list.
+// latestStatus is the status of the request that was issued last, by its own time and then by
+// its ID, whatever order the requests come in.
 func latestStatus(rs []enrollment.Request) enrollment.Status {
-	return rs[len(rs)-1].Status
+	latest := rs[0]
+	for _, r := range rs[1:] {
+		if r.CreatedAt.After(latest.CreatedAt) || r.CreatedAt.Equal(latest.CreatedAt) && r.ID > latest.ID {
+			latest = r
+		}
+	}
+	return latest.Status
 }
 
 // unlistedFindings reports a device that has ACTIVE requests and that the inventory does not

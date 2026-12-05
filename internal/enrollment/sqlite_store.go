@@ -933,21 +933,15 @@ func decodeRequestRow(id string, status Status, payload string, hash any, expire
 	return r, nil
 }
 
-// List returns every request, the oldest first; two created at the same instant are ordered by
-// ID. The requests are read by one statement, so they are one state of the store. Each row is
-// checked exactly as Get checks it: a row that Get refuses is an error, and never a request left
-// out. List reads whatever schema the database has; a reader that needs the current one reads
-// through ReadCurrent.
+// List returns every request of the store's database, the oldest first; two created at the same
+// instant are ordered by ID. It is ReadCurrent on that database, the gate on the schema
+// included: the database has to be one Init leaves alone, and an older store, whose rows do not
+// mean what the current ones do, is refused with the reason. So there is no listing of a store
+// that skips what the reader checks. The requests are one state of the store, and each row is
+// checked exactly as Get checks it: a row that Get refuses is an error, and never a request
+// left out.
 func (s *SQLiteStore) List() ([]Request, error) {
-	var out []Request
-	err := inOneRead(s.db, func(ctx context.Context, q queryer) (err error) {
-		out, err = readAll(ctx, q)
-		return err
-	})
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
+	return ReadCurrent(s.db)
 }
 
 // readAll reads every request through q, in the order of List, and checks each row as Get does.

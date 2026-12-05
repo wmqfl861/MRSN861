@@ -5,7 +5,7 @@ The inventory is the desired state: which devices exist and which roles each hol
 
 Neither is complete without the other. An inventory that gives a device a role nobody approved is a role without approval. A device with an active, approved request that the inventory does not list holds access the desired state does not describe, and no policy is evaluated for it: its context is refused as that of an unknown device.
 
-Package `internal/reconcile` compares the two and reports every disagreement. It reads no store and changes nothing: the caller hands it the records of one state of the store, which `enrollment.ReadCurrent` reads, and the command prints the report.
+Package `internal/reconcile` compares the two and reports every disagreement. It reads no store and changes nothing: the caller hands it the records, and the command prints the report. `reconcile.Check` takes a slice of records and cannot see where they came from. They have to be every request of one state of a store at the current schema, which `enrollment.ReadCurrent` reads. The command hands it nothing else. That each record is evidence the lifecycle could have written, `Check` sees to itself.
 
 ## Rules
 A device is authorized by its `ACTIVE` request only. A request that is pending, provisioning or ended authorizes nothing. A record in the migration quarantine (`LEGACY_RECONCILIATION`) is audit data and authorizes nothing either.
@@ -69,7 +69,7 @@ The requests are read with `enrollment.ReadCurrent`, and the command reads them 
 - The rows are ordered by `created_at`, then by ID, and each is decoded and checked exactly as `Get` checks it. A row that `Get` refuses is an error and never a request left out.
 - A store that `Init` upgraded from an earlier version is read like one born at the current one.
 
-`reconcile.Check` takes the records and not the store, so there is no way to the comparison that skips these reads.
+The command hands `reconcile.Check` what `ReadCurrent` read, and nothing else. The guarantee of these reads is the command's. `Check` itself takes a slice of records and cannot see where they came from, and a caller that brings it records from anywhere else takes that precondition on itself: a part of a store, rows of one moment with rows of another, or the rows of an older store, whose `ACTIVE` does not mean what the current one does. In this store there is no way to list a store around the reader: `List` on a store is the same read, the gate on the schema included.
 
 No credential is read. The token of `mrsn substrate doctor` is the only one any command uses.
 
