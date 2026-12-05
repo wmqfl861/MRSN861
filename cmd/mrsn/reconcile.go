@@ -66,33 +66,25 @@ func reconcileInventory(args []string, cmd command) int {
 	return 0
 }
 
-// readAndCheck reads the enrollment database as it is and compares it with the inventory. The
-// database has to exist and to be at the schema version the store reads: this command does not
-// create it and does not upgrade it, because that is the enrollment service's to do.
+// readAndCheck reads the enrollment database as it is and compares it with the inventory.
 //
-// Every record is one the enrollment lifecycle could have written before it is used as
-// evidence. A store that cannot be read completely, or a record that cannot be, is an error
-// and never a report.
+// The database has to exist, and it has to be as the enrollment service leaves the current
+// schema. This command does not create it and does not upgrade it. A database that is not as the
+// service leaves it is refused: its records may not mean what the current ones do, and a request
+// table that is not the real one would answer with an empty store.
+//
+// Everything is read in one state of the store, and every record is one the enrollment
+// lifecycle could have written before it is used as evidence. A store that cannot be read, or
+// a record that cannot be, is an error and never a report.
 func readAndCheck(inv *inventory.Inventory, dbPath string) (reconcile.Report, error) {
 	db, err := enrollment.OpenSQLiteReadOnly(dbPath)
 	if err != nil {
 		return reconcile.Report{}, err
 	}
 	defer db.Close()
-	version, err := enrollment.SchemaVersion(db)
+	records, err := enrollment.ReadCurrent(db)
 	if err != nil {
-		return reconcile.Report{}, fmt.Errorf("the enrollment database %s: %w", dbPath, err)
-	}
-	if version != enrollment.CurrentSchemaVersion {
-		return reconcile.Report{}, fmt.Errorf("the enrollment database %s is at schema version %d, and this command reads version %d: upgrade it with the enrollment service", dbPath, version, enrollment.CurrentSchemaVersion)
-	}
-	store, err := enrollment.NewSQLiteStore(db)
-	if err != nil {
-		return reconcile.Report{}, err
-	}
-	records, err := store.List()
-	if err != nil {
-		return reconcile.Report{}, fmt.Errorf("the enrollment database %s: %w", dbPath, err)
+		return reconcile.Report{}, fmt.Errorf("%s: %w", dbPath, err)
 	}
 	report, err := reconcile.Check(inv, records)
 	if err != nil {

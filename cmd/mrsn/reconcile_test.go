@@ -148,21 +148,43 @@ func TestInventoryReconcileReportsDisagreementsAndExitsOne(t *testing.T) {
 // error and never a report: it says which database and why, prints nothing on stdout, and leaves
 // the file as it found it.
 func TestInventoryReconcileRefusesWhatItCannotRead(t *testing.T) {
-	// The agreeing store, with what no run of the service could leave behind: an ACTIVE request
-	// without its approver. It still says ACTIVE and still approves its roles, and a plain read
-	// of the row has nothing to object to. The other three records are as the service wrote
-	// them, and one such record among them is enough to refuse the check.
+	// The agreeing store, with what no run of the service could leave behind.
+	//
+	// A marker that says 3 over a request table of two columns: nothing is wrong with the
+	// version, and the table answers, but no row of it could ever be a request.
+	notTheRequestTable := rewritten(t,
+		`DROP TABLE mrsn_enrollment_requests`,
+		`CREATE TABLE mrsn_enrollment_requests (id TEXT PRIMARY KEY NOT NULL, created_at TEXT NOT NULL)`,
+	)
+	earlierVersion := rewritten(t, `UPDATE mrsn_enrollment_schema_version SET version = 2`)
+	// An ACTIVE request without its approver. It still says ACTIVE and still approves its roles,
+	// and a plain read of the row has nothing to object to. The other three records are as the
+	// service wrote them, and one such record among them is enough to refuse the check.
 	noApprover := rewritten(t, `UPDATE mrsn_enrollment_requests SET payload_json = replace(payload_json, '"approved_by":"owner-passkey-1"', '"approved_by":""') WHERE payload_json LIKE '%"device_id":"hk-server-02"%'`)
-	before := digest(t, noApprover)
-	code, stdout, stderr := cli(t, append([]string{"inventory", "reconcile"}, reconcileArgs(noApprover)...)...)
-	if code != 2 || stdout != "" {
-		t.Fatalf("want exit 2 and nothing on stdout, got exit %d, stdout %q, stderr %q", code, stdout, stderr)
+
+	cases := map[string]struct {
+		path       string
+		wantErr    string // the error says this
+		wantSuffix string // and, for a record, ends with this after the record's ID
+	}{
+		"a version marker over an incomplete table":     {notTheRequestTable, notTheRequestTable + ": the enrollment request table is missing or is not the table the store writes", ""},
+		"an earlier schema version":                     {earlierVersion, earlierVersion + ": enrollment schema version 2, and this reader reads version 3: upgrade it with the enrollment service", ""},
+		"a record the lifecycle could not have written": {noApprover, "the enrollment database " + noApprover + ": the enrollment records are not all records the lifecycle could have written: ", " of device hk-server-02: approval is not evidence the service records"},
 	}
-	if !strings.HasPrefix(stderr, "the enrollment database "+noApprover+": the enrollment records are not all records the lifecycle could have written: ") || !strings.HasSuffix(strings.TrimSuffix(stderr, "\n"), " of device hk-server-02: approval is not evidence the service records") {
-		t.Errorf("want the error to name the database, the record and what is wrong with it, got %q", stderr)
-	}
-	if after := digest(t, noApprover); after != before {
-		t.Error("a refused database must be left as it was")
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			before := digest(t, tc.path)
+			code, stdout, stderr := cli(t, append([]string{"inventory", "reconcile"}, reconcileArgs(tc.path)...)...)
+			if code != 2 || stdout != "" {
+				t.Fatalf("want exit 2 and nothing on stdout, got exit %d, stdout %q, stderr %q", code, stdout, stderr)
+			}
+			if !strings.Contains(stderr, tc.wantErr) || !strings.HasSuffix(strings.TrimSuffix(stderr, "\n"), tc.wantSuffix) {
+				t.Errorf("want the error to say %q and end with %q, got %q", tc.wantErr, tc.wantSuffix, stderr)
+			}
+			if after := digest(t, tc.path); after != before {
+				t.Error("a refused database must be left as it was")
+			}
+		})
 	}
 
 	// A database the service never initialized: the service creates the file when it opens it,
@@ -173,8 +195,8 @@ func TestInventoryReconcileRefusesWhatItCannotRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	service.Close()
-	before = digest(t, neverInitialized)
-	if code, stdout, stderr := cli(t, append([]string{"inventory", "reconcile"}, reconcileArgs(neverInitialized)...)...); code != 2 || stdout != "" || stderr != "the enrollment database "+neverInitialized+" is at schema version 0, and this command reads version 3: upgrade it with the enrollment service\n" {
+	before := digest(t, neverInitialized)
+	if code, stdout, stderr := cli(t, append([]string{"inventory", "reconcile"}, reconcileArgs(neverInitialized)...)...); code != 2 || stdout != "" || stderr != neverInitialized+": no enrollment schema: the database was never initialized, or it is no enrollment database\n" {
 		t.Errorf("never initialized: want exit 2 and the error, got exit %d, stdout %q, stderr %q", code, stdout, stderr)
 	}
 	if after := digest(t, neverInitialized); after != before {

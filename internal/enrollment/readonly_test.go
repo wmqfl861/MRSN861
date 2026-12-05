@@ -10,9 +10,9 @@ import (
 	"testing"
 )
 
-// A command that only inspects the store must leave the store as it found it. These are the
-// three reads it needs: an opener that does not create the file or change its journal mode, the
-// schema version without an upgrade, and the version a reader expects.
+// A command that only inspects the store must leave the store as it found it: an opener that
+// does not create the file or change its journal mode, and a read that takes the store as the
+// service leaves it.
 
 func fileDigest(t *testing.T, path string) [32]byte {
 	t.Helper()
@@ -30,6 +30,21 @@ func journalMode(t *testing.T, db *sql.DB) string {
 		t.Fatal(err)
 	}
 	return strings.ToLower(mode)
+}
+
+// directory lists what is in the directory of the database, so that a test can tell that
+// nothing was created next to it.
+func directory(t *testing.T, path string) string {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return strings.Join(names, " ")
 }
 
 // aRollbackJournalDatabase is a database another tool left in the rollback journal mode, with
@@ -53,6 +68,7 @@ func aRollbackJournalDatabase(t *testing.T) string {
 
 func TestOpenSQLiteReadOnlyRefusesToCreateTheDatabase(t *testing.T) {
 	path := sqlitePath(t)
+	empty := directory(t, path) // the directory of the database does not exist yet
 	db, err := OpenSQLiteReadOnly(path)
 	if err == nil || db != nil {
 		db.Close()
@@ -61,8 +77,15 @@ func TestOpenSQLiteReadOnlyRefusesToCreateTheDatabase(t *testing.T) {
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the database must not be created: %v", err)
 	}
-	if _, err := os.Stat(filepath.Dir(path) + "-wal"); !errors.Is(err, os.ErrNotExist) {
-		t.Error("nothing may be created next to it either")
+	// Nothing may be created next to it either: not the database, not the write-ahead log, not
+	// its index. Those sit beside the database file, named after it.
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if _, err := os.Stat(path + suffix); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s must not be created: %v", suffix, err)
+		}
+	}
+	if got := directory(t, path); got != empty {
+		t.Errorf("the directory changed: %q, was %q", got, empty)
 	}
 	for _, blank := range []string{"", "  "} {
 		if db, err := OpenSQLiteReadOnly(blank); err == nil || db != nil || !errors.Is(err, ErrInvalidInput) {
@@ -81,7 +104,7 @@ func TestOpenSQLiteReadOnlyRefusesToCreateTheDatabase(t *testing.T) {
 // WAL, which is right for the service and is a change to the file.
 func TestOpenSQLiteReadOnlyChangesNothingInTheFile(t *testing.T) {
 	path := aRollbackJournalDatabase(t)
-	before := fileDigest(t, path)
+	before, beforeAt := fileDigest(t, path), fileModTime(t, path)
 	db, err := OpenSQLiteReadOnly(path)
 	if err != nil {
 		t.Fatal(err)
@@ -98,8 +121,11 @@ func TestOpenSQLiteReadOnlyChangesNothingInTheFile(t *testing.T) {
 		t.Error("a write through the read-only connection must fail")
 	}
 	db.Close()
-	if after := fileDigest(t, path); after != before {
+	if after, afterAt := fileDigest(t, path), fileModTime(t, path); after != before || !afterAt.Equal(beforeAt) {
 		t.Error("the file changed")
+	}
+	if side := sideFiles(t, path); side != "none" {
+		t.Errorf("a database in the rollback journal mode needs no side file: %s", side)
 	}
 
 	service, err := OpenSQLite(path)
@@ -113,10 +139,12 @@ func TestOpenSQLiteReadOnlyChangesNothingInTheFile(t *testing.T) {
 }
 
 // Through the read-only connection a store reads what the service wrote, and nothing it does
-// can change the store: a swap, a bind and a create all fail. SQLite lets a transaction that
-// writes nothing begin on a read-only connection, so Init on a database that is already at the
-// current version is a no-op there; it fails only when it has something to write, which is the
-// next test.
+// can change the store: a swap, a bind and a create all fail.
+//
+// SQLite lets a transaction that writes nothing begin on a read-only connection. So Init through
+// that connection does nothing and succeeds on a database that is already at the current
+// version, with its index in place, because it has nothing to write; it fails at its first
+// write on any other database, which is the next test.
 func TestAStoreOnTheReadOnlyConnectionReadsAndCannotWrite(t *testing.T) {
 	path := sqlitePath(t)
 	service, err := OpenSQLite(path)
@@ -135,7 +163,7 @@ func TestAStoreOnTheReadOnlyConnectionReadsAndCannotWrite(t *testing.T) {
 	}
 	service.Close()
 
-	before := fileDigest(t, path)
+	before, beforeAt := fileDigest(t, path), fileModTime(t, path)
 	db, err := OpenSQLiteReadOnly(path)
 	if err != nil {
 		t.Fatal(err)
@@ -149,8 +177,11 @@ func TestAStoreOnTheReadOnlyConnectionReadsAndCannotWrite(t *testing.T) {
 	if err != nil || len(got) != 1 || got[0].ID != "r1" {
 		t.Fatalf("the reader must read the request the service wrote: %+v, %v", got, err)
 	}
+	if current, err := ReadCurrent(db); err != nil || len(current) != 1 || current[0].ID != "r1" {
+		t.Errorf("ReadCurrent must read it too: %+v, %v", current, err)
+	}
 	if err := reader.Init(); err != nil {
-		t.Errorf("on a database at the current version Init has nothing to write: %v", err)
+		t.Errorf("on a database at the current version, with its index, Init has nothing to write: %v", err)
 	}
 	next := got[0]
 	next.Status = StatusRevoked
@@ -168,7 +199,7 @@ func TestAStoreOnTheReadOnlyConnectionReadsAndCannotWrite(t *testing.T) {
 		t.Errorf("the store must be as it was: %+v, %v", again, err)
 	}
 	db.Close()
-	if after := fileDigest(t, path); after != before {
+	if after, afterAt := fileDigest(t, path), fileModTime(t, path); after != before || !afterAt.Equal(beforeAt) {
 		t.Error("the file changed")
 	}
 }
@@ -182,7 +213,7 @@ func TestInitCannotUpgradeThroughTheReadOnlyConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 	service.Close()
-	before := fileDigest(t, path)
+	before, beforeAt := fileDigest(t, path), fileModTime(t, path)
 
 	db, err := OpenSQLiteReadOnly(path)
 	if err != nil {
@@ -196,29 +227,28 @@ func TestInitCannotUpgradeThroughTheReadOnlyConnection(t *testing.T) {
 	if err := reader.Init(); err == nil || !strings.Contains(err.Error(), "readonly") {
 		t.Errorf("Init must fail on a read-only connection: %v", err)
 	}
-	if version, err := SchemaVersion(db); err != nil || version != 0 {
-		t.Errorf("the database must still be without a schema: version %d, %v", version, err)
+	if requests, err := ReadCurrent(db); err == nil || requests != nil || !strings.Contains(err.Error(), "no enrollment schema") {
+		t.Errorf("the database must still be without a schema: %+v, %v", requests, err)
 	}
 	if _, err := reader.List(); err == nil {
 		t.Error("there is no request table to list")
 	}
 	db.Close()
-	if after := fileDigest(t, path); after != before {
+	if after, afterAt := fileDigest(t, path), fileModTime(t, path); after != before || !afterAt.Equal(beforeAt) {
 		t.Error("the file changed")
 	}
 }
 
-func TestSchemaVersionIsReadWithoutAnUpgrade(t *testing.T) {
-	// A database the service never initialized: no version table, version 0. After Init it is
-	// at the version a reader expects.
+// A database the service never initialized is not read. After Init it is, through the service's
+// own connection and through the read-only one alike, and reading it changes nothing.
+func TestReadCurrentNeedsTheServiceToHaveInitialized(t *testing.T) {
 	path := sqlitePath(t)
 	fresh, err := OpenSQLite(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	version, err := SchemaVersion(fresh)
-	if err != nil || version != 0 {
-		t.Fatalf("before Init: want version 0, got %d, %v", version, err)
+	if requests, err := ReadCurrent(fresh); err == nil || requests != nil || !strings.Contains(err.Error(), "no enrollment schema") {
+		t.Fatalf("before Init: want a refusal, got %+v, %v", requests, err)
 	}
 	store, err := NewSQLiteStore(fresh)
 	if err != nil {
@@ -227,81 +257,113 @@ func TestSchemaVersionIsReadWithoutAnUpgrade(t *testing.T) {
 	if err := store.Init(); err != nil {
 		t.Fatal(err)
 	}
-	if version, err := SchemaVersion(fresh); err != nil || version != CurrentSchemaVersion {
-		t.Fatalf("after Init: want version %d, got %d, %v", CurrentSchemaVersion, version, err)
+	if requests, err := ReadCurrent(fresh); err != nil || len(requests) != 0 {
+		t.Fatalf("after Init: want no request and no error, got %+v, %v", requests, err)
 	}
 	if err := fresh.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := SchemaVersion(fresh); err == nil {
+	if _, err := ReadCurrent(fresh); err == nil {
 		t.Error("a closed database must be an error")
 	}
-	if _, err := SchemaVersion(nil); !errors.Is(err, ErrInvalidInput) {
-		t.Errorf("without a connection: want ErrInvalidInput, got %v", err)
-	}
 
-	// Through the read-only connection: the same version, and nothing upgraded. The file is as
-	// the service left it.
-	before := fileDigest(t, path)
+	before, beforeAt := fileDigest(t, path), fileModTime(t, path)
 	db, err := OpenSQLiteReadOnly(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if version, err := SchemaVersion(db); err != nil || version != CurrentSchemaVersion {
-		t.Fatalf("through the read-only connection: want version %d, got %d, %v", CurrentSchemaVersion, version, err)
+	defer db.Close()
+	if requests, err := ReadCurrent(db); err != nil || len(requests) != 0 {
+		t.Fatalf("through the read-only connection: want no request and no error, got %+v, %v", requests, err)
 	}
 	db.Close()
-	if after := fileDigest(t, path); after != before {
-		t.Error("reading the version changed the file")
+	if after, afterAt := fileDigest(t, path), fileModTime(t, path); after != before || !afterAt.Equal(beforeAt) {
+		t.Error("reading changed the file")
 	}
 
-	// A database without an enrollment schema has version 0, whichever connection reads it.
+	// A database that is no enrollment database at all.
 	other, err := OpenSQLiteReadOnly(aRollbackJournalDatabase(t))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer other.Close()
-	if version, err := SchemaVersion(other); err != nil || version != 0 {
-		t.Fatalf("a database without an enrollment schema: want version 0, got %d, %v", version, err)
+	if requests, err := ReadCurrent(other); err == nil || requests != nil || !strings.Contains(err.Error(), "no enrollment schema") {
+		t.Errorf("a database without an enrollment schema: want a refusal, got %+v, %v", requests, err)
 	}
 }
 
-// The version is read as Init reads it: a marker table that is not the one the store writes, or
-// more than one row in it, is an error and not a version.
-func TestSchemaVersionRefusesWhatInitRefuses(t *testing.T) {
-	cases := map[string]struct {
-		ddl  string
-		want string
-	}{
-		"another table of that name": {
-			`CREATE TABLE mrsn_enrollment_schema_version (version INTEGER PRIMARY KEY NOT NULL, note TEXT NOT NULL)`,
-			"unrecognized enrollment schema version table"},
-		"two rows": {
-			`CREATE TABLE mrsn_enrollment_schema_version (version INTEGER PRIMARY KEY NOT NULL); INSERT INTO mrsn_enrollment_schema_version VALUES (1), (2)`,
-			"expected one enrollment schema version row, found 2"},
-		"no row": {
-			`CREATE TABLE mrsn_enrollment_schema_version (version INTEGER PRIMARY KEY NOT NULL)`,
-			"expected one enrollment schema version row, found 0"},
-	}
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
+// Opening a WAL database to read it does not change the database file: not its bytes, not its
+// modification time, not its journal mode. It is still a WAL database being opened, so SQLite
+// creates the two side files that any reader of a WAL database uses, the write-ahead log and its
+// index, next to it. They hold no request of their own: everything they mirror is in the
+// database file. This is what the read-only guarantee means, and no more: the file is left
+// alone, its directory may gain the two side files.
+func TestWhatOpeningToReadTouches(t *testing.T) {
+	for _, mode := range []string{"wal", "delete"} {
+		t.Run(mode, func(t *testing.T) {
 			path := sqlitePath(t)
-			raw, err := sql.Open("sqlite", path)
+			service, err := OpenSQLite(path)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := raw.Exec(tc.ddl); err != nil {
+			store, err := NewSQLiteStore(service)
+			if err != nil {
 				t.Fatal(err)
 			}
-			raw.Close()
+			if err := store.Init(); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Create(testRequest("r1", StatusPending)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := service.Exec(`PRAGMA journal_mode=` + mode); err != nil {
+				t.Fatal(err)
+			}
+			service.Close()
+			before, beforeAt := fileDigest(t, path), fileModTime(t, path)
+			if side := sideFiles(t, path); side != "none" {
+				t.Fatalf("the service closed cleanly, so nothing is left beside the database: %q", side)
+			}
+
 			db, err := OpenSQLiteReadOnly(path)
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer db.Close()
-			version, err := SchemaVersion(db)
-			if err == nil || version != 0 || !strings.Contains(err.Error(), tc.want) {
-				t.Errorf("want an error saying %q, got version %d, %v", tc.want, version, err)
+			reader, err := NewSQLiteStore(db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := reader.List(); err != nil {
+				t.Fatal(err)
+			}
+			if got := journalMode(t, db); got != mode {
+				t.Errorf("the journal mode must stay %s: got %q", mode, got)
+			}
+			open := sideFiles(t, path)
+			db.Close()
+			afterwards := sideFiles(t, path)
+
+			if after, afterAt := fileDigest(t, path), fileModTime(t, path); after != before || !afterAt.Equal(beforeAt) {
+				t.Error("the database file changed")
+			}
+			side, logSize := "none", int64(0)
+			if mode == "wal" {
+				side = "-wal -shm"
+			}
+			if open != side || afterwards != side {
+				t.Errorf("journal mode %s: side files while open to read %q, after closing %q, want %q", mode, open, afterwards, side)
+			}
+			if mode == "wal" {
+				info, err := os.Stat(path + "-wal")
+				if err != nil {
+					t.Fatal(err)
+				}
+				logSize = info.Size()
+			}
+			// The log of the side files is empty: the reader wrote nothing ahead. Everything the
+			// index mirrors is in the database file.
+			if logSize != 0 {
+				t.Errorf("the write-ahead log holds %d bytes; a reader writes nothing ahead", logSize)
 			}
 		})
 	}

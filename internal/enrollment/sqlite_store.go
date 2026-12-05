@@ -65,8 +65,18 @@ func OpenSQLite(path string) (*sql.DB, error) {
 // OpenSQLiteReadOnly opens an existing SQLite database at path to read it, on the pinned
 // driver and with the busy timeout of the store. It does not create the file, and it changes
 // nothing in it: not the journal mode, which the opener of the service sets, and not the schema.
-// It is for a command that only inspects the store. A path without a database is an error that
-// matches os.ErrNotExist; a directory is refused.
+// It is for a command that only inspects the store.
+//
+// What that means is exact. The database file is left as it is, and every write through the
+// connection fails. Its directory is not guaranteed to be left as it is: a database in the
+// write-ahead log mode is opened as one, and SQLite creates the two side files that any reader
+// of such a database uses, the log and its index, next to it, and leaves them there. The reader
+// writes nothing ahead, so the log holds no frame of its own. Where nothing may be written next
+// to the database, read a copy of it.
+//
+// A path without a database is an error that matches os.ErrNotExist; a directory is refused.
+// That the path is a regular file is checked before the database is opened, and the check
+// follows a symbolic link.
 func OpenSQLiteReadOnly(path string) (*sql.DB, error) {
 	abs, err := databasePath(path)
 	if err != nil {
@@ -120,49 +130,123 @@ func contactDatabase(db *sql.DB, path string) (*sql.DB, error) {
 	return db, nil
 }
 
-// CurrentSchemaVersion is the schema version Init brings a database to, and the version a reader
-// of the store reads. A database at another version is not read: it is upgraded by Init first.
-const CurrentSchemaVersion = enrollmentSchemaV3
-
-// SchemaVersion reports the version of the enrollment schema of the database, and 0 when it has
-// no enrollment schema version table: a database that was never initialized, or no enrollment
-// database at all. It reads the schema and writes nothing. A version table that is not the one
-// the store writes, or that has other than one row, is an error and not a version.
-func SchemaVersion(db *sql.DB) (int, error) {
-	if db == nil {
-		return 0, fmt.Errorf("%w: database connection is required", ErrInvalidInput)
-	}
-	ctx := context.Background()
-	conn, err := db.Conn(ctx)
-	if err != nil {
-		return 0, fmt.Errorf("open a connection to the enrollment database: %w", err)
-	}
-	defer conn.Close()
-	version, err := schemaVersion(ctx, conn)
-	if err != nil {
-		return 0, err
-	}
-	if version != 0 {
-		if err := rejectEnrollmentTriggers(ctx, conn, versionTable); err != nil {
-			return 0, err
-		}
-	}
-	return version, nil
+// queryRower and queryer are what a connection, a transaction and a pool have in common for
+// the reads of the store.
+type queryRower interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
-// schemaVersion is the version marker as Init reads it: 0 when there is none.
-func schemaVersion(ctx context.Context, conn *sql.Conn) (int, error) {
-	marker, err := enrollmentTableDefinition(ctx, conn, versionTable)
+type queryer interface {
+	queryRower
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// ReadCurrent reads every request of a database that is at the current schema version, the
+// oldest first; two created at the same instant are ordered by ID. It is for a command that
+// only inspects the store, and it writes nothing.
+//
+// Everything it reads is one state of the store. The rows come from one statement, and the
+// checks of the schema and that statement share one read transaction: a request that the
+// service changes, adds or removes meanwhile is seen before or after the change, never one row
+// from before the change with another from after it.
+//
+// The database has to be as Init leaves the current one: the version marker says so, and the
+// request table and the index are the ones the store writes. A database at another version is
+// not read, because its records do not mean what the current ones do. A request table that is
+// not the real one is not read either: its rows might all pass by never being read, and answer
+// with an empty store. A row is checked exactly as Get checks it, so a row that Get refuses is
+// an error and never a request left out.
+func ReadCurrent(db *sql.DB) ([]Request, error) {
+	if db == nil {
+		return nil, fmt.Errorf("%w: database connection is required", ErrInvalidInput)
+	}
+	var out []Request
+	err := inOneRead(db, func(ctx context.Context, q queryer) (err error) {
+		if err := checkCurrentSchema(ctx, q); err != nil {
+			return err
+		}
+		out, err = readAll(ctx, q)
+		return err
+	})
 	if err != nil {
-		return 0, err
+		return nil, err
+	}
+	return out, nil
+}
+
+// inOneRead runs read inside one read transaction of the database, so that everything it reads
+// is one state of the store. The transaction writes nothing.
+func inOneRead(db *sql.DB, read func(ctx context.Context, q queryer) error) error {
+	ctx := context.Background()
+	tx, err := db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin reading the enrollment records: %w", err)
+	}
+	if err := read(ctx, tx); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("end reading the enrollment records: %w", err)
+	}
+	return nil
+}
+
+// checkCurrentSchema is Init's inspection of a database at the current version, read-only.
+func checkCurrentSchema(ctx context.Context, q queryRower) error {
+	present, version, err := markerVersion(ctx, q)
+	if err != nil {
+		return err
+	}
+	if !present {
+		return errors.New("no enrollment schema: the database was never initialized, or it is no enrollment database")
+	}
+	if version != enrollmentSchemaV3 {
+		return fmt.Errorf("enrollment schema version %d, and this reader reads version %d: upgrade it with the enrollment service", version, enrollmentSchemaV3)
+	}
+	if err := rejectEnrollmentTriggers(ctx, q, versionTable); err != nil {
+		return err
+	}
+	ddl, err := enrollmentTableDefinition(ctx, q, enrollmentTable)
+	if err != nil {
+		return err
+	}
+	switch canonicalEnrollmentDDL(ddl) {
+	case canonicalEnrollmentDDL(`CREATE TABLE ` + enrollmentTable + " " + requestColumns),
+		canonicalEnrollmentDDL(`CREATE TABLE "` + enrollmentTable + `" ` + requestColumns):
+	default:
+		return errors.New("the enrollment request table is missing or is not the table the store writes")
+	}
+	indexPresent, err := inspectEnrollmentIndex(ctx, q)
+	if err != nil {
+		return err
+	}
+	if !indexPresent {
+		return errors.New("the enrollment expiry index is missing")
+	}
+	return nil
+}
+
+// markerVersion is the version marker as Init reads it: whether there is one, and which version
+// it names. A marker table that is not the one the store writes, or that has other than one
+// row, is an error and not a version. A marker that names 0 is present: it is a version nothing
+// supports, not a database that was never versioned.
+func markerVersion(ctx context.Context, q queryRower) (present bool, version int, err error) {
+	marker, err := enrollmentTableDefinition(ctx, q, versionTable)
+	if err != nil {
+		return false, 0, err
 	}
 	if marker == "" {
-		return 0, nil
+		return false, 0, nil
 	}
 	if canonicalEnrollmentDDL(marker) != canonicalEnrollmentDDL(strings.Replace(createVersionSQL, "main.", "", 1)) {
-		return 0, errors.New("unrecognized enrollment schema version table")
+		return false, 0, errors.New("unrecognized enrollment schema version table")
 	}
-	return readEnrollmentVersion(ctx, conn)
+	version, err = readEnrollmentVersion(ctx, q)
+	if err != nil {
+		return false, 0, err
+	}
+	return true, version, nil
 }
 
 // storedTimeLayout is fixed width and UTC, so text order equals time order for the
@@ -217,7 +301,8 @@ const (
 	insertSQL      = `INSERT INTO main.` + enrollmentTable + insertValues
 	selectSQL      = `SELECT status,payload_json,token_hash,expires_at,created_at,substrate_setup_key_id FROM main.` + enrollmentTable + ` WHERE id=?`
 	// created_at is stored in a fixed-width UTC layout, so its text order is the order of time.
-	listIDsSQL = `SELECT id FROM main.` + enrollmentTable + ` ORDER BY created_at, id`
+	// One statement reads the whole store: one statement is one state of it.
+	listSQL = `SELECT id,status,payload_json,token_hash,expires_at,created_at,substrate_setup_key_id FROM main.` + enrollmentTable + ` ORDER BY created_at, id`
 	// A swap cannot change the token hash, timestamps, or setup-key binding columns.
 	swapSQL = `UPDATE main.` + enrollmentTable + ` SET status=?,payload_json=? WHERE id=? AND status=?`
 	// The first key recorded in status expected wins across processes.
@@ -280,11 +365,11 @@ func initEnrollmentSchema(ctx context.Context, conn *sql.Conn) error {
 	if err != nil {
 		return err
 	}
-	version, err := schemaVersion(ctx, conn)
+	present, version, err := markerVersion(ctx, conn)
 	if err != nil {
 		return err
 	}
-	if version != 0 {
+	if present {
 		if version != enrollmentSchemaV1 && version != enrollmentSchemaV2 && version != enrollmentSchemaV3 {
 			return fmt.Errorf("unsupported enrollment schema version: %d", version)
 		}
@@ -374,9 +459,9 @@ func initEnrollmentSchema(ctx context.Context, conn *sql.Conn) error {
 	return nil
 }
 
-func readEnrollmentVersion(ctx context.Context, conn *sql.Conn) (int, error) {
+func readEnrollmentVersion(ctx context.Context, q queryRower) (int, error) {
 	var count, version int
-	if err := conn.QueryRowContext(ctx, `SELECT count(*), coalesce(max(version),0) FROM main.`+versionTable).Scan(&count, &version); err != nil {
+	if err := q.QueryRowContext(ctx, `SELECT count(*), coalesce(max(version),0) FROM main.`+versionTable).Scan(&count, &version); err != nil {
 		return 0, fmt.Errorf("read enrollment schema version: %w", err)
 	}
 	if count != 1 {
@@ -385,9 +470,9 @@ func readEnrollmentVersion(ctx context.Context, conn *sql.Conn) (int, error) {
 	return version, nil
 }
 
-func rejectEnrollmentTriggers(ctx context.Context, conn *sql.Conn, table string) error {
+func rejectEnrollmentTriggers(ctx context.Context, q queryRower, table string) error {
 	var count int
-	if err := conn.QueryRowContext(ctx, `SELECT count(*) FROM (
+	if err := q.QueryRowContext(ctx, `SELECT count(*) FROM (
 		SELECT type, tbl_name FROM main.sqlite_schema
 		UNION ALL SELECT type, tbl_name FROM temp.sqlite_schema
 	) WHERE type = 'trigger' AND tbl_name = ? COLLATE NOCASE`, table).Scan(&count); err != nil {
@@ -399,9 +484,9 @@ func rejectEnrollmentTriggers(ctx context.Context, conn *sql.Conn, table string)
 	return nil
 }
 
-func enrollmentTableDefinition(ctx context.Context, conn *sql.Conn, name string) (string, error) {
+func enrollmentTableDefinition(ctx context.Context, q queryRower, name string) (string, error) {
 	var kind, ddl string
-	err := conn.QueryRowContext(ctx, `SELECT type,sql FROM main.sqlite_schema WHERE name = ? COLLATE NOCASE AND type IN ('table','view')`, name).Scan(&kind, &ddl)
+	err := q.QueryRowContext(ctx, `SELECT type,sql FROM main.sqlite_schema WHERE name = ? COLLATE NOCASE AND type IN ('table','view')`, name).Scan(&kind, &ddl)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
@@ -466,9 +551,9 @@ func unversionedEnrollmentSchema(ddl string) (withKey bool, err error) {
 	}
 }
 
-func inspectEnrollmentIndex(ctx context.Context, conn *sql.Conn) (bool, error) {
+func inspectEnrollmentIndex(ctx context.Context, q queryRower) (bool, error) {
 	var ddl string
-	err := conn.QueryRowContext(ctx, `SELECT sql FROM main.sqlite_schema WHERE type='index' AND name='idx_mrsn_enrollment_status_expiry' COLLATE NOCASE`).Scan(&ddl)
+	err := q.QueryRowContext(ctx, `SELECT sql FROM main.sqlite_schema WHERE type='index' AND name='idx_mrsn_enrollment_status_expiry' COLLATE NOCASE`).Scan(&ddl)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -771,6 +856,13 @@ func (s *SQLiteStore) Get(id string) (Request, error) {
 	if err != nil {
 		return Request{}, fmt.Errorf("read enrollment request: %w", err)
 	}
+	return decodeRequestRow(id, status, payload, hash, expires, created, setupKey)
+}
+
+// decodeRequestRow is everything Get checks of a stored row, after its columns were read: the
+// payload has to agree with the columns that only Create writes, a live request has to have a
+// valid device key, and the token hash has to be what the column is checked to hold.
+func decodeRequestRow(id string, status Status, payload string, hash any, expires, created, setupKey string) (Request, error) {
 	r, keyEncoded, err := decodeStoredRequest(payload)
 	if err != nil {
 		return Request{}, err
@@ -804,44 +896,48 @@ func (s *SQLiteStore) Get(id string) (Request, error) {
 }
 
 // List returns every request, the oldest first; two created at the same instant are ordered by
-// ID. It reads the IDs and then each request through Get, so that a row is checked exactly as
-// Get checks it: a row that Get refuses is an error, and never a request left out.
+// ID. The requests are read by one statement, so they are one state of the store. Each row is
+// checked exactly as Get checks it: a row that Get refuses is an error, and never a request left
+// out. List reads whatever schema the database has; a reader that needs the current one reads
+// through ReadCurrent.
 func (s *SQLiteStore) List() ([]Request, error) {
-	ids, err := s.requestIDs()
+	var out []Request
+	err := inOneRead(s.db, func(ctx context.Context, q queryer) (err error) {
+		out, err = readAll(ctx, q)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	out := make([]Request, 0, len(ids))
-	for _, id := range ids {
-		r, err := s.Get(id)
+	return out, nil
+}
+
+// readAll reads every request through q, in the order of List, and checks each row as Get does.
+func readAll(ctx context.Context, q queryer) ([]Request, error) {
+	rows, err := q.QueryContext(ctx, listSQL)
+	if err != nil {
+		return nil, fmt.Errorf("list enrollment requests: %w", err)
+	}
+	defer rows.Close()
+	var out []Request
+	for rows.Next() {
+		var id string
+		var status Status
+		var payload, expires, created, setupKey string
+		var hash any
+		if err := rows.Scan(&id, &status, &payload, &hash, &expires, &created, &setupKey); err != nil {
+			return nil, fmt.Errorf("read an enrollment request: %w", err)
+		}
+		r, err := decodeRequestRow(id, status, payload, hash, expires, created, setupKey)
 		if err != nil {
 			return nil, fmt.Errorf("enrollment request %s: %w", id, err)
 		}
 		out = append(out, r)
 	}
-	return out, nil
-}
-
-// requestIDs returns the IDs of every request in the order of List. The rows are closed before
-// it returns, so that nothing is held open while Get reads each request.
-func (s *SQLiteStore) requestIDs() ([]string, error) {
-	rows, err := s.db.Query(listIDsSQL)
-	if err != nil {
-		return nil, fmt.Errorf("list enrollment requests: %w", err)
-	}
-	defer rows.Close()
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, fmt.Errorf("read the ID of an enrollment request: %w", err)
-		}
-		ids = append(ids, id)
-	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("list enrollment requests: %w", err)
 	}
-	return ids, nil
+	return out, nil
 }
 
 func (s *SQLiteStore) CompareAndSwap(id string, expected Status, next Request) error {
