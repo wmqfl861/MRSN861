@@ -16,23 +16,29 @@ const usage = `usage: mrsn <command> [arguments]
 
   mrsn policy validate [--inventory inventory.json --regions regions.json] <policy.json>
   mrsn policy evaluate [--inventory inventory.json --regions regions.json] <policy.json> <context.json> <destination.json>
+  mrsn inventory reconcile --inventory inventory.json --regions regions.json --enrollment-db enrollment.db
   mrsn substrate doctor -url <https base URL of the NetBird management API>
 
 mrsn policy validates a JSON routing policy and, for a device and a destination, evaluates it.
   It does not modify routes or firewalls, call NetBird or proxy traffic. eval is the short
   spelling of evaluate.
+mrsn inventory reconcile checks that the inventory and the enrollment records agree, and
+  prints the report as JSON. It reads the enrollment database and changes nothing in it.
 mrsn substrate doctor checks, without changing anything on it, that a NetBird instance is in
   the state MRSN relies on. The API token is read from the NETBIRD_API_TOKEN environment
   variable and must belong to an admin or an owner.
 
-Exit codes: mrsn policy exits with 2 on a usage error or an invalid input. mrsn substrate
-doctor exits with 0 when every check passed, 1 when a check failed or could not be verified,
-and 2 on a usage error.
+Exit codes: mrsn policy exits with 2 on a usage error or an invalid input. mrsn inventory
+reconcile exits with 0 when the two agree, 1 when they do not, and 2 on a usage error or an
+input that could not be read. mrsn substrate doctor exits with 0 when every check passed, 1
+when a check failed or could not be verified, and 2 on a usage error.
 `
 
 const (
 	policyCommand = "mrsn policy"
 	doctorCommand = "mrsn substrate doctor"
+	// exitPassed is 0.
+	exitNotPassed = 1
 	exitUsage     = 2
 )
 
@@ -58,6 +64,14 @@ func run(args []string, cmd command) int {
 		return 0
 	case "policy":
 		return policycheck.Run(policyCommand, args[1:], cmd.stdout, cmd.stderr)
+	case "inventory":
+		if len(args) < 2 {
+			return usageError(cmd.stderr, "mrsn: inventory requires reconcile")
+		}
+		if args[1] != "reconcile" {
+			return usageError(cmd.stderr, "mrsn: unknown inventory subcommand %q", args[1])
+		}
+		return reconcileInventory(args[2:], cmd)
 	case "substrate":
 		if len(args) < 2 {
 			return usageError(cmd.stderr, "mrsn: substrate requires doctor")
