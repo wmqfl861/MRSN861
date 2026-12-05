@@ -150,12 +150,12 @@ type queryer interface {
 // service changes, adds or removes meanwhile is seen before or after the change, never one row
 // from before the change with another from after it.
 //
-// The database has to be as Init leaves the current one: the version marker says so, and the
-// request table and the index are the ones the store writes. A database at another version is
-// not read, because its records do not mean what the current ones do. A request table that is
-// not the real one is not read either: its rows might all pass by never being read, and answer
-// with an empty store. A row is checked exactly as Get checks it, so a row that Get refuses is
-// an error and never a request left out.
+// The database has to be one Init leaves alone: the version marker says 3, and the request
+// table, the audit table and the index are the ones the store writes. A database at another
+// version is not read, because its records do not mean what the current ones do. A request
+// table that is not the real one is not read either: its rows might all pass by never being
+// read, and answer with an empty store. A row is checked exactly as Get checks it, so a row that
+// Get refuses is an error and never a request left out.
 func ReadCurrent(db *sql.DB) ([]Request, error) {
 	if db == nil {
 		return nil, fmt.Errorf("%w: database connection is required", ErrInvalidInput)
@@ -192,7 +192,9 @@ func inOneRead(db *sql.DB, read func(ctx context.Context, q queryer) error) erro
 	return nil
 }
 
-// checkCurrentSchema is Init's inspection of a database at the current version, read-only.
+// checkCurrentSchema is Init's inspection of a database at the current version, read-only. It
+// refuses what Init refuses there, and what Init would write to: Init succeeds on a database
+// exactly when it has nothing to change in it, and that is the database this reader reads.
 func checkCurrentSchema(ctx context.Context, q queryRower) error {
 	present, version, err := markerVersion(ctx, q)
 	if err != nil {
@@ -216,6 +218,13 @@ func checkCurrentSchema(ctx context.Context, q queryRower) error {
 		canonicalEnrollmentDDL(`CREATE TABLE "` + enrollmentTable + `" ` + requestColumns):
 	default:
 		return errors.New("the enrollment request table is missing or is not the table the store writes")
+	}
+	audit, err := enrollmentTableDefinition(ctx, q, auditTable)
+	if err != nil {
+		return err
+	}
+	if canonicalEnrollmentDDL(audit) != canonicalEnrollmentDDL(strings.Replace(createAuditSQL, "main.", "", 1)) {
+		return errors.New("the enrollment audit table is missing or is not the table the store writes")
 	}
 	indexPresent, err := inspectEnrollmentIndex(ctx, q)
 	if err != nil {
@@ -821,6 +830,28 @@ func validStoredApproval(r Request) bool {
 		}
 	}
 	return true
+}
+
+// approvalEvidence is what Approve leaves on a request: an actor, roles that were all requested
+// and approved in time. It is the migration's check of an approval without the order of the
+// times, which the service does not hold: see ValidRecord.
+func approvalEvidence(r Request) bool {
+	if strings.TrimSpace(r.ApprovedBy) == "" || !beforeDeadline(r.ApprovedAt, r.ExpiresAt) || !validStoredRoles(r.ApprovedRoles) {
+		return false
+	}
+	for _, role := range r.ApprovedRoles {
+		if !slices.Contains(r.RequestedRoles, role) {
+			return false
+		}
+	}
+	return true
+}
+
+// beforeDeadline reports that a transition has a time, and that the time is before the request
+// expired. Approve and Consume expire a request whose deadline has passed instead, so no
+// approval and no redemption is ever stored at or after it.
+func beforeDeadline(at *time.Time, deadline time.Time) bool {
+	return at != nil && !at.IsZero() && at.Before(deadline)
 }
 
 func enrollmentTimeInRange(at *time.Time, start, end time.Time) bool {

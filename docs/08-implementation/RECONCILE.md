@@ -24,7 +24,7 @@ A device is authorized by its `ACTIVE` request only. A request that is pending, 
 - A device whose requests all ended, and that the inventory does not list, has no local `ACTIVE` authorization, and is not reported. That is all it has: the check does not prove that the cleanup of its substrate resources ran.
 - A finding names the device and says what the two records state: the role or the count in question. It carries nothing else of an enrollment record, not the ID of a request, not a label, a fingerprint, a key, a setup key or a peer.
 - The findings are in one order, by kind, then device, then message, whatever order the records list their roles in or come in themselves.
-- A record has to be one the enrollment lifecycle could have written (`enrollment.ValidRecord`). One that is not makes the check fail: its status and its roles are not evidence, and a report of agreement made from it would be a false assurance. The command then exits with 2 and names the record. This holds for a record of a device the inventory does not list as much as for any other.
+- A record has to be one the enrollment lifecycle could have written (`enrollment.ValidRecord`). One that is not makes the check fail: its status and its roles are not evidence, and a report of agreement made from it would be a false assurance. The command then exits with 2 and names the record. This holds for a record of a device the inventory does not list as much as for any other. What the service writes is never refused for it, not even a record whose stored times run backwards, which a clock that stepped back can leave.
 - A store that cannot be read completely is an error and not a shorter report. A check that passed on the part it could read would be a false assurance.
 
 ## Command
@@ -63,7 +63,7 @@ The enrollment database is opened to read, with `enrollment.OpenSQLiteReadOnly`:
 
 The requests are read with `enrollment.ReadCurrent`, and the command reads them through nothing else:
 
-- The database has to be as `Init` leaves the current one: the version marker is there and says 3, the request table is the one the store writes, and the expiry index is in place. A database at another version is refused. The command does not upgrade it: that is the enrollment service's to do (`Init`). A marker of the current version over a request table that is not the real one is refused as well: nothing would be wrong with the version, and the table would answer with an empty store.
+- The database has to be one `Init` leaves alone: the version marker is there and says 3, the request table and the audit table are the ones the store writes, and the expiry index is in place. A database at another version is refused. The command does not upgrade it: that is the enrollment service's to do (`Init`). A marker of the current version over a request table that is not the real one is refused as well: nothing would be wrong with the version, and the table would answer with an empty store.
 - Everything is one state of the store. The checks of the schema and the one statement that reads every row share one read transaction. A request that the service changes, adds or removes meanwhile is seen before or after the change, never one row from before the change with another from after it.
 - The rows are ordered by `created_at`, then by ID, and each is decoded and checked exactly as `Get` checks it. A row that `Get` refuses is an error and never a request left out.
 - A store that `Init` upgraded from an earlier version is read like one born at the current one.

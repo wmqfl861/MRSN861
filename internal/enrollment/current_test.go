@@ -17,6 +17,7 @@ import (
 var (
 	currentTableDDL  = "CREATE TABLE " + enrollmentTable + " " + requestColumns
 	currentMarkerDDL = strings.Replace(createVersionSQL, "main.", "", 1)
+	currentAuditDDL  = strings.Replace(createAuditSQL, "main.", "", 1)
 )
 
 // aDatabaseWith builds a database from raw DDL and leaves it closed.
@@ -46,6 +47,25 @@ func readThroughReadOnly(t *testing.T, path string) ([]Request, error) {
 	return ReadCurrent(db)
 }
 
+// initThroughReadOnly is Init's own verdict on a database, taken read-only. SQLite lets a
+// transaction that writes nothing begin on a read-only connection, so Init succeeds exactly
+// when it has nothing to write: the database is as the current schema leaves it. On any other
+// database it fails, on its own refusal or at its first write.
+func initThroughReadOnly(t *testing.T, path string) error {
+	t.Helper()
+	db, err := OpenSQLiteReadOnly(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store, err := NewSQLiteStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store.Init()
+}
+
+// fileModTime is when the file was last changed.
 func fileModTime(t *testing.T, path string) (at time.Time) {
 	t.Helper()
 	info, err := os.Stat(path)
@@ -67,14 +87,19 @@ func TestReadCurrentRefusesAMarkerOverAnIncompleteTable(t *testing.T) {
 	if err == nil || requests != nil || !strings.Contains(err.Error(), "the enrollment request table is missing or is not the table the store writes") {
 		t.Errorf("want an error about the request table and no list, got %+v, %v", requests, err)
 	}
+	if err := initThroughReadOnly(t, path); err == nil {
+		t.Error("Init refuses this database too: a reader must not take what the service does not")
+	}
 	if after, afterAt := fileDigest(t, path), fileModTime(t, path); after != before || !afterAt.Equal(beforeAt) {
 		t.Error("the file changed")
 	}
 }
 
 // A database that is not as Init leaves the current one is not read: its version, its marker
-// table, its request table and its index are checked as Init checks them, and each refusal
-// leaves the file as it found it.
+// table, its request table, its audit table and its index are checked as Init checks them. The
+// refusals are Init's own. On every one of these databases Init fails as well, taken read-only,
+// where it succeeds exactly on a database that it has nothing to write to. Each refusal leaves
+// the file as it found it.
 func TestReadCurrentRefusesADatabaseThatIsNotAsInitLeavesIt(t *testing.T) {
 	const marker3 = `INSERT INTO mrsn_enrollment_schema_version VALUES (3)`
 	cases := map[string]struct {
@@ -111,14 +136,20 @@ func TestReadCurrentRefusesADatabaseThatIsNotAsInitLeavesIt(t *testing.T) {
 		"no request table": {
 			[]string{currentMarkerDDL, marker3},
 			"the enrollment request table is missing or is not the table the store writes"},
+		"no audit table": {
+			[]string{currentTableDDL, currentMarkerDDL, marker3, enrollmentIndexSQL},
+			"the enrollment audit table is missing or is not the table the store writes"},
+		"an audit table of another shape": {
+			[]string{currentTableDDL, currentMarkerDDL, marker3, enrollmentIndexSQL, `CREATE TABLE mrsn_enrollment_legacy_audit (id TEXT PRIMARY KEY NOT NULL, note TEXT NOT NULL)`},
+			"the enrollment audit table is missing or is not the table the store writes"},
 		"no expiry index": {
-			[]string{currentTableDDL, currentMarkerDDL, marker3},
+			[]string{currentTableDDL, currentMarkerDDL, marker3, currentAuditDDL},
 			"the enrollment expiry index is missing"},
 		"an expiry index of another definition": {
-			[]string{currentTableDDL, currentMarkerDDL, marker3, `CREATE INDEX idx_mrsn_enrollment_status_expiry ON mrsn_enrollment_requests(status)`},
+			[]string{currentTableDDL, currentMarkerDDL, marker3, currentAuditDDL, `CREATE INDEX idx_mrsn_enrollment_status_expiry ON mrsn_enrollment_requests(status)`},
 			"unexpected definition for the enrollment expiry index"},
 		"a trigger on the marker table": {
-			[]string{currentTableDDL, currentMarkerDDL, marker3, enrollmentIndexSQL, `CREATE TRIGGER marker_trigger BEFORE UPDATE ON mrsn_enrollment_schema_version BEGIN SELECT 1; END`},
+			[]string{currentTableDDL, currentMarkerDDL, marker3, currentAuditDDL, enrollmentIndexSQL, `CREATE TRIGGER marker_trigger BEFORE UPDATE ON mrsn_enrollment_schema_version BEGIN SELECT 1; END`},
 			"unexpected trigger on mrsn_enrollment_schema_version"},
 	}
 	for name, tc := range cases {
@@ -128,6 +159,9 @@ func TestReadCurrentRefusesADatabaseThatIsNotAsInitLeavesIt(t *testing.T) {
 			requests, err := readThroughReadOnly(t, path)
 			if err == nil || requests != nil || !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("want an error saying %q and no list, got %+v, %v", tc.want, requests, err)
+			}
+			if err := initThroughReadOnly(t, path); err == nil {
+				t.Error("Init has nothing to write to this database, so the reader refused a store the service would have taken")
 			}
 			if after, afterAt := fileDigest(t, path), fileModTime(t, path); after != before || !afterAt.Equal(beforeAt) {
 				t.Error("the file changed")
@@ -167,6 +201,11 @@ func TestReadCurrentReadsWhatTheServiceWrote(t *testing.T) {
 	assertListed(t, requests, nil, requestLister(want), want)
 	if after, afterAt := fileDigest(t, path), fileModTime(t, path); after != before || !afterAt.Equal(beforeAt) {
 		t.Error("the file changed")
+	}
+	// The other side of the rule: a database the service wrote and left current is one that
+	// Init has nothing to write to, and one this reader takes.
+	if err := initThroughReadOnly(t, path); err != nil {
+		t.Errorf("a store the service wrote is one Init leaves alone: %v", err)
 	}
 
 	if _, err := ReadCurrent(nil); !errors.Is(err, ErrInvalidInput) {
@@ -267,6 +306,9 @@ func TestReadCurrentReadsAStoreThatInitUpgraded(t *testing.T) {
 			requests, err := readThroughReadOnly(t, path)
 			if err != nil {
 				t.Fatalf("ReadCurrent after the upgrade: %v", err)
+			}
+			if err := initThroughReadOnly(t, path); err != nil {
+				t.Errorf("Init has nothing to write to the store it upgraded: %v", err)
 			}
 			if len(requests) != len(want) {
 				t.Fatalf("read %d requests, the upgraded store has %d", len(requests), len(want))

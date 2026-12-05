@@ -603,9 +603,14 @@ func normalizeRoles(roles []string) ([]string, error) {
 // quarantine, is judged by its status alone: it authorizes nothing, and the migration keeps such
 // records as it finds them. A request that is pending, approved, provisioning or active has to
 // carry the device, the key and the roles the issue bound it to, and no evidence beyond what
-// its status has reached: an approval has an approver, a time and roles that were all requested;
-// a redemption came after the approval and before the deadline; an activation has a bound setup
-// key and a committed peer.
+// its status has reached: an approval has an approver, roles that were all requested, and a
+// time before the deadline; a redemption has a time before the deadline; an activation has a
+// bound setup key and a committed peer.
+//
+// The times of two transitions are not compared with each other. The service takes each from
+// its caller and holds it to the deadline alone, so a service on two hosts, or one whose clock
+// stepped back, can leave an approval stored as earlier than the issue, or a redemption
+// earlier than the approval. That is a record the lifecycle wrote.
 func ValidRecord(r Request) error {
 	invalid := func(what string) error {
 		return fmt.Errorf("%w: request %s of device %s: %s", ErrInvalidInput, r.ID, r.DeviceID, what)
@@ -629,7 +634,8 @@ func ValidRecord(r Request) error {
 	if !validEnrollmentTTL(r.ExpiresAt.Sub(r.CreatedAt)) {
 		return invalid("lifetime is not one the issue allows")
 	}
-	approval := validStoredApproval(r)
+	approval := approvalEvidence(r)
+	redeemed := beforeDeadline(r.ConsumedAt, r.ExpiresAt)
 	switch r.Status {
 	case StatusPending:
 		if r.ApprovedAt != nil || r.ApprovedBy != "" || len(r.ApprovedRoles) != 0 || r.ConsumedAt != nil || r.ActivatedAt != nil ||
@@ -647,7 +653,7 @@ func ValidRecord(r Request) error {
 		if !approval {
 			return invalid("approval is not evidence the service records")
 		}
-		if !enrollmentTimeInRange(r.ConsumedAt, *r.ApprovedAt, r.ExpiresAt) {
+		if !redeemed {
 			return invalid("redemption is not evidence the service records")
 		}
 		if r.ActivatedAt != nil || r.SubstratePeerID != "" {
@@ -657,7 +663,7 @@ func ValidRecord(r Request) error {
 		if !approval {
 			return invalid("approval is not evidence the service records")
 		}
-		if !enrollmentTimeInRange(r.ConsumedAt, *r.ApprovedAt, r.ExpiresAt) {
+		if !redeemed {
 			return invalid("redemption is not evidence the service records")
 		}
 		if r.ActivatedAt == nil || !idPattern.MatchString(r.SubstrateSetupKeyID) || !idPattern.MatchString(r.SubstratePeerID) {

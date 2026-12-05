@@ -163,6 +163,32 @@ func TestEveryRecordTheLifecycleWritesIsValid(t *testing.T) {
 	}
 }
 
+// The service takes the time of every transition from its caller, and holds it to one thing
+// only: it is before the deadline. It never compares it with the time of an earlier transition.
+// A service on two hosts, or one whose clock stepped back, can therefore leave an approval
+// stored as earlier than the issue, or a redemption earlier than the approval. That is a record
+// the lifecycle wrote, and a reader that refused it would refuse a real store for a clock.
+func TestTimesTheServiceDoesNotOrderAreNotOrderedByTheReader(t *testing.T) {
+	store, s, ticket, issuedAt := issued(t)
+	back := issuedAt.Add(-time.Minute)
+	approved(t, s, ticket, back)                      // a minute before the issue, by the clock
+	redeemed(t, s, ticket, back.Add(-time.Minute))    // two minutes before it
+	activated(t, s, ticket, back.Add(-2*time.Minute)) // three
+	if err := ValidRecord(stored(t, store, ticket.Request.ID)); err != nil {
+		t.Fatalf("the service wrote this record, and the reader has to take it: %v", err)
+	}
+
+	// The deadline is the one time the service holds a transition to. A request whose deadline
+	// has passed is expired before it is approved, so no approval is ever stored at it.
+	pendingStore, pendingService, pending, _ := issued(t)
+	if _, err := pendingService.Approve(pending.Request.ID, pending.Request.DeviceKeyFingerprint, owner, pending.Request.ExpiresAt); !errors.Is(err, ErrExpired) {
+		t.Fatalf("an approval at the deadline: want ErrExpired, got %v", err)
+	}
+	if got := stored(t, pendingStore, pending.Request.ID); got.Status != StatusExpired || got.ApprovedAt != nil {
+		t.Errorf("the request expired instead: %+v", got)
+	}
+}
+
 // An ACTIVE record is the evidence that the device is enrolled. It has to carry the whole
 // chain: who approved which roles, when the device redeemed the token with its key, and which
 // key and peer the activation committed.
@@ -172,14 +198,24 @@ func TestAnActiveRecordNeedsItsWholeChainOfEvidence(t *testing.T) {
 		breakIt func(*Request)
 		wantErr string
 	}{
-		"no approver":                    {func(r *Request) { r.ApprovedBy = "" }, "approval"},
-		"no approval time":               {func(r *Request) { r.ApprovedAt = nil }, "approval"},
-		"no approved roles":              {func(r *Request) { r.ApprovedRoles = nil }, "approval"},
-		"a role that was not requested":  {func(r *Request) { r.ApprovedRoles = []string{"PEER", "ROUTING_PEER"} }, "approval"},
-		"PEER not approved":              {func(r *Request) { r.ApprovedRoles = []string{"EGRESS"} }, "approval"},
-		"an approval before the issue":   {func(r *Request) { at := active.CreatedAt.Add(-time.Minute); r.ApprovedAt = &at }, "approval"},
-		"no redemption":                  {func(r *Request) { r.ConsumedAt = nil }, "redemption"},
-		"redeemed before the approval":   {func(r *Request) { at := active.CreatedAt.Add(-time.Second); r.ConsumedAt = &at }, "redemption"},
+		"no approver":                   {func(r *Request) { r.ApprovedBy = "" }, "approval"},
+		"no approval time":              {func(r *Request) { r.ApprovedAt = nil }, "approval"},
+		"no approved roles":             {func(r *Request) { r.ApprovedRoles = nil }, "approval"},
+		"a role that was not requested": {func(r *Request) { r.ApprovedRoles = []string{"PEER", "ROUTING_PEER"} }, "approval"},
+		"PEER not approved":             {func(r *Request) { r.ApprovedRoles = []string{"EGRESS"} }, "approval"},
+		"an approval at the deadline":   {func(r *Request) { at := active.ExpiresAt; r.ApprovedAt = &at }, "approval"},
+		"an approval after the deadline": {func(r *Request) {
+			at := active.ExpiresAt.Add(time.Nanosecond)
+			r.ApprovedAt = &at
+		}, "approval"},
+		"an approval without a time":   {func(r *Request) { at := time.Time{}; r.ApprovedAt = &at }, "approval"},
+		"no redemption":                {func(r *Request) { r.ConsumedAt = nil }, "redemption"},
+		"a redemption at the deadline": {func(r *Request) { at := active.ExpiresAt; r.ConsumedAt = &at }, "redemption"},
+		"a redemption after the deadline": {func(r *Request) {
+			at := active.ExpiresAt.Add(time.Nanosecond)
+			r.ConsumedAt = &at
+		}, "redemption"},
+		"a redemption without a time":    {func(r *Request) { at := time.Time{}; r.ConsumedAt = &at }, "redemption"},
 		"no activation":                  {func(r *Request) { r.ActivatedAt = nil }, "activation"},
 		"no setup key":                   {func(r *Request) { r.SubstrateSetupKeyID = "" }, "activation"},
 		"a setup key of another shape":   {func(r *Request) { r.SubstrateSetupKeyID = "not a key" }, "activation"},
