@@ -57,8 +57,9 @@ The inventory and the region registry are read with `inventory.LoadFiles`, as `m
 The enrollment database is opened to read, with `enrollment.OpenSQLiteReadOnly`:
 
 - A path without a database is an error, and the file is not created. A directory is refused.
-- Every write through the connection fails.
-- The database file is left as it is: its bytes, its modification time and its journal mode. Its directory is not guaranteed to be left as it is. A database in the write-ahead log mode is opened as one, and SQLite creates the two side files that any reader of such a database uses, `enrollment.db-wal` and `enrollment.db-shm`, next to it, and leaves them there. The reader writes nothing ahead, so they hold no request of their own. Where nothing may be written next to the database, the command has to read a copy of it.
+- Every write to the database through the connection fails. `mode=ro` protects the database file; it is no promise about the directory, which the side files described next may change.
+- The database file is left as it is: its bytes, its modification time and its journal mode. Its directory is not guaranteed to be left as it is. A database in the write-ahead log mode is opened as one, and SQLite uses the two side files that any reader of such a database needs, `enrollment.db-wal` and `enrollment.db-shm`, next to it. Beside a database the service left closed, the command creates them and leaves them there, and writes nothing ahead.
+- Where nothing may be written next to the database, read a copy of it, and take the copy with SQLite's own backup: the `.backup` command of the `sqlite3` shell, or `VACUUM INTO`. Copying the database file alone is not safe while the service runs. The log holds what the service committed since its last checkpoint, the file alone holds the state before that, and a copy of it passes every check of the schema and reports a state the store no longer has, with nothing to show for it. The file alone is the store once the service has closed the database.
 - That the path is a regular file is checked before the database is opened. The check follows a symbolic link.
 
 The requests are read with `enrollment.ReadCurrent`, and the command reads them through nothing else:

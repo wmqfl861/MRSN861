@@ -67,12 +67,19 @@ func OpenSQLite(path string) (*sql.DB, error) {
 // nothing in it: not the journal mode, which the opener of the service sets, and not the schema.
 // It is for a command that only inspects the store.
 //
-// What that means is exact. The database file is left as it is, and every write through the
-// connection fails. Its directory is not guaranteed to be left as it is: a database in the
-// write-ahead log mode is opened as one, and SQLite creates the two side files that any reader
-// of such a database uses, the log and its index, next to it, and leaves them there. The reader
-// writes nothing ahead, so the log holds no frame of its own. Where nothing may be written next
-// to the database, read a copy of it.
+// What that means is exact. The database file is left as it is, and every write to the
+// database through the connection fails: mode=ro protects the database file. It is no promise
+// about the directory, which the side files below may change, and it says nothing about a TEMP
+// database of the connection's own, which nothing here creates. A database in the write-ahead
+// log mode is opened as one, and SQLite uses, and may create, the two side files that any reader
+// of such a database needs, the log and its index, next to it. Beside a database the service
+// left closed the reader creates them and leaves them there, and writes nothing ahead; beside a
+// database the service is writing to, they are the service's and the reader reads through them.
+//
+// Where nothing may be written next to the database, read a copy of it, and take the copy with
+// SQLite's own backup. The database file alone is not the store while the service runs: the log
+// holds what was committed since the last checkpoint, and a copy of the file alone reports a
+// state the store no longer has, with nothing to show for it.
 //
 // A path without a database is an error that matches os.ErrNotExist; a directory is refused.
 // That the path is a regular file is checked before the database is opened, and the check

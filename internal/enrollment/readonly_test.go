@@ -239,6 +239,96 @@ func TestInitCannotUpgradeThroughTheReadOnlyConnection(t *testing.T) {
 	}
 }
 
+// What opening a database to read touches was said for one situation, and holds there: the
+// service closed cleanly, and nothing was left beside the database.
+//
+// It does not describe a database the service is writing to. A database in the write-ahead log
+// mode keeps what was committed since the last checkpoint in the log, and the database file
+// behind still holds the earlier state. A copy of that file alone is not a copy of the store.
+// It passes every check of the schema, and answers with a state the store no longer has. This
+// is why a copy to read, where nothing may be written beside the database, is taken with
+// SQLite's own backup, which reads the log with the file; and why the file alone is the store
+// only once the service has closed the database.
+func TestACopyOfTheDatabaseFileAloneIsNotTheStore(t *testing.T) {
+	path := sqlitePath(t)
+	service, err := OpenSQLite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	writer, err := NewSQLiteStore(service)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Init(); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Create(testRequest("r1", StatusActive)); err != nil {
+		t.Fatal(err)
+	}
+	// A checkpoint carries what was committed into the database file. The file is now the store.
+	if _, err := service.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		t.Fatal(err)
+	}
+	// The service commits a revocation. It is in the log; the file still says ACTIVE.
+	current, err := writer.Get("r1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	current.Status = StatusRevoked
+	if err := writer.CompareAndSwap("r1", StatusActive, current); err != nil {
+		t.Fatal(err)
+	}
+
+	// The file, copied as an operator copies it who stops nothing.
+	fileAlone := filepath.Join(t.TempDir(), "enrollment.db")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fileAlone, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	status := func(path string) Status {
+		t.Helper()
+		requests, err := readThroughReadOnly(t, path)
+		if err != nil || len(requests) != 1 {
+			t.Fatalf("%s: read %+v, %v", path, requests, err)
+		}
+		return requests[0].Status
+	}
+	if got := status(path); got != StatusRevoked {
+		t.Fatalf("the store revoked the request, and reads %s", got)
+	}
+	if got := status(fileAlone); got != StatusActive {
+		t.Fatalf("the copy of the file alone reads %s; the hazard this test documents is gone, and the documents with it", got)
+	}
+
+	// SQLite's own copy reads the log with the file.
+	backup := filepath.Join(t.TempDir(), "enrollment.db")
+	if _, err := service.Exec(`VACUUM INTO ?`, backup); err != nil {
+		t.Fatalf("VACUUM INTO, the way SQLite copies a database: %v", err)
+	}
+	if got := status(backup); got != StatusRevoked {
+		t.Errorf("the backup reads %s, want the state of the store", got)
+	}
+
+	// Once the service has closed the database, the file alone is the store.
+	if err := service.Close(); err != nil {
+		t.Fatal(err)
+	}
+	closed := filepath.Join(t.TempDir(), "enrollment.db")
+	if b, err = os.ReadFile(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(closed, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := status(closed); got != StatusRevoked {
+		t.Errorf("a copy of the file after the service closed the database reads %s, want the state of the store", got)
+	}
+}
+
 // A database the service never initialized is not read. After Init it is, through the service's
 // own connection and through the read-only one alike, and reading it changes nothing.
 func TestReadCurrentNeedsTheServiceToHaveInitialized(t *testing.T) {
@@ -295,9 +385,12 @@ func TestReadCurrentNeedsTheServiceToHaveInitialized(t *testing.T) {
 // Opening a WAL database to read it does not change the database file: not its bytes, not its
 // modification time, not its journal mode. It is still a WAL database being opened, so SQLite
 // creates the two side files that any reader of a WAL database uses, the write-ahead log and its
-// index, next to it. They hold no request of their own: everything they mirror is in the
-// database file. This is what the read-only guarantee means, and no more: the file is left
+// index, next to it. This is what the read-only guarantee means, and no more: the file is left
 // alone, its directory may gain the two side files.
+//
+// This is a database the service closed cleanly, which left nothing beside it, and one reader.
+// The log stays empty because nobody writes: a database the service is writing to keeps what was
+// committed in its log, and the reader reads through it. That case is the next test.
 func TestWhatOpeningToReadTouches(t *testing.T) {
 	for _, mode := range []string{"wal", "delete"} {
 		t.Run(mode, func(t *testing.T) {
