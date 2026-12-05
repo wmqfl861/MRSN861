@@ -69,6 +69,10 @@ func reconcileInventory(args []string, cmd command) int {
 // readAndCheck reads the enrollment database as it is and compares it with the inventory. The
 // database has to exist and to be at the schema version the store reads: this command does not
 // create it and does not upgrade it, because that is the enrollment service's to do.
+//
+// Every record is one the enrollment lifecycle could have written before it is used as
+// evidence. A store that cannot be read completely, or a record that cannot be, is an error
+// and never a report.
 func readAndCheck(inv *inventory.Inventory, dbPath string) (reconcile.Report, error) {
 	db, err := enrollment.OpenSQLiteReadOnly(dbPath)
 	if err != nil {
@@ -86,7 +90,11 @@ func readAndCheck(inv *inventory.Inventory, dbPath string) (reconcile.Report, er
 	if err != nil {
 		return reconcile.Report{}, err
 	}
-	report, err := reconcile.Check(inv, store)
+	records, err := store.List()
+	if err != nil {
+		return reconcile.Report{}, fmt.Errorf("the enrollment database %s: %w", dbPath, err)
+	}
+	report, err := reconcile.Check(inv, records)
 	if err != nil {
 		return reconcile.Report{}, fmt.Errorf("the enrollment database %s: %w", dbPath, err)
 	}

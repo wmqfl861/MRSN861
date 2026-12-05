@@ -7,8 +7,9 @@
 // with an approved, active request that the inventory does not list holds access the desired
 // state does not describe.
 //
-// The check reads both and reports. It changes nothing: not the inventory, not the store, not
-// the substrate.
+// Check compares the two and reports. It reads no store and changes nothing: the caller hands it
+// the records of one state of the store, which enrollment.ReadCurrent reads, and the records
+// have to be ones the enrollment lifecycle could have written.
 package reconcile
 
 import (
@@ -25,7 +26,7 @@ import (
 type Kind string
 
 const (
-	// NotEnrolled: the inventory gives the device roles, and the store has no request for it.
+	// NotEnrolled: the inventory gives the device roles, and there is no request for it.
 	NotEnrolled Kind = "NOT_ENROLLED"
 	// NotActive: the inventory gives the device roles, and no request for it is ACTIVE. A
 	// request that is pending, provisioning or ended authorizes nothing. A record in the
@@ -43,8 +44,9 @@ const (
 	NotInInventory Kind = "NOT_IN_INVENTORY"
 )
 
-// Finding is one disagreement. It names the device and says what the two records state. It
-// carries no part of an enrollment record.
+// Finding is one disagreement. It names the device and says what the two records state: the
+// role or the count in question. It carries nothing else of an enrollment record, not the ID of
+// a request, not a key, a fingerprint, a label or a peer.
 type Finding struct {
 	Kind    Kind   `json:"kind"`
 	Device  string `json:"device"`
@@ -65,24 +67,22 @@ type Report struct {
 // Agree reports that the check made no finding.
 func (r Report) Agree() bool { return len(r.Findings) == 0 }
 
-// Check compares the inventory with every request of the store. It fails when the store cannot
-// be read completely: a check that passed on the part it could read would be a false assurance.
-// A store that changes while it is read gives a report of a moment in between; List reads one
-// request at a time.
-func Check(inv *inventory.Inventory, store enrollment.Lister) (Report, error) {
+// Check compares the inventory with the enrollment records of one state of the store. It fails
+// when a record is not one the enrollment lifecycle could have written: the status and the roles
+// of such a record are not evidence, and answering from them could report agreement where there
+// is none. It also fails without an inventory.
+func Check(inv *inventory.Inventory, records []enrollment.Request) (Report, error) {
 	if inv == nil {
 		return Report{}, errors.New("the inventory is required")
 	}
-	if store == nil {
-		return Report{}, errors.New("the enrollment store is required")
-	}
-	requests, err := store.List()
-	if err != nil {
-		return Report{}, fmt.Errorf("read the enrollment records: %w", err)
+	for _, r := range records {
+		if err := enrollment.ValidRecord(r); err != nil {
+			return Report{}, fmt.Errorf("the enrollment records are not all records the lifecycle could have written: %w", err)
+		}
 	}
 	report := Report{Findings: []Finding{}}
-	byDevice := make(map[string][]enrollment.Request, len(requests))
-	for _, r := range requests {
+	byDevice := make(map[string][]enrollment.Request, len(records))
+	for _, r := range records {
 		byDevice[r.DeviceID] = append(byDevice[r.DeviceID], r)
 		if r.Status == enrollment.StatusActive {
 			report.Active++
@@ -98,7 +98,7 @@ func Check(inv *inventory.Inventory, store enrollment.Lister) (Report, error) {
 		report.Findings = append(report.Findings, unlistedFindings(device, rs)...)
 	}
 	// By kind, then device, then message: the order does not depend on the order in which the
-	// store lists a request's roles or its requests.
+	// records list a request's roles or the requests themselves.
 	slices.SortFunc(report.Findings, func(a, b Finding) int {
 		if c := strings.Compare(string(a.Kind), string(b.Kind)); c != 0 {
 			return c
@@ -111,8 +111,8 @@ func Check(inv *inventory.Inventory, store enrollment.Lister) (Report, error) {
 	return report, nil
 }
 
-// deviceFindings compares one device of the inventory with the requests for it, which are in
-// the order of the store: the oldest first.
+// deviceFindings compares one device of the inventory with the requests for it. The order of the
+// requests is the order of the store, the oldest first, when there is one.
 func deviceFindings(d inventory.Device, rs []enrollment.Request) []Finding {
 	roles := strings.Join(d.Roles, ", ")
 	if len(rs) == 0 {
@@ -126,33 +126,34 @@ func deviceFindings(d inventory.Device, rs []enrollment.Request) []Finding {
 	}
 	switch {
 	case len(active) == 0:
-		latest := rs[len(rs)-1]
-		return []Finding{{NotActive, d.ID, fmt.Sprintf("the inventory gives it %s, and no request for it is ACTIVE; the latest one is %s", roles, latest.Status)}}
+		return []Finding{{NotActive, d.ID, fmt.Sprintf("the inventory gives it %s, and no request for it is ACTIVE; the latest one is %s", roles, latestStatus(rs))}}
 	case len(active) > 1:
 		return []Finding{{SeveralActive, d.ID, fmt.Sprintf("ACTIVE requests for it: %d; which one is the device cannot be told", len(active))}}
 	}
-	request := active[0]
-	approved := "no role"
-	if len(request.ApprovedRoles) > 0 {
-		approved = strings.Join(request.ApprovedRoles, ", ")
-	}
+	approved := active[0].ApprovedRoles
 	var findings []Finding
 	for _, role := range d.Roles {
-		if !slices.Contains(request.ApprovedRoles, role) {
-			findings = append(findings, Finding{RoleNotApproved, d.ID, fmt.Sprintf("the inventory gives it %s, and the ACTIVE request %s approved %s", role, request.ID, approved)})
+		if !slices.Contains(approved, role) {
+			findings = append(findings, Finding{RoleNotApproved, d.ID, fmt.Sprintf("the inventory gives it %s, and its ACTIVE request did not approve that role", role)})
 		}
 	}
-	for _, role := range request.ApprovedRoles {
+	for _, role := range approved {
 		if !slices.Contains(d.Roles, role) {
-			findings = append(findings, Finding{RoleNotGiven, d.ID, fmt.Sprintf("the ACTIVE request %s approved %s for it, and the inventory does not give it that role", request.ID, role)})
+			findings = append(findings, Finding{RoleNotGiven, d.ID, fmt.Sprintf("its ACTIVE request approved %s for it, and the inventory does not give it that role", role)})
 		}
 	}
 	return findings
 }
 
+// latestStatus is the status of the request that was issued last. The store lists its requests
+// oldest first; a caller that lists them in another order gives the last of its list.
+func latestStatus(rs []enrollment.Request) enrollment.Status {
+	return rs[len(rs)-1].Status
+}
+
 // unlistedFindings reports a device that has ACTIVE requests and that the inventory does not
-// list. It is reported once. A device whose requests all ended holds nothing, and is not
-// reported.
+// list. It is reported once. A device with no ACTIVE request has no local authorization, and is
+// not reported: that says nothing about whether the substrate resources it once had are gone.
 func unlistedFindings(device string, rs []enrollment.Request) []Finding {
 	active := 0
 	for _, r := range rs {

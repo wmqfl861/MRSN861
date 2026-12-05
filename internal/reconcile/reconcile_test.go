@@ -2,14 +2,14 @@ package reconcile
 
 import (
 	"encoding/json"
-	"errors"
+	"fmt"
 	"os"
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/wmqfl861/MRSN861/internal/enrollment"
+	"github.com/wmqfl861/MRSN861/internal/enrollment/enrollmenttest"
 	"github.com/wmqfl861/MRSN861/internal/inventory"
 	"github.com/wmqfl861/MRSN861/internal/regions"
 )
@@ -24,8 +24,6 @@ const fleet = `{
   ],
   "egress_grants": [{"source": "srv-01", "gateway": "gw-01"}]
 }`
-
-var issued = time.Date(2026, 12, 5, 9, 0, 0, 0, time.UTC)
 
 func testInventory(t *testing.T) *inventory.Inventory {
 	t.Helper()
@@ -48,31 +46,17 @@ func testInventory(t *testing.T) *inventory.Inventory {
 	return inv
 }
 
-// request is an enrollment record as the store keeps it. Without a status it is ACTIVE.
-func request(id, device string, roles []string, status ...enrollment.Status) enrollment.Request {
-	st := enrollment.StatusActive
-	if len(status) > 0 {
-		st = status[0]
-	}
-	return enrollment.Request{ID: id, DeviceID: device, Status: st, ApprovedRoles: roles, RequestedRoles: roles, CreatedAt: issued}
+// othersAgree makes the gateway and the relay of the inventory agree with their records, so that
+// a test can change one device and be answered with one finding.
+func othersAgree(t *testing.T, r *enrollmenttest.Records) {
+	t.Helper()
+	r.Active(t, "gw-01", "EGRESS")
+	r.Active(t, "relay-01", "RELAY")
 }
 
-// storeWith keeps the records, created in the order given, so that the last one is the latest.
-func storeWith(t *testing.T, requests ...enrollment.Request) *enrollment.MemoryStore {
+func check(t *testing.T, records []enrollment.Request) Report {
 	t.Helper()
-	store := enrollment.NewMemoryStore()
-	for i, r := range requests {
-		r.CreatedAt = issued.Add(time.Duration(i) * time.Minute)
-		if err := store.Create(r); err != nil {
-			t.Fatal(err)
-		}
-	}
-	return store
-}
-
-func check(t *testing.T, store enrollment.Lister) Report {
-	t.Helper()
-	report, err := Check(testInventory(t), store)
+	report, err := Check(testInventory(t), records)
 	if err != nil {
 		t.Fatalf("Check: %v", err)
 	}
@@ -89,29 +73,24 @@ func summarized(fs []Finding) []string {
 
 // Every device of the inventory has one ACTIVE request whose approved roles are the roles the
 // inventory gives it. An earlier request that ended does not matter: the ACTIVE one is the
-// evidence, whichever way the roles were listed.
+// evidence, whichever order the roles were listed in.
 func TestAgreement(t *testing.T) {
-	store := storeWith(t,
-		request("r1", "srv-01", []string{"PEER"}),
-		request("r2", "gw-01", []string{"EGRESS", "PEER"}),
-		request("r3", "relay-01", []string{"PEER", "RELAY"}, enrollment.StatusExpired),
-		request("r4", "relay-01", []string{"PEER", "RELAY"}),
-	)
-	report := check(t, store)
+	r := enrollmenttest.New(t)
+	r.Active(t, "srv-01")
+	r.Active(t, "gw-01", "EGRESS")
+	r.Expired(t, "relay-01", "RELAY")
+	r.Active(t, "relay-01", "RELAY")
+	report := check(t, r.All(t))
 	if !report.Agree() || report.Findings == nil {
 		t.Fatalf("want agreement, got %+v", report)
 	}
 	if report.Devices != 3 || report.Active != 3 {
 		t.Errorf("the report counts the devices of the inventory and the ACTIVE requests: %+v", report)
 	}
-	// The report says what disagreed and carries no enrollment record: no token hash, no key.
 	// With nothing to report the findings are an empty list, not null.
 	encoded, err := json.Marshal(report)
 	if err != nil || !strings.Contains(string(encoded), `"findings":[]`) {
 		t.Errorf("a report that agrees encodes an empty list of findings: %s, %v", encoded, err)
-	}
-	if strings.Contains(string(encoded), "token") || strings.Contains(string(encoded), "device_public_key") {
-		t.Errorf("the report must not carry enrollment records: %s", encoded)
 	}
 }
 
@@ -120,40 +99,33 @@ func TestAgreement(t *testing.T) {
 // migration quarantine, which is audit data.
 func TestADeviceWithoutAnActiveRequest(t *testing.T) {
 	cases := map[string]struct {
-		requests []enrollment.Request
-		kind     Kind
-		wantText string
+		write func(t *testing.T, r *enrollmenttest.Records)
+		want  Finding
 	}{
-		"never enrolled":             {nil, NotEnrolled, "the enrollment store has no request for it"},
-		"pending":                    {[]enrollment.Request{request("r1", "srv-01", []string{"PEER"}, enrollment.StatusPending)}, NotActive, "the latest one is PENDING"},
-		"approved, but not redeemed": {[]enrollment.Request{request("r1", "srv-01", []string{"PEER"}, enrollment.StatusApproved)}, NotActive, "the latest one is APPROVED"},
-		"provisioning":               {[]enrollment.Request{request("r1", "srv-01", []string{"PEER"}, enrollment.StatusProvisioning)}, NotActive, "the latest one is PROVISIONING"},
-		"revoked":                    {[]enrollment.Request{request("r1", "srv-01", []string{"PEER"}, enrollment.StatusRevoked)}, NotActive, "the latest one is REVOKED"},
-		"rejected":                   {[]enrollment.Request{request("r1", "srv-01", []string{"PEER"}, enrollment.StatusRejected)}, NotActive, "the latest one is REJECTED"},
-		"expired":                    {[]enrollment.Request{request("r1", "srv-01", []string{"PEER"}, enrollment.StatusExpired)}, NotActive, "the latest one is EXPIRED"},
-		"the latest of two ended requests is named": {[]enrollment.Request{
-			request("r1", "srv-01", []string{"PEER"}, enrollment.StatusExpired),
-			request("r2", "srv-01", []string{"PEER"}, enrollment.StatusRevoked),
-		}, NotActive, "the latest one is REVOKED"},
-		"quarantined by the migration": {[]enrollment.Request{request("r1", "srv-01", []string{"PEER"}, enrollment.StatusLegacyReconciliation)}, NotActive, "the latest one is LEGACY_RECONCILIATION"},
+		"never enrolled":             {func(t *testing.T, r *enrollmenttest.Records) {}, Finding{NotEnrolled, "srv-01", "the inventory gives it PEER, and the enrollment store has no request for it"}},
+		"pending":                    {func(t *testing.T, r *enrollmenttest.Records) { r.Pending(t, "srv-01") }, Finding{NotActive, "srv-01", "the inventory gives it PEER, and no request for it is ACTIVE; the latest one is PENDING"}},
+		"approved, but not redeemed": {func(t *testing.T, r *enrollmenttest.Records) { r.Approved(t, "srv-01") }, Finding{NotActive, "srv-01", "the inventory gives it PEER, and no request for it is ACTIVE; the latest one is APPROVED"}},
+		"provisioning":               {func(t *testing.T, r *enrollmenttest.Records) { r.Provisioning(t, "srv-01") }, Finding{NotActive, "srv-01", "the inventory gives it PEER, and no request for it is ACTIVE; the latest one is PROVISIONING"}},
+		"revoked":                    {func(t *testing.T, r *enrollmenttest.Records) { r.Revoked(t, "srv-01") }, Finding{NotActive, "srv-01", "the inventory gives it PEER, and no request for it is ACTIVE; the latest one is REVOKED"}},
+		"rejected":                   {func(t *testing.T, r *enrollmenttest.Records) { r.Rejected(t, "srv-01") }, Finding{NotActive, "srv-01", "the inventory gives it PEER, and no request for it is ACTIVE; the latest one is REJECTED"}},
+		"expired":                    {func(t *testing.T, r *enrollmenttest.Records) { r.Expired(t, "srv-01") }, Finding{NotActive, "srv-01", "the inventory gives it PEER, and no request for it is ACTIVE; the latest one is EXPIRED"}},
+		"the latest of two ended requests is named": {func(t *testing.T, r *enrollmenttest.Records) {
+			r.Expired(t, "srv-01")
+			r.Revoked(t, "srv-01")
+		}, Finding{NotActive, "srv-01", "the inventory gives it PEER, and no request for it is ACTIVE; the latest one is REVOKED"}},
+		"an earlier request is still pending": {func(t *testing.T, r *enrollmenttest.Records) {
+			r.Pending(t, "srv-01")
+			r.Expired(t, "srv-01")
+		}, Finding{NotActive, "srv-01", "the inventory gives it PEER, and no request for it is ACTIVE; the latest one is EXPIRED"}},
+		"quarantined by the migration": {func(t *testing.T, r *enrollmenttest.Records) { r.Quarantined(t, "srv-01") }, Finding{NotActive, "srv-01", "the inventory gives it PEER, and no request for it is ACTIVE; the latest one is LEGACY_RECONCILIATION"}},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			fs := check(t, storeWith(t, tc.requests...)).Findings
-			// The other two devices were never enrolled.
-			if got, want := summarized(fs), []string{"NOT_ACTIVE srv-01", "NOT_ENROLLED gw-01", "NOT_ENROLLED relay-01"}; tc.kind == NotActive && !reflect.DeepEqual(got, want) {
-				t.Fatalf("findings: got %v, want %v", got, want)
-			}
-			if got, want := summarized(fs), []string{"NOT_ENROLLED gw-01", "NOT_ENROLLED relay-01", "NOT_ENROLLED srv-01"}; tc.kind == NotEnrolled && !reflect.DeepEqual(got, want) {
-				t.Fatalf("findings: got %v, want %v", got, want)
-			}
-			for _, f := range fs {
-				if f.Device != "srv-01" {
-					continue
-				}
-				if f.Kind != tc.kind || !strings.HasPrefix(f.Message, "the inventory gives it PEER, and ") || !strings.HasSuffix(f.Message, tc.wantText) {
-					t.Errorf("want %s saying %q, got %+v", tc.kind, tc.wantText, f)
-				}
+			r := enrollmenttest.New(t)
+			othersAgree(t, r)
+			tc.write(t, r)
+			if got := check(t, r.All(t)).Findings; !reflect.DeepEqual(got, []Finding{tc.want}) {
+				t.Errorf("want exactly %+v, got %+v", tc.want, got)
 			}
 		})
 	}
@@ -163,53 +135,51 @@ func TestADeviceWithoutAnActiveRequest(t *testing.T) {
 // approved is a role without approval; a role the owner approved and the inventory does not
 // give is a role held beyond the desired state.
 func TestRolesThatDisagree(t *testing.T) {
-	fs := check(t, storeWith(t,
-		request("r1", "srv-01", []string{"PEER", "RELAY", "EGRESS"}), // approved more than the inventory gives
-		request("r2", "gw-01", []string{"PEER"}),                     // a gateway whose EGRESS was never approved
-		request("r3", "relay-01", []string{"PEER", "ROUTING_PEER"}),  // one role missing, one extra
-	)).Findings
+	r := enrollmenttest.New(t)
+	r.Active(t, "srv-01", "RELAY", "EGRESS") // approved more than the inventory gives
+	r.Active(t, "gw-01")                     // a gateway whose EGRESS was never approved
+	r.Active(t, "relay-01", "ROUTING_PEER")  // one role missing, one extra
 	want := []Finding{
-		{RoleNotApproved, "gw-01", "the inventory gives it EGRESS, and the ACTIVE request r2 approved PEER"},
-		{RoleNotApproved, "relay-01", "the inventory gives it RELAY, and the ACTIVE request r3 approved PEER, ROUTING_PEER"},
-		{RoleNotGiven, "relay-01", "the ACTIVE request r3 approved ROUTING_PEER for it, and the inventory does not give it that role"},
-		{RoleNotGiven, "srv-01", "the ACTIVE request r1 approved EGRESS for it, and the inventory does not give it that role"},
-		{RoleNotGiven, "srv-01", "the ACTIVE request r1 approved RELAY for it, and the inventory does not give it that role"},
+		{RoleNotApproved, "gw-01", "the inventory gives it EGRESS, and its ACTIVE request did not approve that role"},
+		{RoleNotApproved, "relay-01", "the inventory gives it RELAY, and its ACTIVE request did not approve that role"},
+		{RoleNotGiven, "relay-01", "its ACTIVE request approved ROUTING_PEER for it, and the inventory does not give it that role"},
+		{RoleNotGiven, "srv-01", "its ACTIVE request approved EGRESS for it, and the inventory does not give it that role"},
+		{RoleNotGiven, "srv-01", "its ACTIVE request approved RELAY for it, and the inventory does not give it that role"},
 	}
-	if !reflect.DeepEqual(fs, want) {
-		t.Errorf("findings:\n got %+v\nwant %+v", fs, want)
+	if got := check(t, r.All(t)).Findings; !reflect.DeepEqual(got, want) {
+		t.Errorf("findings:\n got %+v\nwant %+v", got, want)
 	}
 }
 
 // Two ACTIVE requests for one device leave open which of them is the device. That is reported,
 // and the roles are not compared against either.
 func TestSeveralActiveRequestsForOneDevice(t *testing.T) {
-	fs := check(t, storeWith(t,
-		request("r1", "srv-01", []string{"PEER"}),
-		request("r2", "srv-01", []string{"PEER", "EGRESS"}),
-	)).Findings
-	// The other two devices were never enrolled; for srv-01 only the count is reported.
-	if got, want := summarized(fs), []string{"NOT_ENROLLED gw-01", "NOT_ENROLLED relay-01", "SEVERAL_ACTIVE srv-01"}; !reflect.DeepEqual(got, want) {
-		t.Errorf("findings: got %v, want %v", got, want)
+	r := enrollmenttest.New(t)
+	othersAgree(t, r)
+	r.Active(t, "srv-01")
+	r.Active(t, "srv-01", "EGRESS")
+	report := check(t, r.All(t))
+	want := []Finding{{SeveralActive, "srv-01", "ACTIVE requests for it: 2; which one is the device cannot be told"}}
+	if !reflect.DeepEqual(report.Findings, want) {
+		t.Errorf("findings:\n got %+v\nwant %+v", report.Findings, want)
 	}
-	for _, f := range fs {
-		if f.Kind == SeveralActive && f.Message != "ACTIVE requests for it: 2; which one is the device cannot be told" {
-			t.Errorf("the message counts the requests: %q", f.Message)
-		}
+	if report.Active != 4 {
+		t.Errorf("every ACTIVE request is counted, also the ones that cannot be told apart: %+v", report)
 	}
 }
 
 // A device that is ACTIVE on the substrate and that the inventory does not list holds access
 // the desired state does not describe. It is reported once, however many requests are ACTIVE.
-// A device whose requests all ended holds nothing, and is not reported.
+// A device with no ACTIVE request has no local authorization and is not reported.
 func TestAnActiveDeviceTheInventoryDoesNotList(t *testing.T) {
-	report := check(t, storeWith(t,
-		request("r1", "srv-01", []string{"PEER"}),
-		request("r2", "gw-01", []string{"PEER", "EGRESS"}),
-		request("r3", "relay-01", []string{"PEER", "RELAY"}),
-		request("r9", "ghost-01", []string{"PEER"}),
-		request("r10", "ghost-01", []string{"PEER"}),
-		request("r11", "ghost-02", []string{"PEER"}, enrollment.StatusRevoked),
-	))
+	r := enrollmenttest.New(t)
+	othersAgree(t, r)
+	r.Active(t, "srv-01")
+	r.Active(t, "ghost-01")
+	r.Active(t, "ghost-01", "EGRESS")
+	r.Revoked(t, "ghost-02")
+	r.Pending(t, "ghost-03")
+	report := check(t, r.All(t))
 	want := []Finding{{NotInInventory, "ghost-01", "ACTIVE requests for it: 2; the inventory does not list it"}}
 	if !reflect.DeepEqual(report.Findings, want) {
 		t.Errorf("findings:\n got %+v\nwant %+v", report.Findings, want)
@@ -220,52 +190,124 @@ func TestAnActiveDeviceTheInventoryDoesNotList(t *testing.T) {
 	}
 }
 
-// The findings are in one order, whatever order the store lists its records in: by kind, then
-// by device.
+// The findings are in one order, whatever order the records come in: by kind, then device, then
+// message.
 func TestFindingsAreInOneOrder(t *testing.T) {
-	all := []enrollment.Request{
-		request("r1", "ghost-01", []string{"PEER"}),
-		request("r2", "srv-01", []string{"PEER", "EGRESS"}),
-		request("r3", "gw-01", []string{"PEER"}, enrollment.StatusRevoked),
-	}
 	want := []string{"NOT_ACTIVE gw-01", "NOT_ENROLLED relay-01", "NOT_IN_INVENTORY ghost-01", "ROLE_NOT_GIVEN srv-01"}
-	for name, order := range map[string][]int{"as created": {0, 1, 2}, "newest first": {2, 1, 0}, "otherwise": {1, 2, 0}} {
-		var shuffled []enrollment.Request
-		for _, i := range order {
-			shuffled = append(shuffled, all[i])
+	for name, order := range map[string][]int{"as written": {0, 1, 2}, "newest first": {2, 1, 0}, "otherwise": {1, 2, 0}} {
+		t.Run(name, func(t *testing.T) {
+			r := enrollmenttest.New(t)
+			r.Active(t, "ghost-01")
+			r.Active(t, "srv-01", "EGRESS")
+			r.Revoked(t, "gw-01", "EGRESS")
+			all := r.All(t)
+			var shuffled []enrollment.Request
+			for _, i := range order {
+				shuffled = append(shuffled, all[i])
+			}
+			if got := summarized(check(t, shuffled).Findings); !reflect.DeepEqual(got, want) {
+				t.Errorf("got %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// A finding names the device and the role or count in question, and nothing else of a record.
+// Not the ID of a request, not its label, not the fingerprint or the key, not the setup key or
+// the peer. The records here carry values that are easy to tell from everything else.
+func TestTheFindingsCarryNothingOfARecord(t *testing.T) {
+	r := enrollmenttest.New(t)
+	r.Active(t, "ghost-01")
+	r.Active(t, "srv-01", "EGRESS")
+	r.Rejected(t, "gw-01", "EGRESS")
+	report := check(t, r.All(t))
+	// ghost-01 is active outside the inventory, srv-01 holds a role it was not given, and gw-01
+	// is revoked and never enrolled again: four findings, of three kinds.
+	if len(report.Findings) != 4 {
+		t.Fatalf("the report must have findings of every kind to inspect: %+v", report)
+	}
+	encoded, err := json.Marshal(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range r.All(t) {
+		for name, secret := range map[string]string{
+			"the request ID":  record.ID,
+			"the label":       record.Label,
+			"the fingerprint": record.DeviceKeyFingerprint,
+			"the setup key":   record.SubstrateSetupKeyID,
+			"the peer":        record.SubstratePeerID,
+			"the approver":    record.ApprovedBy,
+			"the token hash":  fmt.Sprintf("%x", record.TokenHash),
+		} {
+			if secret != "" && strings.Contains(string(encoded), secret) {
+				t.Errorf("the report carries %s: %q", name, secret)
+			}
 		}
-		if got := summarized(check(t, storeWith(t, shuffled...)).Findings); !reflect.DeepEqual(got, want) {
-			t.Errorf("%s: got %v, want %v", name, got, want)
+	}
+	for _, want := range []string{"ghost-01", "srv-01", "gw-01", "EGRESS", "NOT_ACTIVE", "NOT_IN_INVENTORY", "ROLE_NOT_GIVEN"} {
+		if !strings.Contains(string(encoded), want) {
+			t.Errorf("the report must say %q: %s", want, encoded)
 		}
 	}
 }
 
-// A store that cannot be read completely is not reconciled: the check fails instead of passing
-// on the part it could read.
-type failingStore struct {
-	enrollment.Store
-	err error
+// A record the lifecycle could not have written is not evidence. Its status and its roles may
+// be anything, so the check fails instead of answering: a report of agreement made from such a
+// record would be a false assurance. This holds for a device the inventory does not list too,
+// where no finding would ever have named it.
+func TestARecordTheLifecycleCouldNotHaveWrittenIsAnError(t *testing.T) {
+	cases := map[string]struct {
+		device  string
+		roles   []string
+		pending bool
+		change  func(*enrollment.Request)
+		want    string
+	}{
+		"an ACTIVE record without an approver":                {"srv-01", nil, false, func(r *enrollment.Request) { r.ApprovedBy = "" }, "approval is not evidence the service records"},
+		"an ACTIVE record without a redemption":               {"srv-01", nil, false, func(r *enrollment.Request) { r.ConsumedAt = nil }, "redemption is not evidence the service records"},
+		"an ACTIVE record without an activation":              {"srv-01", nil, false, func(r *enrollment.Request) { r.ActivatedAt = nil }, "activation is not evidence the service records"},
+		"a role approved that the device did not request":     {"gw-01", []string{"EGRESS"}, false, func(r *enrollment.Request) { r.RequestedRoles = []string{"PEER"} }, "approval is not evidence the service records"},
+		"a status nothing knows":                              {"srv-01", nil, false, func(r *enrollment.Request) { r.Status = "CONSUMED" }, `unknown status "CONSUMED"`},
+		"an unknown status of a device outside the inventory": {"ghost-01", nil, false, func(r *enrollment.Request) { r.Status = "CONSUMED" }, `unknown status "CONSUMED"`},
+		"a pending record that carries an approval":           {"ghost-01", nil, true, func(r *enrollment.Request) { r.ApprovedBy = "someone" }, "PENDING request carries evidence"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			r := enrollmenttest.New(t)
+			othersAgree(t, r)
+			r.Active(t, "srv-01")
+			var record enrollment.Request
+			if tc.pending {
+				record = r.Pending(t, tc.device, tc.roles...)
+			} else {
+				record = r.Active(t, tc.device, tc.roles...)
+			}
+			records := r.All(t)
+			// The record written last is the broken one; the others are as the service wrote them.
+			records[len(records)-1] = enrollmenttest.Broken(record, tc.change)
+			report, err := Check(testInventory(t), records)
+			if err == nil || !strings.Contains(err.Error(), "records the lifecycle could have written") || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("want an error naming the record and saying %q, got %v", tc.want, err)
+			}
+			if report.Findings != nil || report.Devices != 0 || report.Active != 0 {
+				t.Errorf("a refused check reports nothing, got %+v", report)
+			}
+			if _, err := Check(testInventory(t), r.All(t)); err != nil {
+				t.Errorf("the records the lifecycle wrote are read: %v", err)
+			}
+		})
+	}
 }
 
-func (f failingStore) List() ([]enrollment.Request, error) { return nil, f.err }
-
-func TestWithoutAnInventoryOrAReadableStoreItIsAnError(t *testing.T) {
-	_, err := Check(testInventory(t), failingStore{Store: enrollment.NewMemoryStore(), err: errors.New("no such column")})
-	if err == nil || !strings.Contains(err.Error(), "read the enrollment records: no such column") {
-		t.Errorf("want the error of the store, got %v", err)
-	}
-	if _, err := Check(nil, enrollment.NewMemoryStore()); err == nil {
+func TestWithoutRecordsOrAnInventory(t *testing.T) {
+	if _, err := Check(nil, nil); err == nil {
 		t.Error("without an inventory nothing can be reconciled")
 	}
-	if _, err := Check(testInventory(t), nil); err == nil {
-		t.Error("without a store nothing can be reconciled")
-	}
-}
-
-// An empty store and an inventory of three devices disagree three times.
-func TestAnEmptyStoreDisagreesWithEveryDevice(t *testing.T) {
-	report := check(t, enrollment.NewMemoryStore())
-	if report.Agree() || report.Active != 0 || report.Devices != 3 || len(report.Findings) != 3 {
-		t.Errorf("want a finding for each device of the inventory, got %+v", report)
+	// No record at all: every device of the inventory was never enrolled.
+	report := check(t, nil)
+	want := []string{"NOT_ENROLLED gw-01", "NOT_ENROLLED relay-01", "NOT_ENROLLED srv-01"}
+	if got := summarized(report.Findings); !reflect.DeepEqual(got, want) || report.Agree() || report.Active != 0 || report.Devices != 3 {
+		t.Errorf("got %+v, want %v", report, want)
 	}
 }

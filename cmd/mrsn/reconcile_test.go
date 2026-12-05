@@ -1,81 +1,56 @@
 package main
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/sha256"
-	"encoding/hex"
+	"database/sql"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/wmqfl861/MRSN861/internal/enrollment"
+	"github.com/wmqfl861/MRSN861/internal/enrollment/enrollmenttest"
 	"github.com/wmqfl861/MRSN861/internal/reconcile"
 )
 
-var issued = time.Date(2026, 12, 5, 9, 0, 0, 0, time.UTC)
-
-// active is an enrollment record as the service writes it: the device's key is bound to the
-// request, the token had a day, and the owner approved the roles the device redeemed it with;
-// PEER is always among them.
-func active(t *testing.T, id, device string, roles ...string) enrollment.Request {
+// agreeingStore is an enrollment database that agrees with the shipped inventory, as the
+// enrollment service leaves it. Every record is written through the service, through the whole
+// chain of a request: issued, approved for its roles, redeemed with the device key, bound to a
+// setup key and activated. The database is closed, as it is when a command reads its file.
+func agreeingStore(t *testing.T) string {
 	t.Helper()
-	public, _, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := enrollment.Request{
-		ID: id, DeviceID: device, Status: enrollment.StatusActive,
-		RequestedRoles: append([]string{"PEER"}, roles...), ApprovedRoles: append([]string{"PEER"}, roles...),
-		CreatedAt: issued, ExpiresAt: issued.Add(time.Hour),
-		TokenHash: sha256.Sum256([]byte("token-" + id)),
-	}
-	copy(r.DevicePublicKey[:], public)
-	fingerprint := sha256.Sum256(public)
-	r.DeviceKeyFingerprint = hex.EncodeToString(fingerprint[:])
-	return r
+	r := enrollmenttest.InSQLite(t)
+	r.Active(t, "cn-server-01")
+	r.Active(t, "hk-server-02")
+	r.Active(t, "hk-egress-01", "EGRESS")
+	r.Active(t, "hk-egress-02", "EGRESS")
+	r.Close(t)
+	return r.Path()
 }
 
-// agreeingRecords are the records that agree with the shipped inventory: four devices, and the
-// two gateways with the EGRESS role the inventory gives them.
-func agreeingRecords(t *testing.T) []enrollment.Request {
-	t.Helper()
-	return []enrollment.Request{
-		active(t, "r1", "cn-server-01"),
-		active(t, "r2", "hk-server-02"),
-		active(t, "r3", "hk-egress-01", "EGRESS"),
-		active(t, "r4", "hk-egress-02", "EGRESS"),
-	}
-}
-
-// enrollmentDB is an enrollment database as the enrollment service leaves it: initialized to the
-// current schema, with the records given, and closed.
-func enrollmentDB(t *testing.T, records ...enrollment.Request) string {
+// rewritten is the agreeing store with statements applied to its file by hand, as nothing the
+// service does would. The copy is changed; the store it was copied from is not.
+func rewritten(t *testing.T, statements ...string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "enrollment.db")
-	db, err := enrollment.OpenSQLite(path)
+	before, err := os.ReadFile(agreeingStore(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	store, err := enrollment.NewSQLiteStore(db)
+	if err := os.WriteFile(path, before, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Init(); err != nil {
-		t.Fatal(err)
-	}
-	for i, r := range records {
-		r.CreatedAt = issued.Add(time.Duration(i) * time.Minute)
-		if err := store.Create(r); err != nil {
-			t.Fatal(err)
+	defer db.Close()
+	for _, statement := range statements {
+		if _, err := db.Exec(statement); err != nil {
+			t.Fatalf("%s: %v", statement, err)
 		}
-	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
 	}
 	return path
 }
@@ -119,7 +94,7 @@ func summarized(fs []reconcile.Finding) []string {
 // When the inventory and the enrollment records agree, the command says so and exits 0. It
 // prints a report, and changes nothing in the database it read.
 func TestInventoryReconcileAgrees(t *testing.T) {
-	db := enrollmentDB(t, agreeingRecords(t)...)
+	db := agreeingStore(t)
 	before := digest(t, db)
 	code, stdout, stderr := cli(t, append([]string{"inventory", "reconcile"}, reconcileArgs(db)...)...)
 	if code != 0 || stderr != "" {
@@ -137,14 +112,15 @@ func TestInventoryReconcileAgrees(t *testing.T) {
 }
 
 // When they disagree, the command prints what disagrees and exits 1: it ran, and the answer is
-// that the two do not agree.
+// that the two do not agree. The report names devices, roles and counts, and no request.
 func TestInventoryReconcileReportsDisagreementsAndExitsOne(t *testing.T) {
-	db := enrollmentDB(t,
-		active(t, "r2", "hk-server-02"),
-		active(t, "r3", "hk-egress-01"), // a gateway whose EGRESS was never approved
-		active(t, "r9", "ghost-01", "EGRESS"),
-	)
-	code, stdout, stderr := cli(t, append([]string{"inventory", "reconcile"}, reconcileArgs(db)...)...)
+	r := enrollmenttest.InSQLite(t)
+	r.Active(t, "hk-server-02")
+	r.Active(t, "hk-egress-01")       // a gateway whose EGRESS was never approved
+	r.Active(t, "ghost-01", "EGRESS") // a device the inventory does not list
+	records := r.All(t)
+	r.Close(t)
+	code, stdout, stderr := cli(t, append([]string{"inventory", "reconcile"}, reconcileArgs(r.Path())...)...)
 	if code != 1 || stderr != "" {
 		t.Fatalf("want exit 1 and nothing on stderr, got exit %d, stderr %q", code, stderr)
 	}
@@ -156,40 +132,64 @@ func TestInventoryReconcileReportsDisagreementsAndExitsOne(t *testing.T) {
 	if report.Devices != 4 || report.Active != 3 {
 		t.Errorf("the report counts the devices of the inventory and every ACTIVE request: %+v", report)
 	}
+	for _, record := range records {
+		for name, value := range map[string]string{
+			"request ID": record.ID, "label": record.Label, "setup key": record.SubstrateSetupKeyID,
+			"peer": record.SubstratePeerID, "approver": record.ApprovedBy, "fingerprint": record.DeviceKeyFingerprint,
+		} {
+			if value != "" && strings.Contains(stdout, value) {
+				t.Errorf("the report carries the %s %q", name, value)
+			}
+		}
+	}
 }
 
-// The command reads the store and nothing else. It refuses a database it would have to create
-// or upgrade, and an input it cannot read, and it says which one and why.
-func TestInventoryReconcileRefusesWhatItMustNotRead(t *testing.T) {
+// The command reads a store the service wrote, and nothing else. What it cannot read is an
+// error and never a report: it says which database and why, prints nothing on stdout, and leaves
+// the file as it found it.
+func TestInventoryReconcileRefusesWhatItCannotRead(t *testing.T) {
+	// The agreeing store, with what no run of the service could leave behind: an ACTIVE request
+	// without its approver. It still says ACTIVE and still approves its roles, and a plain read
+	// of the row has nothing to object to. The other three records are as the service wrote
+	// them, and one such record among them is enough to refuse the check.
+	noApprover := rewritten(t, `UPDATE mrsn_enrollment_requests SET payload_json = replace(payload_json, '"approved_by":"owner-passkey-1"', '"approved_by":""') WHERE payload_json LIKE '%"device_id":"hk-server-02"%'`)
+	before := digest(t, noApprover)
+	code, stdout, stderr := cli(t, append([]string{"inventory", "reconcile"}, reconcileArgs(noApprover)...)...)
+	if code != 2 || stdout != "" {
+		t.Fatalf("want exit 2 and nothing on stdout, got exit %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+	if !strings.HasPrefix(stderr, "the enrollment database "+noApprover+": the enrollment records are not all records the lifecycle could have written: ") || !strings.HasSuffix(strings.TrimSuffix(stderr, "\n"), " of device hk-server-02: approval is not evidence the service records") {
+		t.Errorf("want the error to name the database, the record and what is wrong with it, got %q", stderr)
+	}
+	if after := digest(t, noApprover); after != before {
+		t.Error("a refused database must be left as it was")
+	}
+
+	// A database the service never initialized: the service creates the file when it opens it,
+	// and never initialized this one. It is refused, and the refusal does not initialize it.
 	neverInitialized := filepath.Join(t.TempDir(), "enrollment.db")
-	// The service creates the file when it opens it; it never initialized this one.
-	db, err := enrollment.OpenSQLite(neverInitialized)
+	service, err := enrollment.OpenSQLite(neverInitialized)
 	if err != nil {
 		t.Fatal(err)
 	}
-	db.Close()
-	before := digest(t, neverInitialized)
-	unknown := filepath.Join(t.TempDir(), "unknown.db")
-
-	cases := map[string]struct {
-		path    string
-		wantErr string
-	}{
-		"a database that does not exist":           {unknown, "open sqlite database " + unknown + ": "},
-		"a database the service never initialized": {neverInitialized, "the enrollment database " + neverInitialized + " is at schema version 0, and this command reads version 3: upgrade it with the enrollment service"},
-		"a directory": {t.TempDir(), "not a regular file"},
+	service.Close()
+	before = digest(t, neverInitialized)
+	if code, stdout, stderr := cli(t, append([]string{"inventory", "reconcile"}, reconcileArgs(neverInitialized)...)...); code != 2 || stdout != "" || stderr != "the enrollment database "+neverInitialized+" is at schema version 0, and this command reads version 3: upgrade it with the enrollment service\n" {
+		t.Errorf("never initialized: want exit 2 and the error, got exit %d, stdout %q, stderr %q", code, stdout, stderr)
 	}
-	for name, tc := range cases {
-		code, stdout, stderr := cli(t, append([]string{"inventory", "reconcile"}, reconcileArgs(tc.path)...)...)
-		if code != 2 || stdout != "" || !strings.Contains(stderr, tc.wantErr) {
-			t.Errorf("%s: want exit 2 and one error, got exit %d, stdout %q, stderr %q", name, code, stdout, stderr)
+	if after := digest(t, neverInitialized); after != before {
+		t.Error("the command must not upgrade the database")
+	}
+
+	// A path without a database is not given one, and a directory is not a database.
+	unknown := filepath.Join(t.TempDir(), "enrollment.db")
+	for name, path := range map[string]string{"a database that does not exist": unknown, "a directory": t.TempDir()} {
+		if code, stdout, stderr := cli(t, append([]string{"inventory", "reconcile"}, reconcileArgs(path)...)...); code != 2 || stdout != "" || !strings.HasPrefix(stderr, "open sqlite database "+path+": ") {
+			t.Errorf("%s: want exit 2 and the error on the path, got exit %d, stdout %q, stderr %q", name, code, stdout, stderr)
 		}
 	}
 	if _, err := os.Stat(unknown); !os.IsNotExist(err) {
 		t.Error("the command must not create the database")
-	}
-	if after := digest(t, neverInitialized); after != before {
-		t.Error("the command must not upgrade the database")
 	}
 
 	// An inventory that is not valid is refused before the store is opened.
@@ -197,7 +197,7 @@ func TestInventoryReconcileRefusesWhatItMustNotRead(t *testing.T) {
 	if err := os.WriteFile(broken, []byte(`{"version":1,"devices":[{"id":"d","region":"NOWHERE","roles":["PEER"]}]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	good := enrollmentDB(t, agreeingRecords(t)...)
+	good := agreeingStore(t)
 	args := []string{"inventory", "reconcile", "--inventory", broken, "--regions", regionsFile, "--enrollment-db", good}
 	if code, stdout, stderr := cli(t, args...); code != 2 || stdout != "" || stderr != `invalid inventory `+broken+`: device "d": region "NOWHERE" is not in the region registry`+"\n" {
 		t.Errorf("an invalid inventory: want exit 2 and the error, got exit %d, stdout %q, stderr %q", code, stdout, stderr)
@@ -210,7 +210,7 @@ const reconcileUsageText = "usage: mrsn inventory reconcile --inventory inventor
 
 func TestInventoryReconcileUsageErrors(t *testing.T) {
 	reconcileUsage := reconcileUsageText
-	good := enrollmentDB(t, agreeingRecords(t)...)
+	good := agreeingStore(t)
 	shipped := filepath.Join(examples, "inventory.json")
 	cases := map[string]struct {
 		args     []string
@@ -232,8 +232,10 @@ func TestInventoryReconcileUsageErrors(t *testing.T) {
 			t.Errorf("%s: want exit 2 and stderr containing %q, got exit %d, stdout %q, stderr %q", name, tc.wantText, code, stdout, stderr)
 		}
 	}
-	if code, stdout, stderr := cli(t, "inventory", "reconcile", "-h"); code != 0 || stdout != reconcileUsage+"\n" || stderr != "" {
-		t.Errorf("help: want exit 0 and the usage on stdout, got exit %d, stdout %q, stderr %q", code, stdout, stderr)
+	for _, help := range []string{"-h", "--help"} {
+		if code, stdout, stderr := cli(t, "inventory", "reconcile", help); code != 0 || stdout != reconcileUsage+"\n" || stderr != "" {
+			t.Errorf("%s: want exit 0 and the usage on stdout, got exit %d, stdout %q, stderr %q", help, code, stdout, stderr)
+		}
 	}
 }
 
@@ -242,7 +244,7 @@ func TestInventoryReconcileUsageErrors(t *testing.T) {
 func TestReconcileReadsNoCredential(t *testing.T) {
 	var lookups []string
 	var stdout, stderr strings.Builder
-	args := append([]string{"inventory", "reconcile"}, reconcileArgs(enrollmentDB(t, agreeingRecords(t)...))...)
+	args := append([]string{"inventory", "reconcile"}, reconcileArgs(agreeingStore(t))...)
 	code := run(args, command{getenv: func(key string) string { lookups = append(lookups, key); return "" }, stdout: &stdout, stderr: &stderr})
 	if code != 0 || len(lookups) != 0 {
 		t.Errorf("want exit 0 and no lookup in the environment, got exit %d, lookups %v", code, lookups)
