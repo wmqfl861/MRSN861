@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -69,7 +71,8 @@ var fieldsOfTheListing = map[string]bool{
 	"evidence": true,
 }
 
-// listEnrollment runs the command and reads its stdout as a consumer of the listing does.
+// listEnrollment runs the command and reads its stdout as a consumer of the listing does. The
+// whole of stdout has to be the one document: a second list after the first is not read.
 func listEnrollment(t *testing.T, args ...string) (int, string, []entry, string) {
 	t.Helper()
 	code, stdout, stderr := cli(t, append([]string{"enrollment", "list"}, args...)...)
@@ -77,10 +80,40 @@ func listEnrollment(t *testing.T, args ...string) (int, string, []entry, string)
 		return code, stdout, nil, stderr
 	}
 	var listing []entry
-	if err := json.NewDecoder(strings.NewReader(stdout)).Decode(&listing); err != nil {
-		t.Fatalf("stdout is not a list of requests: %q, %v", stdout, err)
+	if err := json.Unmarshal([]byte(stdout), &listing); err != nil {
+		t.Fatalf("stdout is not one list of requests: %q, %v", stdout, err)
 	}
 	return code, stdout, listing, stderr
+}
+
+// expectedEntry is what the listing must print for a record the lifecycle wrote, worked out
+// here from the record and taken from nowhere in the command. Every field of the listing has
+// to come out of the record it belongs to, so that a value cannot be printed under another
+// name.
+func expectedEntry(r enrollment.Request) entry {
+	return entry{
+		ID: r.ID, Device: r.DeviceID, Status: string(r.Status), Label: r.Label, Region: r.Region, OS: r.OS,
+		Fingerprint: r.DeviceKeyFingerprint, RequestedRoles: r.RequestedRoles, ApprovedRoles: r.ApprovedRoles,
+		CreatedAt: r.CreatedAt, ExpiresAt: r.ExpiresAt,
+		ApprovedAt: r.ApprovedAt, ApprovedBy: r.ApprovedBy, ConsumedAt: r.ConsumedAt, ActivatedAt: r.ActivatedAt,
+		RejectedAt: r.RejectedAt, RejectedBy: r.RejectedBy, RevokedAt: r.RevokedAt, RevokedBy: r.RevokedBy,
+		SubstrateSetupKeyID: r.SubstrateSetupKeyID, SubstratePeerID: r.SubstratePeerID, SubstrateCleanedAt: r.SubstrateCleanedAt,
+		Evidence: "valid",
+	}
+}
+
+// sameEntry says whether two entries print the same: compared as JSON, a time that is the same
+// instant is the same time.
+func sameEntry(a, b entry) bool {
+	return bytes.Equal(shown(a), shown(b))
+}
+
+func shown(e entry) []byte {
+	b, err := json.Marshal(e)
+	if err != nil {
+		panic(err)
+	}
+	return b
 }
 
 // one is the entry of the listing for the request with that ID. It fails the test unless there
@@ -134,7 +167,14 @@ func TestEnrollmentListPrintsEveryRequestOldestFirst(t *testing.T) {
 		t.Fatalf("want exit 0 and nothing on stderr, got exit %d, stderr %q", code, stderr)
 	}
 	if got, want := ids(listing), idsOf(stored); !reflect.DeepEqual(got, want) {
-		t.Errorf("the list is the store in its own order:\n got %v\nwant %v", got, want)
+		t.Fatalf("the list is the store in its own order:\n got %v\nwant %v", got, want)
+	}
+	// Every field of every entry is the field of its record, the one that was cleaned up after
+	// included.
+	for i, r := range stored {
+		if !sameEntry(listing[i], expectedEntry(r)) {
+			t.Errorf("entry %d is not request %s as the store holds it:\n got  %s\nwant %s", i, r.ID, shown(listing[i]), shown(expectedEntry(r)))
+		}
 	}
 
 	// A pending request, as the issue left it.
@@ -189,9 +229,10 @@ func TestEnrollmentListIsJSONAndCarriesNothingOfASecret(t *testing.T) {
 		t.Errorf("the listing is an indented JSON array of objects: %q", stdout)
 	}
 
-	// Read back without a type taken from the command.
+	// Read back without a type taken from the command, and whole: a second document after the
+	// first would not be read.
 	var document any
-	if err := json.NewDecoder(strings.NewReader(stdout)).Decode(&document); err != nil {
+	if err := json.Unmarshal([]byte(stdout), &document); err != nil {
 		t.Fatalf("the listing is JSON: %v", err)
 	}
 	entries, ok := document.([]any)
@@ -222,8 +263,12 @@ func TestEnrollmentListIsJSONAndCarriesNothingOfASecret(t *testing.T) {
 	}
 	for _, r := range stored {
 		for name, bytes := range map[string][32]byte{"the token hash": r.TokenHash, "the device key": r.DevicePublicKey} {
-			if hex := fmt.Sprintf("%x", bytes); strings.Contains(stdout, hex) {
-				t.Errorf("the listing carries %s of request %s", name, r.ID)
+			for _, spelling := range []string{
+				fmt.Sprintf("%x", bytes), fmt.Sprintf("%X", bytes), base64.StdEncoding.EncodeToString(bytes[:]),
+			} {
+				if strings.Contains(stdout, spelling) {
+					t.Errorf("the listing carries %s of request %s", name, r.ID)
+				}
 			}
 		}
 	}
@@ -318,7 +363,7 @@ func TestEnrollmentListEscapesWhatWouldNotPrint(t *testing.T) {
 		soft = "\u00ad"
 		esc  = "\x1b"
 	)
-	text := "a" + del + rlo + "b" + rlm + zwj + nbsp + soft + esc + "[0m" + "\nnext line"
+	text := "a" + del + rlo + "b" + rlm + zwj + nbsp + soft + c1 + esc + "[0m" + "\nnext line"
 	said, err := json.Marshal(text)
 	if err != nil {
 		t.Fatal(err)
@@ -350,30 +395,47 @@ func TestEnrollmentListEscapesWhatWouldNotPrint(t *testing.T) {
 // The escaping changes one thing in what encoding/json wrote: a character that would not print
 // becomes an escape. What the encoder escaped stays as it escaped it, the text of an escape
 // that a string holds as six characters stays that text, and read back every string is what it
-// was.
+// was. Text that prints, in any alphabet and with its combining marks, is not touched: it is
+// left as the encoder wrote it, byte for byte.
 func TestWhatWouldNotPrintIsEscapedAndNothingElseChanges(t *testing.T) {
-	values := []string{
+	prints := []string{
 		"plain text, 中文, \U0001F600 and e\u0301",
 		"\"quoted\", a backslash \\ and <>&",
 		`the text \u202e as a string holds it`,
+	}
+	for _, value := range prints {
+		encoded, err := json.Marshal(map[string]string{"label": value})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out := escapeWhatWouldNotPrint(encoded); !bytes.Equal(out, encoded) {
+			t.Errorf("%q that prints: want it as the encoder wrote it, got %q from %q", value, out, encoded)
+		}
+	}
+	values := append([]string{}, prints...)
+	values = append(values,
 		"\x7f DEL, \u009b C1, \u202e RLO, \u200f RLM, \u2060 a word joiner, \ufeff a BOM, \u00a0 a no-break space",
 		"\U000E0001 a tag character",
 		"\u0378 unassigned, \ue000 for private use",
-	}
+	)
 	for _, value := range values {
 		encoded, err := json.Marshal(map[string]string{"label": value})
 		if err != nil {
 			t.Fatal(err)
 		}
-		out := string(escapeWhatWouldNotPrint(encoded))
+		out := escapeWhatWouldNotPrint(encoded)
 		var back map[string]string
-		if err := json.Unmarshal([]byte(out), &back); err != nil || back["label"] != value {
+		if err := json.Unmarshal(out, &back); err != nil || back["label"] != value {
 			t.Errorf("%q: read back %q, %v", value, back["label"], err)
 		}
-		for _, r := range out {
+		for _, r := range string(out) {
 			if !strconv.IsPrint(r) {
 				t.Errorf("%q: %U is left as it is in %q", value, r, out)
 			}
+		}
+		// Escaping what is already escaped changes nothing.
+		if again := escapeWhatWouldNotPrint(out); !bytes.Equal(again, out) {
+			t.Errorf("%q: a second pass changes the output:\n once %q\n twice %q", value, out, again)
 		}
 	}
 	// Escapes the encoder wrote are not escaped again.
@@ -393,6 +455,8 @@ func TestEnrollmentListPrintsATimeNoClockUses(t *testing.T) {
 		fields["approved_at"] = json.RawMessage(`"2026-12-05T09:00:00+24:00"`)
 		return fields
 	})
+	// The store as it holds the record: what the command reads, before the command reads it.
+	stored := store.All(t)
 	store.Close(t)
 
 	// Read as it is printed. The helper that reads it with the listing's type would stop at a
@@ -402,19 +466,31 @@ func TestEnrollmentListPrintsATimeNoClockUses(t *testing.T) {
 		t.Fatalf("want exit 0 and nothing on stderr, got exit %d, stdout %q, stderr %q", code, stdout, stderr)
 	}
 	var document []map[string]json.RawMessage
-	if err := json.NewDecoder(strings.NewReader(stdout)).Decode(&document); err != nil || len(document) != 7 {
-		t.Fatalf("want all seven requests as they are printed, got %d, %v", len(document), err)
+	if err := json.Unmarshal([]byte(stdout), &document); err != nil {
+		t.Fatalf("the listing is one JSON document: %v", err)
 	}
+	// Every request is there, once, in the order of the store: the damaged one has not taken
+	// another with it, and does not stand twice.
+	var printed []string
 	var approved string
 	for _, fields := range document {
-		if string(fields["id"]) == `"`+its.ID+`"` {
+		var id string
+		if err := json.Unmarshal(fields["id"], &id); err != nil {
+			t.Fatal(err)
+		}
+		printed = append(printed, id)
+		if id == its.ID {
 			if err := json.Unmarshal(fields["approved_at"], &approved); err != nil {
 				t.Fatalf("the approval time of the request: %v", err)
 			}
 		}
 	}
-	if !strings.HasPrefix(approved, "2026-12-05 09:00:00") || !strings.HasSuffix(approved, "+2400") {
-		t.Errorf("the approval time is printed as text that shows the offset: %q", approved)
+	if !reflect.DeepEqual(printed, idsOf(stored)) {
+		t.Errorf("every request, once, in the order of the store:\n got %v\nwant %v", printed, idsOf(stored))
+	}
+	// The time is printed as Go prints it, whole.
+	if want := stored[len(stored)-1].ApprovedAt.String(); approved != want {
+		t.Errorf("the approval time is printed as text that shows the offset:\n got %q\nwant %q", approved, want)
 	}
 }
 
