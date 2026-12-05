@@ -1,6 +1,7 @@
 package strictjson
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -48,6 +49,45 @@ func TestDecodeExtensibleBoundsContainerDepth(t *testing.T) {
 		if depth == 64 && err != nil || depth == 65 && (err == nil || !strings.Contains(err.Error(), "nesting")) {
 			t.Errorf("nesting depth %d: %v", depth, err)
 		}
+	}
+}
+
+// The path of a duplicate names every key above it, and a key is whatever the document says. A
+// damaged document can have one that, read, holds a line break or an escape, and the path is
+// printed: the reader of a store refuses such a document on stderr, and the line of the message
+// would break there. A key that is a plain identifier is written after a dot, as it always
+// was. Any other is written quoted in brackets, which also keeps a key with a dot in it from
+// reading as two.
+func TestThePathQuotesAKeyThatIsNotAPlainIdentifier(t *testing.T) {
+	cases := map[string]struct{ document, want string }{
+		"a key that holds a line break": {`{"a\nb":{"x":1,"x":2}}`, `duplicate key "x" in $["a\nb"]`},
+		"a key that holds an escape":    {`{"a\u001bb":{"x":1,"x":2}}`, `duplicate key "x" in $["a\x1bb"]`},
+		"a key that holds a DEL":        {`{"a\u007fb":{"x":1,"x":2}}`, `duplicate key "x" in $["a\x7fb"]`},
+		"a key with a dot in it":        {`{"a.b":{"x":1,"x":2}}`, `duplicate key "x" in $["a.b"]`},
+		"a key with a space in it":      {`{"a b":{"x":1,"x":2}}`, `duplicate key "x" in $["a b"]`},
+		"a key with a hyphen":           {`{"a-b":{"x":1,"x":2}}`, `duplicate key "x" in $["a-b"]`},
+		"a key in another alphabet":     {`{"名前":{"x":1,"x":2}}`, `duplicate key "x" in $["名前"]`},
+		"an empty key":                  {`{"":{"x":1,"x":2}}`, `duplicate key "x" in $[""]`},
+		"a key that is a number":        {`{"0":{"x":1,"x":2}}`, `duplicate key "x" in $["0"]`},
+		"a plain key, under an index":   {`{"list":[{"x":1,"x":2}]}`, `duplicate key "x" in $.list[0]`},
+		"an underscored key":            {`{"device_key_fingerprint":{"x":1,"x":2}}`, `duplicate key "x" in $.device_key_fingerprint`},
+		"a key that starts with one":    {`{"_x":{"x":1,"x":2}}`, `duplicate key "x" in $._x`},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			var dst struct {
+				Name string `json:"name"`
+			}
+			err := DecodeExtensible([]byte(tc.document), &dst)
+			if err == nil || err.Error() != tc.want {
+				t.Errorf("want %q, got %v", tc.want, err)
+			}
+			for _, r := range err.Error() {
+				if !strconv.IsPrint(r) {
+					t.Errorf("the message carries %U as it is", r)
+				}
+			}
+		})
 	}
 }
 

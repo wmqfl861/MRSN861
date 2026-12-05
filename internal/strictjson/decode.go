@@ -55,20 +55,47 @@ type pathPart struct {
 	isIndex bool
 }
 
+// formatPath is where in the document an error is: the keys and the indexes above it. A key
+// that is a plain identifier is written after a dot. Any other is written quoted in brackets:
+// a key is whatever the document says, and a damaged one can hold a line break or an escape,
+// which would break the line of the message the path is printed in. Quoted, a key with a dot
+// in it does not read as two either.
 func formatPath(path []pathPart) string {
 	var out strings.Builder
 	out.WriteByte('$')
 	for _, part := range path {
-		if part.isIndex {
+		switch {
+		case part.isIndex:
 			out.WriteByte('[')
 			out.WriteString(strconv.Itoa(part.index))
 			out.WriteByte(']')
-		} else {
+		case plainKey(part.key):
 			out.WriteByte('.')
 			out.WriteString(part.key)
+		default:
+			out.WriteByte('[')
+			out.WriteString(strconv.Quote(part.key))
+			out.WriteByte(']')
 		}
 	}
 	return out.String()
+}
+
+// plainKey says whether a key consists of ASCII letters, digits and underscores, and does not
+// start with a digit.
+func plainKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		letter := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_'
+		digit := c >= '0' && c <= '9'
+		if !letter && !digit || i == 0 && digit {
+			return false
+		}
+	}
+	return true
 }
 
 // encoding/json silently accepts repeated keys, including case variants of struct fields.
