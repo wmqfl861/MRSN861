@@ -3,7 +3,7 @@
 ## Current status (2026-12-05)
 The [independent code review](INDEPENDENT-CODE-REVIEW-2026-12-03.md) identified CR-01 through CR-25. The first repair pass ended at `83e6f2f` on the local branch `fix/code-review-2026-12-04`. Five further read-only Codex reviews each led to fixes; the sixth, of `cd63e12`, recommended merging the local code with no high- or medium-priority blockers outstanding. None of the reviews executed tests, and none covered live integration. See the review sections below for what each pass found and what remains a release gate.
 
-The first development increment after that pass, the fleet inventory, is recorded in its own section below. Neither branch is pushed: the push of the fix branch was refused by GitHub because the local credential has no `workflow` scope and the branch changes workflow files.
+The first development increment after that pass, the fleet inventory, is recorded in its own section below, with the second one, the `mrsn` command and the reconciliation. On 2026-12-05 the owner granted the `workflow` scope to the local credential, without which GitHub had refused the push of these branches, and the three branches were pushed: [pull request 2](https://github.com/wmqfl861/MRSN861/pull/2) for the repair pass, [3](https://github.com/wmqfl861/MRSN861/pull/3) for the inventory layer and [4](https://github.com/wmqfl861/MRSN861/pull/4) for the second increment. Nothing is merged: that waits for the owner.
 
 This section tracks implementation and verification separately. The original review follows below the history line, unchanged.
 
@@ -53,7 +53,22 @@ Decisions made in the increment without asking the owner, reported so that they 
 ### Verification of the inventory layer (`f32faf8`)
 A detached checkout on Windows amd64 with Go 1.26.11 passed `gofmt -l`, `go mod tidy -diff`, `go mod verify`, `go build`, `go vet`, `go test -race -count=1 ./...`, staticcheck, actionlint, both `mrsn-policy-check` commands on `examples/` with the inventory and the region registry, and govulncheck v1.10.0, which found no vulnerability. The same commit built without cgo for windows and for linux/amd64, and its tests passed with Go 1.26.0. The reports of the twelve Codex reviews are not part of the repository; this table is the record.
 
-Not verified: hosted CI, because the branch is not pushed; any execution on Linux, which was only cross-built; a live NetBird instance; a host firewall; the reconciliation of the inventory with the enrollment records.
+Not verified: a live NetBird instance; a host firewall; the reconciliation of the inventory with the enrollment records, which the second increment adds as a check. Hosted CI and Linux: see the next section.
+
+### Hosted CI after the push (2026-12-05)
+GitHub Actions ran the `Go checks` workflow on every branch at the commit it was pushed at. Each run has three jobs, and all of them succeeded: `Test (ubuntu-latest)`, `Test (windows-latest)` and `staticcheck and govulncheck`.
+
+| Branch, commit | Event | Run |
+| --- | --- | --- |
+| `fix/code-review-2026-12-04`, `c191866` | push | [47496902276](https://github.com/wmqfl861/MRSN861/actions/runs/47496902276) |
+| `fix/code-review-2026-12-04`, `c191866` | pull request 2 | [47496991233](https://github.com/wmqfl861/MRSN861/actions/runs/47496991233) |
+| `feature/inventory-layer`, `0940e4b` | push | [47496944491](https://github.com/wmqfl861/MRSN861/actions/runs/47496944491) |
+| `feature/enrollment-reconcile`, `f29bd88` | push | [47496948817](https://github.com/wmqfl861/MRSN861/actions/runs/47496948817) |
+| `feature/enrollment-reconcile`, `f29bd88` | pull request 4 | [47497049456](https://github.com/wmqfl861/MRSN861/actions/runs/47497049456) |
+
+Pull request 3 has no run of its own. The workflow's `pull_request` trigger matches the target branch against `main` and `feature/**`, and that request targets `fix/code-review-2026-12-04`. Its checks are the ones of the push run on the same commit.
+
+What this closes: the format gate, `go vet`, the race tests, the four policy commands, staticcheck and the pinned vulnerability scan now have evidence from GitHub's runners on Ubuntu and on Windows, where every run before this one was on Windows and Linux was only cross-built. What it does not close is unchanged: a live NetBird instance, a host firewall, a real enrollment service, and deployment backup and restore. The reports of the tests are in the runs; this table is the record in the repository.
 
 ### First repair pass (`bda2352` to `83e6f2f`)
 | Commit | Step | Findings |
@@ -113,7 +128,7 @@ Each read-only review found two remaining medium-priority blockers, which were f
 | `a0f1372`, `cd63e12` | Accept only the four JSON whitespace characters after a value; check request-table triggers before creating any table. |
 
 ### Sixth Codex review (`cd63e12`)
-Codex recommended merging `cd63e12`: its read-only source review found no high- or medium-priority blockers and no regression in previously closed items. The review did not execute tests. A separate clean-checkout verification of `cd63e12` on Windows passed gofmt, module verification, build, vet, race tests, staticcheck, actionlint, the strict policy examples and the pinned govulncheck on Go 1.26.11, plus compatibility tests on Go 1.26.0 and cgo-free builds for Windows and Linux/amd64. Hosted CI has not run on this branch, and Linux was only cross-built. This recommendation covers the local code only. Real NetBird integration, live firewall changes and rollback, the external provisioning orchestrator, and deployment backup and restore remain unverified release gates.
+Codex recommended merging `cd63e12`: its read-only source review found no high- or medium-priority blockers and no regression in previously closed items. The review did not execute tests. A separate clean-checkout verification of `cd63e12` on Windows passed gofmt, module verification, build, vet, race tests, staticcheck, actionlint, the strict policy examples and the pinned govulncheck on Go 1.26.11, plus compatibility tests on Go 1.26.0 and cgo-free builds for Windows and Linux/amd64. At the time of that review hosted CI had not run on the branch and Linux was only cross-built; both have run since, see Hosted CI after the push. This recommendation covers the code only. Real NetBird integration, live firewall changes and rollback, the external provisioning orchestrator, and deployment backup and restore remain unverified release gates.
 
 ### First-pass implementation notes
 The entries below describe `83e6f2f` unless they cite a later commit. They are not a substitute for the follow-up review.
