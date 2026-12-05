@@ -375,10 +375,10 @@ func TestReadCurrentReadsAStoreThatInitUpgraded(t *testing.T) {
 // A row the migration kept can carry the actor of a transition it never reached. The old data
 // named a revoker without the time of a revocation, and the migration keeps an unfinished row
 // that has nothing else wrong with it. The service then takes the request on to ACTIVE, and the
-// reader holds an ACTIVE record to the whole of its evidence. The activation is where the two
-// have to meet: it commits the request without an actor of a transition it never reached, so
-// the record it writes is one the reader takes.
-func TestARequestTheMigrationKeptWithAnOrphanActorIsTakenToActiveCleanly(t *testing.T) {
+// actor comes along: the activation commits the request as it is. From the upgrade to the
+// activation, every record the store holds is one the reader takes. An actor with no transition
+// behind it is held against none of them.
+func TestARequestTheMigrationKeptWithAStrayActorIsTakenThroughToActive(t *testing.T) {
 	path := sqlitePath(t)
 	db := openSQLite(t, path)
 	version1SQLiteFixture(t, db, createTableSQL)
@@ -420,7 +420,7 @@ func TestARequestTheMigrationKeptWithAnOrphanActorIsTakenToActiveCleanly(t *test
 	if _, err := s.MarkActive(kept.ID, "kept-peer", at.Add(7*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if got, err = store.Get(kept.ID); err != nil || got.Status != StatusActive || got.RevokedBy != "" {
+	if got, err = store.Get(kept.ID); err != nil || got.Status != StatusActive || got.RevokedBy != "someone" {
 		t.Fatalf("after the activation: %+v, %v", got, err)
 	}
 	if err := ValidRecord(got); err != nil {

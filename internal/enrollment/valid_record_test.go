@@ -1,6 +1,7 @@
 package enrollment
 
 import (
+	"database/sql"
 	"errors"
 	"reflect"
 	"strings"
@@ -320,8 +321,6 @@ func TestAnActiveRecordNeedsItsWholeChainOfEvidence(t *testing.T) {
 		"no peer":                        {func(r *Request) { r.SubstratePeerID = "" }, "activation"},
 		"revoked while active":           {func(r *Request) { r.RevokedAt = r.ActivatedAt }, "ACTIVE"},
 		"rejected while active":          {func(r *Request) { r.RejectedAt = r.ActivatedAt }, "ACTIVE"},
-		"a rejected-by while active":     {func(r *Request) { r.RejectedBy = owner }, "ACTIVE"},
-		"a revoked-by while active":      {func(r *Request) { r.RevokedBy = owner }, "ACTIVE"},
 		"cleaned up while active":        {func(r *Request) { r.SubstrateCleanedAt = r.ActivatedAt }, "ACTIVE"},
 		"an activation without a time":   {func(r *Request) { at := time.Time{}; r.ActivatedAt = &at }, "activation"},
 		"a blank request ID":             {func(r *Request) { r.ID = " \t" }, "request ID"},
@@ -396,18 +395,25 @@ func TestUnfinishedRecordsCarryNoLaterEvidence(t *testing.T) {
 			}
 		})
 	}
-	// What is not held against an unfinished request: the actor of a transition it never
-	// reached, when no time says the transition happened. The migration keeps such a row, and a
-	// reader that refused it would refuse a store the service had just upgraded.
-	for name, r := range map[string]Request{"PENDING": pending, "APPROVED": approved, "PROVISIONING": records["PROVISIONING"]} {
+}
+
+// The actor of a transition a request never reached, when no time says the transition happened,
+// is held against no live record. It is inert: nothing reads it, and what says whether a request
+// was rejected or revoked is its status and the time of that. The migration keeps such a row,
+// and the service then takes it on to ACTIVE with the actor still on it. A reader that refused
+// it would refuse a store the service had just upgraded, and one it had then written.
+func TestAnActorWithoutItsTransitionIsHeldAgainstNoLiveRecord(t *testing.T) {
+	records := everyRecordTheLifecycleWrites(t)
+	for _, name := range []string{"PENDING", "APPROVED", "PROVISIONING", "PROVISIONING with a key", "ACTIVE"} {
+		r := records[name]
 		r.RejectedBy, r.RevokedBy = "someone", "someone"
 		if err := ValidRecord(r); err != nil {
 			t.Errorf("%s: an actor without the time of its transition is not evidence of anything: %v", name, err)
 		}
 	}
-	// An ACTIVE request is held to its actors, so an activation takes them off. A provisioning
-	// request that carries one, as a row the migration kept can, comes out of the activation
-	// without it.
+
+	// A provisioning request that carries one, as a row the migration kept does, comes out of an
+	// activation still carrying it, and the reader takes the record.
 	store, s, ticket, now := issued(t)
 	if _, err := s.Approve(ticket.Request.ID, ticket.Request.DeviceKeyFingerprint, owner, now); err != nil {
 		t.Fatal(err)
@@ -424,11 +430,114 @@ func TestUnfinishedRecordsCarryNoLaterEvidence(t *testing.T) {
 	if _, err := s.MarkActive(ticket.Request.ID, "test-peer-1", now); err != nil {
 		t.Fatal(err)
 	}
-	if got := stored(t, store, ticket.Request.ID); got.RejectedBy != "" || got.RevokedBy != "" {
-		t.Errorf("an activation commits the request without the actor of a transition it never reached: %+v", got)
+	got := stored(t, store, ticket.Request.ID)
+	if got.Status != StatusActive || got.RejectedBy != "someone" || got.RevokedBy != "someone" {
+		t.Errorf("the activation commits the request as it is: %+v", got)
 	}
-	if err := ValidRecord(stored(t, store, ticket.Request.ID)); err != nil {
+	if err := ValidRecord(got); err != nil {
 		t.Errorf("the record the activation wrote: %v", err)
+	}
+}
+
+// A live record that carries a time that is not set is named by the reconciliation, and that is
+// not a dead end. The service can end the request, and a record that ended is taken whatever it
+// carries; the device enrolls again. No step repairs such rows, and none is needed: the
+// enrollment service has no program of its own, nothing but tests has ever written an
+// enrollment database, and no test database outlives its test. This is the way out, should such
+// a row turn up all the same. The store here is a file at the current schema, and the rows are
+// damaged the way a caller that handed the service no time would have left them.
+func TestALiveRecordTheReaderRefusesCanBeEndedThroughTheService(t *testing.T) {
+	zero := time.Time{}
+	revoke := func(s *Service, id string) error {
+		_, err := s.Revoke(id, owner, testNow().Add(10*time.Minute))
+		return err
+	}
+	expire := func(s *Service, id string) error {
+		_, err := s.Expire(id, testNow().Add(10*time.Minute))
+		return err
+	}
+	cases := map[string]struct {
+		reach  Status // the state the request has reached when it is damaged
+		damage func(t *testing.T, db *sql.DB, store *SQLiteStore, id string)
+		end    func(s *Service, id string) error
+	}{
+		"issued at no time": {StatusPending, func(t *testing.T, db *sql.DB, _ *SQLiteStore, id string) {
+			// The issue time is a column of its own; the zero time in the layout the store writes.
+			execSQLiteFixture(t, db, `UPDATE mrsn_enrollment_requests SET created_at = ?, expires_at = ? WHERE id = ?`,
+				formatStoredTime(zero), formatStoredTime(zero.Add(time.Hour)), id)
+		}, expire},
+		"approved at no time": {StatusApproved, func(t *testing.T, _ *sql.DB, store *SQLiteStore, id string) {
+			damagePayload(t, store, id, func(r *Request) { r.ApprovedAt = &zero })
+		}, revoke},
+		"redeemed at no time": {StatusProvisioning, func(t *testing.T, _ *sql.DB, store *SQLiteStore, id string) {
+			damagePayload(t, store, id, func(r *Request) { r.ConsumedAt = &zero })
+		}, revoke},
+		"activated at no time": {StatusActive, func(t *testing.T, _ *sql.DB, store *SQLiteStore, id string) {
+			damagePayload(t, store, id, func(r *Request) { r.ActivatedAt = &zero })
+		}, revoke},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			store, db := newSQLiteStore(t)
+			defer db.Close()
+			cleaner := &recordingCleaner{}
+			s, err := NewService(store, WithCleaner(cleaner))
+			if err != nil {
+				t.Fatal(err)
+			}
+			pub, _ := testKey()
+			now := testNow()
+			ticket, err := s.Issue(Input{DeviceID: device, Label: "cn-dynamic-01", Region: "MAINLAND_CHINA", OS: "Ubuntu 24 LTS", DevicePublicKey: []byte(pub), RequestedRoles: []string{"PEER"}, TTL: time.Hour}, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch tc.reach {
+			case StatusActive:
+				approved(t, s, ticket, now, "PEER")
+				redeemed(t, s, ticket, now)
+				activated(t, s, ticket, now)
+			case StatusProvisioning:
+				approved(t, s, ticket, now, "PEER")
+				redeemed(t, s, ticket, now)
+			case StatusApproved:
+				approved(t, s, ticket, now, "PEER")
+			}
+			tc.damage(t, db, store, ticket.Request.ID)
+			if requests, err := ReadCurrent(db); err != nil {
+				t.Fatal(err)
+			} else if err := ValidRecord(requests[0]); err == nil {
+				t.Fatal("the reader must refuse the record")
+			}
+
+			// The way out: the request is ended through the service, and the store is taken again.
+			if err := tc.end(s, ticket.Request.ID); err != nil {
+				t.Fatal(err)
+			}
+			requests, err := ReadCurrent(db)
+			if err != nil || len(requests) != 1 {
+				t.Fatalf("the store after it: %+v, %v", requests, err)
+			}
+			if requests[0].Status != StatusRevoked && requests[0].Status != StatusExpired {
+				t.Errorf("the request must have ended: %+v", requests[0])
+			}
+			if err := ValidRecord(requests[0]); err != nil {
+				t.Errorf("a record that ended is taken: %v", err)
+			}
+		})
+	}
+}
+
+// damagePayload changes a stored request in its payload alone, the way a swap does, and leaves
+// the columns the swap never writes as they are.
+func damagePayload(t *testing.T, store *SQLiteStore, id string, change func(*Request)) {
+	t.Helper()
+	r, err := store.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	change(&r)
+	if err := store.CompareAndSwap(id, r.Status, r); err != nil {
+		t.Fatal(err)
 	}
 }
 

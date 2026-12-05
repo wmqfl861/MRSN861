@@ -438,25 +438,11 @@ func (s *Service) MarkActive(id, peerID string, now time.Time) (Request, error) 
 		t := now.UTC()
 		r.Status = StatusActive
 		r.SubstratePeerID, r.ActivatedAt = peerID, &t
-		dropOrphanActors(&r)
 		if r, err = s.apply(id, StatusProvisioning, r, active); err != nil {
 			return Request{}, err
 		}
 	}
 	return r, nil
-}
-
-// dropOrphanActors takes off r the actor of a transition it never reached. A row the migration
-// kept can carry one: old data that named a revoker without the time of a revocation. An ACTIVE
-// request is held to the whole of its evidence, and a reader refuses it over an actor with no
-// transition behind it, so the activation is where the two meet.
-func dropOrphanActors(r *Request) {
-	if r.RejectedAt == nil {
-		r.RejectedBy = ""
-	}
-	if r.RevokedAt == nil {
-		r.RevokedBy = ""
-	}
 }
 
 // Expire moves a PENDING or APPROVED request that has passed its deadline to EXPIRED.
@@ -663,14 +649,19 @@ func normalizeRoles(roles []string) ([]string, error) {
 // carry the device, the key and the roles the issue bound it to, and no evidence beyond what
 // its status has reached: an approval has an approver, roles that were all requested, and a
 // time before the deadline; a redemption has a time before the deadline; an activation has a
-// time, a bound setup key and a committed peer. Nothing that ends a request, or that cleans up
-// after it, has touched it: no rejection, no revocation and no cleanup time, whoever is named
-// for them.
+// time, a bound setup key and a committed peer; the request was issued at a time. Nothing that
+// ends a request, or that cleans up after it, has touched it: no rejection, no revocation and
+// no cleanup time.
 //
 // What is refused on a live record is what the service never writes, and the migration ends a
-// record for. The migration keeps an unfinished row that names the actor of a transition
-// without the time of it, so an actor alone is not held against a pending, approved or
-// provisioning request.
+// record for. One thing is held against none: the actor of a transition the request never
+// reached, when no time says the transition happened. It is inert, and the migration keeps such
+// a row, which the service then takes on, to ACTIVE among the rest, with the actor on it.
+//
+// A time counts only when it is set. The service refuses the zero time, so no record it writes
+// carries one. A live record that carries one was written through a caller that handed the
+// service no time before it refused: the reader names it, and the request can be ended through
+// the service, after which the reader takes the store again.
 //
 // The times of two transitions are not compared with each other. The service takes each from
 // its caller and holds it to the deadline alone, so a service on two hosts, or one whose clock
@@ -744,7 +735,7 @@ func ValidRecord(r Request) error {
 		if r.ActivatedAt == nil || r.ActivatedAt.IsZero() || !idPattern.MatchString(r.SubstrateSetupKeyID) || !idPattern.MatchString(r.SubstratePeerID) {
 			return invalid("activation is not evidence the service records")
 		}
-		if ended || r.RejectedBy != "" || r.RevokedBy != "" {
+		if ended {
 			return invalid("ACTIVE request carries evidence of a transition that ends it")
 		}
 	}
