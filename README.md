@@ -66,9 +66,9 @@ echo $?   # 0 the two agree, 1 they disagree, 2 a usage error or an input the co
 ```
 The last line is for looking at the status of the command in an interactive shell. A script whose own exit status should be the command's does not print it: it captures it (`status=$?`) and exits with it.
 
-To check a NetBird instance without changing anything on it (the token must belong to an admin or an owner):
+To check a NetBird instance without changing anything on it (the token must belong to an admin or an owner). The exit codes are those of the built command, for the same reason as above: `go run` would report a usage error and a failed check alike:
 ```bash
-NETBIRD_API_TOKEN=... go run ./cmd/mrsn substrate doctor -url https://netbird.example.com
+NETBIRD_API_TOKEN=... ./mrsn substrate doctor -url https://netbird.example.com
 ```
 
 `mrsn-policy-check` and `mrsn-substrate-doctor` run the same two commands under the names the CI and the runbooks use. The policy commands do not modify routes/firewalls, call NetBird or proxy traffic.

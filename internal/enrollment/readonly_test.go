@@ -248,7 +248,7 @@ func TestInitCannotUpgradeThroughTheReadOnlyConnection(t *testing.T) {
 // It passes every check of the schema, and answers with a state the store no longer has. This
 // is why a copy to read, where nothing may be written beside the database, is taken with
 // SQLite's own backup, which reads the log with the file; and why the file alone is the store
-// only once the service has closed the database.
+// only once the last connection has closed the database cleanly.
 func TestACopyOfTheDatabaseFileAloneIsNotTheStore(t *testing.T) {
 	path := sqlitePath(t)
 	service, err := OpenSQLite(path)
@@ -313,7 +313,7 @@ func TestACopyOfTheDatabaseFileAloneIsNotTheStore(t *testing.T) {
 		t.Errorf("the backup reads %s, want the state of the store", got)
 	}
 
-	// Once the service has closed the database, the file alone is the store.
+	// Once the last connection has closed the database cleanly, the file alone is the store.
 	if err := service.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -325,7 +325,7 @@ func TestACopyOfTheDatabaseFileAloneIsNotTheStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := status(closed); got != StatusRevoked {
-		t.Errorf("a copy of the file after the service closed the database reads %s, want the state of the store", got)
+		t.Errorf("a copy of the file after the last connection closed the database reads %s, want the state of the store", got)
 	}
 }
 
