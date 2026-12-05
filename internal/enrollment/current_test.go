@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -431,10 +432,12 @@ func TestARequestTheMigrationKeptWithAnOrphanActorIsTakenToActiveCleanly(t *test
 }
 
 // The same guarantee through the entry the command calls, and not only through the mechanism
-// under it: whatever the service commits meanwhile, one ReadCurrent returns one state of the
-// store. The service alternates between two states, r1 active with r2 revoked and the other way
-// round, through a moment in which both are revoked, while the read runs against it on another
-// connection. The two requests are never active together, so no read may return them so.
+// under it: whatever is committed to the store meanwhile, one ReadCurrent returns one state of
+// it. On another connection, through the store the service writes with, two rows are flipped
+// between two states, r1 active with r2 revoked and the other way round, through a moment in
+// which both are revoked. The two requests are never active together, so no read may return them
+// so. A run in which the reads never met a change would conclude nothing, so the test looks for
+// that first.
 func TestReadCurrentUnderAStoreThatChanges(t *testing.T) {
 	path := sqlitePath(t)
 	service, err := OpenSQLite(path)
@@ -489,38 +492,59 @@ func TestReadCurrentUnderAStoreThatChanges(t *testing.T) {
 			}
 		}
 	}()
-	const reads = 200
-	var together, bothEnded int
-	for i := 0; i < reads; i++ {
+	type state struct{ r1, r2 Status }
+	seen := map[state]bool{}
+	var together int
+	read := func(i int) {
+		t.Helper()
 		requests, err := ReadCurrent(reader)
 		if err != nil {
 			close(stop)
 			t.Fatalf("read %d: %v", i, err)
 		}
-		status := map[string]Status{}
+		got := state{}
 		for _, r := range requests {
-			status[r.ID] = r.Status
+			if r.ID == "r1" {
+				got.r1 = r.Status
+			} else if r.ID == "r2" {
+				got.r2 = r.Status
+			}
 		}
-		switch {
-		case len(requests) != 2:
+		if len(requests) != 2 {
 			close(stop)
 			t.Fatalf("read %d: want both requests, got %+v", i, requests)
-		case status["r1"] == StatusActive && status["r2"] == StatusActive:
-			together++
-		case status["r1"] == StatusRevoked && status["r2"] == StatusRevoked:
-			bothEnded++
 		}
+		seen[got] = true
+		if got.r1 == StatusActive && got.r2 == StatusActive {
+			together++
+		}
+	}
+	// That the reads met the changes at all: go on until the store was seen in two states.
+	deadline := time.Now().Add(10 * time.Second)
+	for i := 0; len(seen) < 2; i++ {
+		select {
+		case err := <-done:
+			t.Fatalf("the store stopped changing under the reads: %v", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			close(stop)
+			t.Fatal("the reads never met a change of the store in ten seconds: nothing was tested")
+		}
+		read(i)
+	}
+	const reads = 200
+	for i := 0; i < reads; i++ {
+		read(i)
 	}
 	close(stop)
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
 	if together != 0 {
-		t.Errorf("%d of %d reads returned two requests as ACTIVE together that never were: a read is not one state of the store", together, reads)
+		t.Errorf("%d reads returned two requests as ACTIVE together that never were: a read is not one state of the store", together)
 	}
-	// That the reads met the service in between its states: some saw the moment in which both
-	// are revoked. A run that saw none was not looking while anything changed.
-	t.Logf("%d of %d reads saw the moment in which both requests are revoked", bothEnded, reads)
+	t.Logf("%d reads after the store was first seen changing, in %d states", reads, len(seen))
 }
 
 type requestLister []Request
@@ -585,12 +609,27 @@ func TestAReadTakesNoWriteLockHoweverTheConnectionBeginsTransactions(t *testing.
 		t.Fatal("a plain Begin on this connection holds no write lock: the test would show nothing")
 	}
 
-	// The read: a write goes through while it is open.
+	// The read: it takes its snapshot, a write goes through while it is open, and the open read
+	// still shows the state it began with.
 	err = inOneRead(immediate, func(ctx context.Context, q queryer) error {
-		return writer.Create(testRequest("r3", StatusPending))
+		before, err := readAll(ctx, q)
+		if err != nil {
+			return err
+		}
+		if err := writer.Create(testRequest("r3", StatusPending)); err != nil {
+			return fmt.Errorf("a write while the read is open: %w", err)
+		}
+		after, err := readAll(ctx, q)
+		if err != nil {
+			return err
+		}
+		if len(before) != 1 || len(after) != 1 {
+			return fmt.Errorf("the open read must keep the state it began with: %d requests, then %d", len(before), len(after))
+		}
+		return nil
 	})
 	if err != nil {
-		t.Errorf("a write must go through while the read is open: %v", err)
+		t.Error(err)
 	}
 	if got, err := store.List(); err != nil || len(got) != 2 {
 		t.Errorf("the store must hold r1 and r3, and not r2, whose write the lock refused: %+v, %v", got, err)
