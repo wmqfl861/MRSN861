@@ -125,6 +125,8 @@ const (
 	insertValues   = `(id,status,payload_json,token_hash,expires_at,created_at,substrate_setup_key_id) VALUES(?,?,?,?,?,?,?)`
 	insertSQL      = `INSERT INTO main.` + enrollmentTable + insertValues
 	selectSQL      = `SELECT status,payload_json,token_hash,expires_at,created_at,substrate_setup_key_id FROM main.` + enrollmentTable + ` WHERE id=?`
+	// created_at is stored in a fixed-width UTC layout, so its text order is the order of time.
+	listIDsSQL = `SELECT id FROM main.` + enrollmentTable + ` ORDER BY created_at, id`
 	// A swap cannot change the token hash, timestamps, or setup-key binding columns.
 	swapSQL = `UPDATE main.` + enrollmentTable + ` SET status=?,payload_json=? WHERE id=? AND status=?`
 	// The first key recorded in status expected wins across processes.
@@ -716,6 +718,47 @@ func (s *SQLiteStore) Get(id string) (Request, error) {
 	copy(r.TokenHash[:], token)
 	r.SubstrateSetupKeyID = setupKey
 	return r, nil
+}
+
+// List returns every request, the oldest first; two created at the same instant are ordered by
+// ID. It reads the IDs and then each request through Get, so that a row is checked exactly as
+// Get checks it: a row that Get refuses is an error, and never a request left out.
+func (s *SQLiteStore) List() ([]Request, error) {
+	ids, err := s.requestIDs()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Request, 0, len(ids))
+	for _, id := range ids {
+		r, err := s.Get(id)
+		if err != nil {
+			return nil, fmt.Errorf("enrollment request %s: %w", id, err)
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+// requestIDs returns the IDs of every request in the order of List. The rows are closed before
+// it returns, so that nothing is held open while Get reads each request.
+func (s *SQLiteStore) requestIDs() ([]string, error) {
+	rows, err := s.db.Query(listIDsSQL)
+	if err != nil {
+		return nil, fmt.Errorf("list enrollment requests: %w", err)
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("read the ID of an enrollment request: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list enrollment requests: %w", err)
+	}
+	return ids, nil
 }
 
 func (s *SQLiteStore) CompareAndSwap(id string, expected Status, next Request) error {

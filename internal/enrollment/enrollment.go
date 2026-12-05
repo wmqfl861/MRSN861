@@ -102,6 +102,25 @@ type Store interface {
 	BindSetupKey(id string, expected Status, keyID string) error
 }
 
+// Lister is a store that also lists every request. Reconciliation between the inventory and the
+// enrollment records reads it, and so does the listing of requests. List is kept apart from
+// Store: the lifecycle of a request never needs it, so a store used only for the lifecycle does
+// not have to have it.
+type Lister interface {
+	Store
+
+	// List returns every request, the oldest first; two created at the same instant are ordered
+	// by ID. Each is the authoritative state, as Get reads it. A row that Get refuses is an
+	// error and never a request left out: a reconciliation must not pass on a store it could
+	// not read completely.
+	List() ([]Request, error)
+}
+
+var (
+	_ Lister = (*MemoryStore)(nil)
+	_ Lister = (*SQLiteStore)(nil)
+)
+
 // Cleaner removes the substrate resources that the orchestrator created while provisioning
 // a request. It runs after the request has reached a terminal state, it may run more than
 // once and concurrently for the same request, so it must be idempotent, and it has to
@@ -619,6 +638,21 @@ func (m *MemoryStore) Get(id string) (Request, error) {
 		return Request{}, ErrNotFound
 	}
 	return clone(r), nil
+}
+func (m *MemoryStore) List() ([]Request, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]Request, 0, len(m.rows))
+	for _, r := range m.rows {
+		out = append(out, clone(r))
+	}
+	slices.SortFunc(out, func(a, b Request) int {
+		if c := a.CreatedAt.Compare(b.CreatedAt); c != 0 {
+			return c
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	return out, nil
 }
 func (m *MemoryStore) CompareAndSwap(id string, expected Status, next Request) error {
 	m.mu.Lock()
