@@ -431,6 +431,83 @@ func TestARequestTheMigrationKeptWithAStrayActorIsTakenThroughToActive(t *testin
 	}
 }
 
+// The checks of the schema and the reading of the rows are one read, through the entry the
+// command calls. Between the two halves of a read the store is changed on another connection,
+// and the read still returns the state the schema was checked in. Were the two halves two
+// transactions, the rows would be the changed ones, read under a check of the store as it was
+// before.
+func TestReadCurrentChecksTheSchemaAndReadsTheRowsInOneState(t *testing.T) {
+	path := sqlitePath(t)
+	service, err := OpenSQLite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	writer, err := NewSQLiteStore(service)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Init(); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range []Request{testRequest("r1", StatusActive), testRequest("r2", StatusRevoked)} {
+		if err := writer.Create(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	other, err := OpenSQLite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	changer, err := NewSQLiteStore(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := OpenSQLiteReadOnly(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+
+	changed := false
+	betweenSchemaAndRows = func() {
+		current, err := changer.Get("r1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		current.Status = StatusRevoked
+		if err := changer.CompareAndSwap("r1", StatusActive, current); err != nil {
+			t.Fatal(err)
+		}
+		changed = true
+	}
+	t.Cleanup(func() { betweenSchemaAndRows = nil })
+
+	statuses := func(requests []Request) map[string]Status {
+		got := map[string]Status{}
+		for _, r := range requests {
+			got[r.ID] = r.Status
+		}
+		return got
+	}
+	requests, err := ReadCurrent(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed {
+		t.Fatal("the store was not changed inside the read: nothing was tested")
+	}
+	if got := statuses(requests); len(requests) != 2 || got["r1"] != StatusActive || got["r2"] != StatusRevoked {
+		t.Errorf("the read must return the state it began in, the one its schema was checked in: %+v", requests)
+	}
+	// The store did change: a read that begins now sees it.
+	betweenSchemaAndRows = nil
+	if requests, err = ReadCurrent(reader); err != nil || len(requests) != 2 || statuses(requests)["r1"] != StatusRevoked {
+		t.Errorf("a later read sees the changed store: %+v, %v", requests, err)
+	}
+}
+
 // The same guarantee through the entry the command calls, and not only through the mechanism
 // under it: whatever is committed to the store meanwhile, one ReadCurrent returns one state of
 // it. On another connection, through the store the service writes with, two rows are flipped

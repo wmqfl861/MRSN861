@@ -163,6 +163,11 @@ type queryer interface {
 // table that is not the real one is not read either: its rows might all pass by never being
 // read, and answer with an empty store. A row is checked exactly as Get checks it, so a row that
 // Get refuses is an error and never a request left out.
+// betweenSchemaAndRows runs where its name says, inside the read of ReadCurrent. Nothing sets
+// it but a test, which changes the store there, on another connection, to see that the rows a
+// read returns belong to the state the schema was checked in.
+var betweenSchemaAndRows func()
+
 func ReadCurrent(db *sql.DB) ([]Request, error) {
 	if db == nil {
 		return nil, fmt.Errorf("%w: database connection is required", ErrInvalidInput)
@@ -171,6 +176,9 @@ func ReadCurrent(db *sql.DB) ([]Request, error) {
 	err := inOneRead(db, func(ctx context.Context, q queryer) (err error) {
 		if err := checkCurrentSchema(ctx, q); err != nil {
 			return err
+		}
+		if betweenSchemaAndRows != nil {
+			betweenSchemaAndRows()
 		}
 		out, err = readAll(ctx, q)
 		return err
