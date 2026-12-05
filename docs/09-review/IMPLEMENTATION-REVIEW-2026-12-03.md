@@ -5,7 +5,7 @@ The [independent code review](INDEPENDENT-CODE-REVIEW-2026-12-03.md) identified 
 
 The first development increment after that pass, the fleet inventory, is recorded in its own section below, with the second one, the `mrsn` command and the reconciliation. On 2026-12-05 the owner granted the `workflow` scope to the local credential, without which GitHub had refused the push of these branches, and the three branches were pushed: [pull request 2](https://github.com/wmqfl861/MRSN861/pull/2) for the repair pass, [3](https://github.com/wmqfl861/MRSN861/pull/3) for the inventory layer and [4](https://github.com/wmqfl861/MRSN861/pull/4) for the second increment. Nothing is merged: that waits for the owner.
 
-The second increment was reviewed five times after that push, rounds 13 to 17. The last recommends merging it, on one condition that only the owner can confirm; it is stated under "Open for the owner" below. The commits of those rounds are local until the next push.
+The second increment was reviewed five times after that push, rounds 13 to 17. The last recommends merging it, on one condition that only the owner can confirm; it is stated under "Open for the owner" below. The commits of those rounds were pushed later on 2026-12-05, and the hosted checks ran on them; see the last section.
 
 This section tracks implementation and verification separately. The original review follows below the history line, unchanged.
 
@@ -95,7 +95,7 @@ What the tests show that is new in this increment:
 - The reader refuses what `Init` refuses or would change. For every one of the fifteen databases of one table, `ReadCurrent` and `List` refuse it and `Init` fails on it too, taken read-only; a store `Init` upgraded from each of the four earlier shapes is read.
 - A copy of the database file alone, taken while the service runs, reports a state the store no longer has. A copy taken with `VACUUM INTO`, and the file alone once the last connection has closed, report the store's.
 
-Not verified on Windows or anywhere else: a live NetBird instance, a host firewall, a real enrollment service. Linux: the tests of the write-ahead log side files, of the backup, of the read on a write-lock connection and of the concurrent reads have run on Windows only; see the section on hosted CI, last in this record.
+Not verified on Windows or anywhere else: a live NetBird instance, a host firewall, a real enrollment service. Linux: the hosted CI ran the whole suite on Ubuntu after the push, the tests of the write-ahead log side files, of the backup, of the read on a write-lock connection and of the concurrent reads among them; see the last section of this record.
 
 ### Open for the owner
 - **The condition of review 17.** The reader refuses a live record with a time that is not set. The service refuses to write such a record since `e25b08b`, and the migration ends such a row since `4137435`. A store written by the code before those commits could hold one, and nothing repairs it. What the repository shows is that it has no program that runs the enrollment service: across the history of every branch, `cmd/` held only `mrsn`, `mrsn-policy-check` and `mrsn-substrate-doctor`, and outside tests `NewService` is called only by the test support package, which writes temporary files. What it cannot show is whether some program outside it, or an earlier build of this code, ever wrote an enrollment database. **The owner is asked to confirm that none exists.** If one does, its live rows are ended through the service and its devices enroll again before the reconciliation is run on it; the way is written in the enrollment contract and tested.
@@ -122,6 +122,10 @@ GitHub Actions ran the `Go checks` workflow on every branch at the commit it was
 | `feature/inventory-layer`, `0940e4b` | push | [47496944491](https://github.com/wmqfl861/MRSN861/actions/runs/47496944491) |
 | `feature/enrollment-reconcile`, `f29bd88` | push | [47496948817](https://github.com/wmqfl861/MRSN861/actions/runs/47496948817) |
 | `feature/enrollment-reconcile`, `f29bd88` | pull request 4 | [47497049456](https://github.com/wmqfl861/MRSN861/actions/runs/47497049456) |
+| `feature/enrollment-reconcile`, `6aa2c3a` | push | [47516316878](https://github.com/wmqfl861/MRSN861/actions/runs/47516316878) |
+| `feature/enrollment-reconcile`, `6aa2c3a` | pull request 4 | [47516319330](https://github.com/wmqfl861/MRSN861/actions/runs/47516319330) |
+
+The two runs at `6aa2c3a` carry the twenty-two commits of rounds 13 to 17 and their fixes. They are the first on Linux of the tests that the second increment added, and they passed under the race detector on Ubuntu as on Windows: what opening a database to read leaves beside it, a copy of the file alone against a copy taken with `VACUUM INTO`, a read that takes no write lock on a connection set to hold it, and the reads against a store that changes under them.
 
 Pull request 3 has no run of its own. The workflow's `pull_request` trigger matches the target branch against `main` and `feature/**`, and that request targets `fix/code-review-2026-12-04`. Its checks are the ones of the push run on the same commit.
 
