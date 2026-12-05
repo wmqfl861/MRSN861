@@ -24,7 +24,7 @@ Community Edition is sufficient for documented core connectivity/access/routing,
 NetBird peers use WireGuard. ICE/STUN/path discovery and Relay are provided by the substrate. Validate TCP 443 WebSocket and UDP 443 QUIC relay in actual networks. Relay forwards encrypted tunnel data and does not equal Internet Egress. Egress gateways are explicitly approved routing peers with source/destination restrictions. A host can hold both roles only with separate approvals and firewall policy.
 
 ## 6. MRSN components
-- mrsn command: `mrsn policy` validates/evaluates JSON policy, `mrsn inventory reconcile` checks the inventory against the enrollment records, and `mrsn substrate doctor` is a read-only check that the substrate is in the state MRSN relies on. `mrsn-policy-check` and `mrsn-substrate-doctor` run the same code under the names the CI and the runbooks use. None of them changes a host or, apart from the doctor's reads, contacts a service.
+- mrsn command: `mrsn policy` validates/evaluates JSON policy, `mrsn inventory reconcile` checks the inventory against the enrollment records, `mrsn enrollment list` prints the requests of the enrollment store, and `mrsn substrate doctor` is a read-only check that the substrate is in the state MRSN relies on. `mrsn-policy-check` and `mrsn-substrate-doctor` run the same code under the names the CI and the runbooks use. None of them changes a host or, apart from the doctor's reads, contacts a service.
 - MRSN policy repository: reviewed, versioned desired state.
 - NetBird adapter: supported API/CLI boundary; capability/version detection.
 - Enrollment gate: one-time approval, fingerprint check, device-key signature at token redemption and provisioning orchestration.
