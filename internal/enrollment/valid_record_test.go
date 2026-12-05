@@ -2,6 +2,7 @@ package enrollment
 
 import (
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -187,6 +188,103 @@ func TestTimesTheServiceDoesNotOrderAreNotOrderedByTheReader(t *testing.T) {
 	if got := stored(t, pendingStore, pending.Request.ID); got.Status != StatusExpired || got.ApprovedAt != nil {
 		t.Errorf("the request expired instead: %+v", got)
 	}
+}
+
+// The service records the time its caller hands it, and a reader takes a stored time as
+// evidence only when it is set. The two agree because the service refuses the one time that is
+// no time. Handed the zero time, it made the transition and stored a time no reader takes:
+// one such record was enough to make the reconciliation refuse the whole store. No call that
+// takes a time makes a change with the zero time, and the request is as it was.
+func TestTheServiceRefusesTheZeroTime(t *testing.T) {
+	zero := time.Time{}
+	approvedChain := func(t *testing.T, s *Service, ticket Ticket, now time.Time) { approved(t, s, ticket, now) }
+	redeemedChain := func(t *testing.T, s *Service, ticket Ticket, now time.Time) {
+		approved(t, s, ticket, now)
+		redeemed(t, s, ticket, now)
+	}
+	cases := map[string]struct {
+		prepare func(t *testing.T, s *Service, ticket Ticket, now time.Time) // the chain up to the state the call needs
+		call    func(s *Service, ticket Ticket) error
+	}{
+		"Approve": {nil, func(s *Service, ticket Ticket) error {
+			_, err := s.Approve(ticket.Request.ID, ticket.Request.DeviceKeyFingerprint, owner, zero)
+			return err
+		}},
+		"ApproveWithRoles": {nil, func(s *Service, ticket Ticket) error {
+			_, err := s.ApproveWithRoles(ticket.Request.ID, ticket.Request.DeviceKeyFingerprint, owner, []string{"PEER"}, zero)
+			return err
+		}},
+		"Reject": {nil, func(s *Service, ticket Ticket) error {
+			_, err := s.Reject(ticket.Request.ID, owner, zero)
+			return err
+		}},
+		"Consume": {approvedChain, func(s *Service, ticket Ticket) error {
+			_, err := s.Consume(ticket.Request.ID, ticket.Token, consumeSignature(ticket.Request.ID, ticket.Token), zero)
+			return err
+		}},
+		"Expire": {approvedChain, func(s *Service, ticket Ticket) error {
+			_, err := s.Expire(ticket.Request.ID, zero)
+			return err
+		}},
+		"Revoke": {approvedChain, func(s *Service, ticket Ticket) error {
+			_, err := s.Revoke(ticket.Request.ID, owner, zero)
+			return err
+		}},
+		"MarkActive": {func(t *testing.T, s *Service, ticket Ticket, now time.Time) {
+			redeemedChain(t, s, ticket, now)
+			bindTestSetupKey(t, s, ticket.Request.ID)
+		}, func(s *Service, ticket Ticket) error {
+			_, err := s.MarkActive(ticket.Request.ID, "test-peer-1", zero)
+			return err
+		}},
+		"Cleanup": {func(t *testing.T, s *Service, ticket Ticket, now time.Time) {
+			redeemedChain(t, s, ticket, now)
+			activated(t, s, ticket, now)
+			if _, err := s.Revoke(ticket.Request.ID, owner, now); err != nil {
+				t.Fatal(err)
+			}
+		}, func(s *Service, ticket Ticket) error {
+			_, err := s.Cleanup(ticket.Request.ID, zero)
+			return err
+		}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			store, _, ticket, now := issued(t)
+			cleaner := &recordingCleaner{}
+			s, err := NewService(store, WithCleaner(cleaner))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.prepare != nil {
+				tc.prepare(t, s, ticket, now)
+			}
+			before, calls := stored(t, store, ticket.Request.ID), len(cleaner.Calls())
+			if err := tc.call(s, ticket); !errors.Is(err, ErrInvalidInput) {
+				t.Errorf("%s with the zero time: want ErrInvalidInput, got %v", name, err)
+			}
+			if got := stored(t, store, ticket.Request.ID); !reflect.DeepEqual(got, before) {
+				t.Errorf("%s with the zero time changed the request:\n got  %+v\nwant %+v", name, got, before)
+			}
+			if len(cleaner.Calls()) != calls {
+				t.Errorf("%s with the zero time ran the cleaner", name)
+			}
+		})
+	}
+
+	// Issue is the one call that has no request to leave as it was: it leaves none.
+	pub, _ := testKey()
+	fresh, err := NewService(NewMemoryStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ticket, err := fresh.Issue(Input{DeviceID: device, Label: "cn-dynamic-01", Region: "MAINLAND_CHINA", OS: "Ubuntu 24 LTS", DevicePublicKey: []byte(pub), RequestedRoles: []string{"PEER"}, TTL: time.Hour}, zero); !errors.Is(err, ErrInvalidInput) || ticket.Request.ID != "" {
+		t.Errorf("Issue with the zero time: want ErrInvalidInput and no request, got %q, %v", ticket.Request.ID, err)
+	}
+	// A redemption refused for its time redeemed nothing: the token still works.
+	_, s, ticket, now := issued(t)
+	approved(t, s, ticket, now)
+	redeemed(t, s, ticket, now)
 }
 
 // An ACTIVE record is the evidence that the device is enrolled. It has to carry the whole

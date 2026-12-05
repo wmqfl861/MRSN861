@@ -181,7 +181,20 @@ func validEnrollmentTTL(d time.Duration) bool {
 	return d >= time.Minute && d <= 24*time.Hour
 }
 
+// requireNow refuses the one time that is no time. The service records the time its caller
+// hands it, and a reader takes a stored time as evidence only when it is set; handed the zero
+// time, the service would write a record that no reader takes.
+func requireNow(now time.Time) error {
+	if now.IsZero() {
+		return fmt.Errorf("%w: the current time is required, and the zero time is not one", ErrInvalidInput)
+	}
+	return nil
+}
+
 func (s *Service) Issue(in Input, now time.Time) (Ticket, error) {
+	if err := requireNow(now); err != nil {
+		return Ticket{}, err
+	}
 	if !idPattern.MatchString(in.DeviceID) {
 		return Ticket{}, fmt.Errorf("%w: device ID must match %s", ErrInvalidInput, idPattern)
 	}
@@ -245,6 +258,9 @@ func (s *Service) ApproveWithRoles(id, fingerprint, actor string, approvedRoles 
 	if err != nil {
 		return Request{}, err
 	}
+	if err := requireNow(now); err != nil {
+		return Request{}, err
+	}
 	roles, err := normalizeRoles(approvedRoles)
 	if err != nil {
 		return Request{}, err
@@ -289,6 +305,9 @@ func (s *Service) Reject(id, actor string, now time.Time) (Request, error) {
 	if err != nil {
 		return Request{}, err
 	}
+	if err := requireNow(now); err != nil {
+		return Request{}, err
+	}
 	r, err := s.store.Get(id)
 	if err != nil {
 		return Request{}, err
@@ -314,6 +333,9 @@ func (s *Service) Reject(id, actor string, now time.Time) (Request, error) {
 func (s *Service) Consume(id, token string, signature []byte, now time.Time) (Request, error) {
 	if token == "" {
 		return Request{}, fmt.Errorf("%w: token required", ErrInvalidInput)
+	}
+	if err := requireNow(now); err != nil {
+		return Request{}, err
 	}
 	r, err := s.store.Get(id)
 	if err != nil {
@@ -393,6 +415,9 @@ func (s *Service) MarkActive(id, peerID string, now time.Time) (Request, error) 
 	if !idPattern.MatchString(peerID) {
 		return Request{}, fmt.Errorf("%w: invalid substrate peer ID", ErrInvalidInput)
 	}
+	if err := requireNow(now); err != nil {
+		return Request{}, err
+	}
 	r, err := s.store.Get(id)
 	if err != nil {
 		return Request{}, err
@@ -422,6 +447,9 @@ func (s *Service) MarkActive(id, peerID string, now time.Time) (Request, error) 
 // Approve and Consume apply the same transition themselves, so a request nobody sweeps
 // still cannot stay unfinished once it is touched.
 func (s *Service) Expire(id string, now time.Time) (Request, error) {
+	if err := requireNow(now); err != nil {
+		return Request{}, err
+	}
 	r, err := s.store.Get(id)
 	if err != nil {
 		return Request{}, err
@@ -469,6 +497,9 @@ func (s *Service) Revoke(id, actor string, now time.Time) (Request, error) {
 	if err != nil {
 		return Request{}, err
 	}
+	if err := requireNow(now); err != nil {
+		return Request{}, err
+	}
 	r, err := s.store.Get(id)
 	if err != nil {
 		return Request{}, err
@@ -498,6 +529,9 @@ func notYetCleaned(r *Request) { r.SubstrateCleanedAt = nil }
 // Cleanup runs the substrate cleanup for a REJECTED, EXPIRED or REVOKED request again and
 // records when it last succeeded.
 func (s *Service) Cleanup(id string, now time.Time) (Request, error) {
+	if err := requireNow(now); err != nil {
+		return Request{}, err
+	}
 	r, err := s.store.Get(id)
 	if err != nil {
 		return Request{}, err
