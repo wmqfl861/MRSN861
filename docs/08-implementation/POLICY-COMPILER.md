@@ -96,7 +96,7 @@ mrsn policy validate [--inventory inventory.json --regions regions.json] <policy
 mrsn policy evaluate [--inventory inventory.json --regions regions.json] <policy.json> <context.json> <destination.json>
 ```
 - `mrsn-policy-check` is the same command under the name the CI and the runbooks use: `mrsn-policy-check validate`, and `mrsn-policy-check eval`. `eval` and `evaluate` are both accepted everywhere; the usage shows `evaluate`.
-- `validate` prints `policy valid`. `evaluate` prints the decision as indented JSON. Every failure exits with status 2 and reports one error.
+- `validate` prints `policy valid`. `evaluate` prints the decision as indented JSON. Every failure exits with status 2 and reports one error. Asking for help is not a failure: `-h`, `--help` or `help` prints the usage on stdout and exits with 0, before the subcommand or after a subcommand the command has. The subcommand is read before any flag, so an unknown one is refused with a help flag as without it.
 - With `--inventory`, `evaluate` also checks the context against the inventory, completes it from the membership of its device, and exits with status 2 on an unknown device, region or group, or on a device that claims a region or a group it is not in.
 - A policy that matches by destination set needs `--inventory`. Without one the command reports the set it cannot resolve.
 - Flags come before the files.
