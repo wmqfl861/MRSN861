@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "groups": ["servers"],
+  "devices": ["hk-server-02"],
+  "egress_gateways": ["hk-egress-01", "hk-egress-02"]
+}

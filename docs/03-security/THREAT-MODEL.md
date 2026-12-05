@@ -7,7 +7,7 @@ Admin credentials, MRSN signing keys, device identities, substrate peer membersh
 | ID | Threat | Required mitigation |
 |---|---|---|
 | T01 | Public scanning/exposed services | Provider + host firewall, default deny, no public SSH/RDP/DB after safe migration |
-| T02 | Unauthorized enrollment | MRSN one-time approval gate, fingerprint comparison, setup-key scope/expiry, rate limits |
+| T02 | Unauthorized enrollment | MRSN one-time approval gate, fingerprint comparison, device-key signature at token redemption, setup-key scope/expiry, rate limits |
 | T03 | Admin takeover | Passkey/MFA, short sessions, at least two authenticators and offline recovery |
 | T04 | Dynamic endpoint spoofing | Authenticated substrate identity; endpoint IP is not identity; freshness and audit |
 | T05 | MITM | Substrate WireGuard identity, strict TLS validation, signed MRSN policy artifacts |
@@ -34,4 +34,4 @@ Compromised peer: remove MRSN authorization, revoke substrate peer/policies, rem
 Controller compromise: stop new enrollment and policy publishing, protect offline signing authority, rebuild from trusted artifacts, restore verified backup, rotate credentials and reconcile all peers.
 
 ## Required tests
-Reject unapproved enrollment; deny revoked peers; prove Relay cannot decrypt payload; prevent open Egress proxy; verify IPv6 parity; reject stale endpoint identity claims; ensure DNS does not bypass ACL; reject route loops; rollback invalid firewall changes; prevent privilege escalation during controller outage; reject unsigned policy artifact.
+Reject unapproved enrollment; reject token redemption without a valid device-key signature; deny revoked peers; prove Relay cannot decrypt payload; prevent open Egress proxy; verify IPv6 parity; reject stale endpoint identity claims; ensure DNS does not bypass ACL; reject route loops; rollback invalid firewall changes; prevent privilege escalation during controller outage; reject unsigned policy artifact.

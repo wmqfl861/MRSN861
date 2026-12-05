@@ -1,0 +1,89 @@
+package strictjson
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestDecodeExtensibleAcceptsUnknownFields(t *testing.T) {
+	var dst struct {
+		Name string `json:"name"`
+	}
+	data := []byte(`{"name":"sample","metadata":[{"label":"example","limit":1e400}]}`)
+	if err := DecodeExtensible(data, &dst); err != nil || dst.Name != "sample" {
+		t.Fatalf("DecodeExtensible: name=%q, error=%v", dst.Name, err)
+	}
+	if err := Decode(data, &dst); err == nil {
+		t.Fatal("Decode accepted an unknown field")
+	}
+}
+
+func TestDecodeExtensibleRejectsAmbiguousOrTrailingData(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		data string
+	}{
+		{"duplicate", `{"name":"first","name":"second"}`},
+		{"case variant", `{"name":"first","Name":"second"}`},
+		{"Unicode case fold", `{"Key":"first","\u212aey":"second"}`},
+		{"nested duplicate", `{"metadata":[{"label":1,"label":2}]}`},
+		{"trailing value", `{"name":"sample"} []`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var dst struct {
+				Name string `json:"name"`
+			}
+			if err := DecodeExtensible([]byte(tc.data), &dst); err == nil {
+				t.Fatal("ambiguous or trailing JSON was accepted")
+			}
+		})
+	}
+}
+
+func TestDecodeExtensibleBoundsContainerDepth(t *testing.T) {
+	var dst any
+	for _, depth := range []int{64, 65} {
+		data := strings.Repeat("[", depth) + "0" + strings.Repeat("]", depth)
+		err := DecodeExtensible([]byte(data), &dst)
+		if depth == 64 && err != nil || depth == 65 && (err == nil || !strings.Contains(err.Error(), "nesting")) {
+			t.Errorf("nesting depth %d: %v", depth, err)
+		}
+	}
+}
+
+// The first-value scan is bounded; the trailing-value check must be too. A
+// second value must be rejected by inspecting the remaining bytes rather than
+// by decoding it into a generic value, which allocates for every container.
+func TestDecodeRejectsTrailingValueWithoutDecodingIt(t *testing.T) {
+	var dst struct {
+		Name string `json:"name"`
+	}
+	body := `{"name":"sample"} ` + strings.Repeat("[", 60) + strings.Repeat("]", 60)
+	allocs := testing.AllocsPerRun(20, func() {
+		_ = DecodeExtensible([]byte(body), &dst)
+	})
+	if allocs > 64 {
+		t.Errorf("rejecting a trailing value allocated %.0f objects; it was decoded before rejection", allocs)
+	}
+	// Whitespace around the single value is not a second value.
+	if err := DecodeExtensible([]byte(" {\t\"name\":\"sample\"}\r\n"), &dst); err != nil || dst.Name != "sample" {
+		t.Fatalf("surrounding whitespace was refused: name=%q, err=%v", dst.Name, err)
+	}
+}
+
+// JSON allows exactly four whitespace characters. Other Unicode spaces and
+// control characters after a value are invalid, so a response carrying them
+// must not be accepted as if it ended cleanly.
+func TestDecodeRejectsNonJSONWhitespaceAfterValue(t *testing.T) {
+	type decoder func([]byte, any) error
+	for name, decode := range map[string]decoder{"Decode": Decode, "DecodeExtensible": DecodeExtensible} {
+		for _, tail := range []string{"\v", "\f", "\u0085", "\u00a0", "\u2028", "\x00"} {
+			var dst struct {
+				Name string `json:"name"`
+			}
+			if err := decode([]byte(`{"name":"sample"}`+tail), &dst); err == nil {
+				t.Errorf("%s accepted trailing byte %q", name, tail)
+			}
+		}
+	}
+}

@@ -1,0 +1,4 @@
+# Keep every text file LF in the working tree on all platforms.
+# Without this, Windows checkouts get CRLF and `gofmt -l` (CI, CR-15) flags every file;
+# shell scripts and patches under docs/ would also stop working when checked out there.
+* text=auto eol=lf

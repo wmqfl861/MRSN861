@@ -14,10 +14,16 @@ This template is provider-agnostic. A cloud vendor name is optional diagnostic m
 | Outbound UDP | verified / blocked / unknown |
 | Outbound TCP 443 | verified / blocked / unknown |
 | Overlay enrolled | yes / no |
+| Overlay interface | interface name, e.g. wt0 |
+| Overlay CIDRs | IPv4: TBD / IPv6: TBD (both required; distinct prefixes must not overlap within a family) |
+| Management ports to move behind the overlay | Each `protocol/port` plus observed path for both address families: `INPUT` (local on the inventoried port), `FORWARD`, or unknown/mixed. Example: `tcp/22 INPUT`. Only explicitly local `INPUT` is supported; check Docker publishing, translation and alternate paths. |
+| Overlay connectivity verified | time / operator / evidence reference |
 | Provider console exists | owner confirms yes |
-| Console login/recovery tested | yes / no |
+| Console login/recovery tested | time / operator / evidence reference |
+| Fixed MRSN firewall object observed | Linux: `inet mrsn_guard`; Windows: `MRSN Managed Rules`. Record exact target / `ABSENT`, `PRESENT`, or unknown / time / operator / evidence reference. Only verified `ABSENT` permits a plan; do not remove or adopt an existing object. |
+| Existing public management allow rules | Windows only: record each exact rule `Name` (not `DisplayName` or a pattern), its policy store in the evidence, and its original `enabled: true` or `enabled: false`. Unknown state or ambiguous names block the plan. Include originally disabled rules; Linux needs no rule inventory. |
 | Emergency access method | TBD |
-| Firewall migration allowed | only after recovery test |
+| Firewall migration plan review | Plan-only; nothing is applied. Overlay, console, and managed-object checks must be current (at most 24 hours old and not future-dated). Revalidate paths and live ownership/state before any future application. |
 
 ## Current confirmed fleet-level facts
 - 10–30 initial servers.

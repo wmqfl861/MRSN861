@@ -1,5 +1,146 @@
 # MRSN Implementation Review — 2026-12-03
 
+## Current status (2026-12-04)
+The [independent code review](INDEPENDENT-CODE-REVIEW-2026-12-03.md) identified CR-01 through CR-25. The first repair pass ended at `83e6f2f` on the local branch `fix/code-review-2026-12-04`. Five further read-only Codex reviews each led to fixes; the sixth, of `cd63e12`, recommended merging the local code with no high- or medium-priority blockers outstanding. None of the reviews executed tests, and none covered live integration. See the review sections below for what each pass found and what remains a release gate.
+
+This section tracks implementation and verification separately. The original review follows below the history line, unchanged.
+
+No privileged networking integration exists, so none was reviewed. No live NetBird instance and no real host were used, and neither nftables nor the Windows firewall was executed. See the verification notes below.
+
+### First repair pass (`bda2352` to `83e6f2f`)
+| Commit | Step | Findings |
+| --- | --- | --- |
+| `8aa36ff` | style: gofmt all Go sources | CR-15 |
+| `b22f70f` | ci: check formatting, pin actions, add Windows and linters | CR-15, CR-24 |
+| `61a62b8` | fix(regions): make the registry immutable after load | CR-21 |
+| `83b147a` | fix(firewall): split the migration plan per platform | CR-06, CR-22 |
+| `37a384d` | fix(egress): require fresh measurements and stabilize selection | CR-11, CR-12, CR-13 |
+| `c8277df` | fix(enrollment): require a device-key signature and complete the lifecycle | CR-05, CR-10, CR-16 |
+| `130290d` | fix(policy): evaluate scoped defaults and validate destinations and references | CR-01, CR-02, CR-03, CR-07, CR-08, CR-09, CR-17, CR-18, CR-23 |
+| `7e0954a` | fix(netbird): make setup-key creation safe and check the substrate | CR-04, CR-14, CR-19, CR-20 |
+| `83e6f2f` | docs: current status, strict CI commands, contract and plan wording | CR-25 |
+
+### Follow-up to the first Codex review
+These follow-ups are separate from the first-pass results below. They do not establish live integration or production readiness.
+
+| Commit | Follow-up | Local verification |
+| --- | --- | --- |
+| `e91466c` | Expand workflow triggers; build, test and scan with the same patched Go toolchain. | Go 1.26.11: clean checkout, build, vet, race tests, strict CLI examples, actionlint and pinned vulnerability scan. |
+| `17c5422` | Fail closed for IPv6 TUNNEL; restrict FIXED dwell to configured gateways; reject future telemetry and require exact source-to-gateway authorization. | Go 1.26.11: clean checkout, format, build, vet, race tests; scoped staticcheck. |
+| `7228946` | Reject IP literals in DNS name inputs and exact DNS rules; share strict JSON decoding between the CLI and region registry; document v1 egress policy migration. | Go 1.26.11: clean checkout, format, build, vet, race tests; scoped staticcheck and strict CLI examples. |
+| `24b9a77` | Refuse unsupported/ambiguous firewall paths and overlapping prefixes; require verified managed-object absence and original Windows rule state; enforce the rollback duration on serialization and parsing. | Go 1.26.11: clean checkout, format, build, vet and race tests; scoped staticcheck and Linux/amd64 cross-vet. No firewall was applied. |
+| `d6f8e35` | Validate device public keys and stored fingerprints; read committed setup-key bindings before cleanup; block premature activation; transact legacy SQLite upgrades and quarantine unverified historical peers. | Go 1.26.11: format, vet, race tests, staticcheck, tidy/verify and ten repeated SQLite concurrency runs. |
+| `1f0d617` | Use exact setup-key attempt identities, report ambiguous outcomes, verify deletion independently, and refuse invalid diagnostic inventory. Redact deliberate logging and transport diagnostics. | Go 1.26.11: scoped format, vet, race tests and staticcheck with local HTTP fixtures; no live NetBird. |
+
+The follow-up does not provide a provisioning orchestrator, a durable journal of external effects, a firewall executor, or a deployed authorization source for the selector. A legacy database backup and manual verification of quarantined peer references are required before relying on a migrated deployment. NetBird integration and firewall changes must still be validated against the pinned substrate and disposable canaries before release.
+
+### Second Codex review (`aaf98ac`)
+Codex performed a read-only source review of the seven follow-up commits. It recommended holding the merge: imported enrollment state and cleanup evidence required more validation, and NetBird's create and diagnostic decisions needed independent identity and unambiguous inventory checks. The review did not execute tests or validate hosted CI, NetBird or firewall behavior. The separate Windows snapshot verification of `aaf98ac` passed build, vet, race tests, staticcheck, actionlint and policy examples on Go 1.26.11, with no advisories reported by the pinned govulncheck. Passing those checks did not close the findings.
+
+| Commit | Follow-up to the second review |
+| --- | --- |
+| `0b5c1f9` | Retire the automatic formatter with repository write access; distinguish compiler and backup requirements from release evidence. |
+| `712f76b`, `8784b22` | Allow extension fields in shared JSON response decoding while rejecting ambiguous keys; the key scan does not coerce unrelated numbers. |
+| `bb3fa66` | Confirm setup-key identity against an independent inventory read, reject ambiguous response JSON, and reconcile policy group references against the group inventory. |
+| `2aa11b0` | Require prime-order public keys, validate approval and binding evidence on upgrade to enrollment schema v2, archive historical payloads, and disregard unverified cleanup completion. |
+| `bc046b5` | Refuse nonliteral Windows interface aliases and ambiguous serialized firewall plans; generated plans remain non-executable. |
+
+### Third Codex review (`5af0c86`)
+Codex's read-only source review recommended holding the merge because historical database references could reach automatic cleanup and because NetBird compensation could substitute an ID after it had corroborated the original. The separate local verification of `5af0c86` passed; it was not evidence of remote behavior or a resolution of the review findings.
+
+| Commit | Follow-up to the third review |
+| --- | --- |
+| `ae98313` | Keep the corroborated setup-key ID through compensation and require exact response fields for confirmed absence. |
+| `e48de48` | Upgrade enrollment storage to v3. Quarantine existing substrate references, enforce the issuance TTL on retained local records, and verify the version marker in the migration transaction. |
+| `6364b3c` | Use a case-folded set for duplicate-key checks, bound container nesting to 64, and build diagnosis paths only when needed. |
+
+Before upgrading a deployment, stop older writers and back up the database. Owners must reconcile quarantined resource records against independently verified data. Real NetBird integration and live firewall changes and rollback remain release gates; the local planner does not apply changes.
+
+### Fourth and fifth Codex reviews (`212adac`, `b94f88b`)
+Each read-only review found two remaining medium-priority blockers, which were fixed before the next pass: a request-table rebuild could drop a connection-local TEMP trigger, the trigger check ran after the audit table was created, a trailing JSON value was decoded before being rejected, and non-JSON whitespace after a value was accepted.
+
+| Commit | Follow-up |
+| --- | --- |
+| `16310f0`, `b94f88b` | Refuse TEMP triggers on the request table; reject trailing JSON values from the remaining bytes. |
+| `a0f1372`, `cd63e12` | Accept only the four JSON whitespace characters after a value; check request-table triggers before creating any table. |
+
+### Sixth Codex review (`cd63e12`)
+Codex recommended merging `cd63e12`: its read-only source review found no high- or medium-priority blockers and no regression in previously closed items. The review did not execute tests. A separate clean-checkout verification of `cd63e12` on Windows passed gofmt, module verification, build, vet, race tests, staticcheck, actionlint, the strict policy examples and the pinned govulncheck on Go 1.26.11, plus compatibility tests on Go 1.26.0 and cgo-free builds for Windows and Linux/amd64. Hosted CI has not run on this branch, and Linux was only cross-built. This recommendation covers the local code only. Real NetBird integration, live firewall changes and rollback, the external provisioning orchestrator, and deployment backup and restore remain unverified release gates.
+
+### First-pass implementation notes
+The entries below describe `83e6f2f` unless they cite a later commit. They are not a substitute for the follow-up review.
+
+### Policy compiler
+| ID | First-pass state | Changed by |
+| --- | --- | --- |
+| R-01 | Holds. The compiler and the CLI do not call NetBird, modify routes, change firewall rules or forward traffic. | — |
+| R-02 | Fixed. `Evaluate` follows ROUTING-AND-EGRESS §4 in layers: a matching deny is a veto; destination rules are chosen by scope, then specificity; a bare `any` rule is the default egress of the narrowest scope that has one; then the policy default. An `any` rule with a protocol or port predicate is a destination rule. An IPv4-mapped address hits the same rules as the IPv4 address. The four blueprint vectors are table-driven tests. | `130290d` (CR-01, CR-02) |
+| R-03 | Fixed for the static input, not wired to runtime roles. An egress action names an approved gateway and may name an approved backup. With an inventory the approved gateways come from the inventory alone. Runtime role approval is not a source yet: the inventory file stands in for the EGRESS role granted at enrollment. | `130290d` (CR-08, CR-09) |
+| R-04 | Fixed. The destination is validated once at the entry of `Evaluate`, so an invalid domain is an error whichever rules are in scope and an empty destination is an error. A policy with a protocol or port predicate requires both from the caller. The CLI rejects duplicate JSON keys, also when they differ only by case. | `130290d` (CR-03, CR-17) |
+| R-05 | Partly fixed. Two allow rules of one scope that select different actions for the same destinations are rejected at compile time. Rules of two different groups still conflict only for a device in both groups; the inventory records no memberships, so that conflict stays an evaluation-time error. | `130290d` (CR-07) |
+| R-06 | Unchanged: NOT IMPLEMENTED. The caller supplies the hostname. | — |
+| R-07 | Unchanged in principle: the sample policy uses default direct, and production policies must use default deny or catch-all rules where traffic must not leak direct. An egress action now carries `failure_mode` (FAIL_CLOSED unless FAIL_OPEN is written) and `ipv6_mode` (BLOCK unless written). | `130290d` (CR-09) |
+| R-08 | Unchanged: NOT IMPLEMENTED in the compiler, which has no gateway topology graph. The egress selector rejects self-egress and a source device configured as its own gateway. | `37a384d` (CR-13) |
+| R-09 | Unchanged: NOT IMPLEMENTED; nothing is installed. An egress action declares `ipv6_mode` and the selector applies it. | `130290d` (CR-09) |
+| R-10 | A REST adapter exists, see N-01 to N-05. The compiler still does not call it. | `7e0954a` |
+
+Also from the independent review: `CompileWithInventory` rejects a rule scoped to an ID that no inventory knows, and region scopes name region codes (CR-08). Every egress rule needs `compliance_ref`, the owner's record that confirms the destination (CR-18). A suffix of one label, such as `*.com`, is rejected (CR-23). Without an inventory `Compile` stays permissive, and the CLI says so on stderr.
+
+### Enrollment
+| ID | First-pass state | Changed by |
+| --- | --- | --- |
+| E-01 | Holds. | — |
+| E-02 | Fixed. The independent review (CR-05) showed that the token plus the public key was enough to consume a request. `Consume` now needs an Ed25519 signature by the key of the request over `ConsumeMessage(requestID, token)`. The request stores the key itself and keeps the SHA-256 fingerprint for approval. Remaining: the signed message is the same for every attempt, so a captured (token, signature) pair can be replayed until the first successful redemption. | `c8277df` (CR-05) |
+| E-03 | Holds. | — |
+| E-04 | Concurrent `Consume` calls cannot both redeem the same token. The SQLite test with a busy timeout requires exactly one winner; under contention without the timeout, zero winners is also allowed and the request remains APPROVED for retry. | `c8277df` (CR-16) |
+| E-05 | Partly done. SQLiteStore is tested on a real file with the pinned driver, including persistence across close and reopen. Encrypted backup and a restart recovery procedure are still required. | `c8277df` (CR-16) |
+| E-06 | NOT IMPLEMENTED. The domain package has the seams: `SetSetupKey`, which is atomic, `MarkActive`, and a `Cleaner` hook that runs when a request is REJECTED, EXPIRED or REVOKED. | `c8277df` (CR-10) |
+| E-07 | Partly fixed. EXPIRED is a state. `Expire` moves a PENDING or APPROVED request past its deadline, and `Approve` and `Consume` do the same before returning `ErrExpired`. PROVISIONING and ACTIVE have no deadline and there is no background sweep. | `c8277df` (CR-10) |
+| E-08 | Implemented and driver-backed. The pinned driver is `modernc.org/sqlite` v1.64.0, the first third-party dependency of the project (owner decision of 2026-12-04). `OpenSQLite` opens the database with a busy timeout and WAL. | `c8277df` (CR-16) |
+| E-09 | Fixed in part. A swap updates only status and payload. The token hash, the expiry and the setup-key binding live in columns that only `Create` and `BindSetupKey` write. Still open: schema versioning beyond the one column that `Init` adds, context-aware store methods and query timeouts, backup settings. | `c8277df` (CR-10, CR-16) |
+
+Also from the independent review (CR-10): states are PENDING, APPROVED, PROVISIONING and ACTIVE, plus REJECTED, EXPIRED and REVOKED. Who approved, rejected or revoked is recorded. The peer is recorded from what MRSN observes, never from the device. The device ID is bound at `Issue`.
+
+### NetBird adapter
+| ID | First-pass state | Changed by |
+| --- | --- | --- |
+| N-01 | An injected HTTP client with a zero timeout gets 15 s. Common Go formatting verbs redact credentials; Codex found separate exposure paths in HTTP error bodies and structured logging. | `7e0954a` (CR-20) |
+| N-02 | The setup-key ID now accepts the documented string representation and numeric compatibility form. The first pass attempted best-effort cleanup by name; Codex found it did not establish ownership or prove an ambiguous create did not commit. | `7e0954a` (CR-04) |
+| N-03 | Holds. | — |
+| N-04 | NOT VERIFIED. Paths and JSON field names were checked against the NetBird source at tag v0.84.1 (commit `c3cbccc`). Nothing ran against a live instance. | `7e0954a` (CR-20) |
+| N-05 | Partly changed. Added: policy list and delete, and the read-only health check behind `mrsn substrate doctor` (pinned server version, no policy named Default, no rule referencing the All group, no setup key). Still missing: peer and group membership updates, networks and resources, route management, capability detection. No service invokes the client. | `7e0954a` (CR-14, CR-19) |
+
+### Egress selector
+Fixed in `37a384d`: a candidate needs a measurement no older than `MaxMeasurementAge`, in every mode (CR-11). The caller passes the current gateway back in; it is kept for at least 30 s and unless a challenger is 20 ms and 20 percent faster, and an ineligible current gateway is replaced at once (CR-12). A wildcard allowlist entry matches nothing, every configured gateway must name a candidate and must not be the source device (CR-13).
+Unchanged: measurements are input, and destination probes, OS route application, gateway ACL enforcement and A→B→A loop detection are not implemented.
+
+### Firewall planner
+F-01: rewritten in `83b147a` (CR-06). Linux adds one MRSN-owned nftables table and touches nothing else; rollback deletes the table. Windows adds one allow rule per port scoped to the overlay and disables exactly the inventoried public rules. Plan only; `ApplyEnabled` is false.
+F-02: holds by design, with one exception that ARCHITECTURE §9 now states: on Windows the plan disables rules MRSN does not own. Verifications are records with time, operator and evidence, valid for 24 hours before the required `Options.Now` (CR-22).
+
+### Region registry
+G-01 and G-02 hold. G-03 is superseded: there is no runtime `Add`, and a registry cannot change after construction (CR-21, `61a62b8`). `configs/regions.json` is loaded by the policy CLI.
+
+### Build and CI (CR-15, CR-24)
+The formatting gate rejects unformatted files instead of rewriting the working tree. In `e91466c`, the workflow was extended to pushes to `main`, `feature/**` and `fix/**`, and pull requests targeting `main` or `feature/**`. Actions are pinned to commit SHAs. CI pins Go 1.26.11 across the Ubuntu/Windows test matrix and the lint job; `go.mod` retains the 1.26.0 minimum. The lint job runs staticcheck and govulncheck v1.10.0 without switching the Go toolchain. A fresh Windows checkout of `e91466c` passed the local format check, build, vet, race tests, strict policy examples, actionlint and the pinned vulnerability scan. Hosted CI has not run on this branch.
+
+### Phase 0
+G0 remains PENDING. No real host, provider console or cross-region link was tested in any of this work.
+
+### First-pass verification (`83e6f2f`)
+On Windows amd64, the first pass ran `go vet ./...`, `go test -race -count=1 ./...` and the strict policy examples with Go 1.27.4 and 1.26.0. The local format check, staticcheck, module checks and actionlint also passed. This records those runs, not the result of the follow-up branch or GitHub Actions. A later scan with Go 1.26.0 reported standard-library advisories; the pinned scanner found none in a local scan with Go 1.26.11 before the follow-up module changes.
+- Statement coverage: policy 98.4%, firewall 100%, netbird 93.8%, policy CLI 93.5%, enrollment 92.8%, egress 91.3%, substrate doctor 89.3%, regions 88.9%.
+- The independent reviewer's original repro tests, run against the fixed code. For the policy engine their egress rules were given the `compliance_ref` the engine now requires; then vector 1, the IPv4-mapped address, the empty destination, the malformed domain and the static conflict pass the reviewer's own assertions. For NetBird the string setup-key ID and the token in `%+v` pass. Three policy tests fail by decision: a zoned address and a destination without protocol or port are errors rather than deny, and `Compile` without an inventory stays permissive. One NetBird test fails because an ID with a space or `..` is now rejected instead of escaped, which is the fix the reviewer proposed.
+- Each commit was checked out alone, built, vetted and tested.
+
+Not verified in the first pass: a live NetBird instance; nftables and the Windows firewall (the TCP-only ruleset matched the historical fixture); execution on Linux; hosted CI on this branch.
+
+---
+
+Everything below is the review as it was written on 2026-12-03. It is kept unchanged as history.
+
+# MRSN Implementation Review — 2026-12-03
+
 ## Review status
 **Internal second-pass review: completed. Independent third-party code review: pending.** This review is not represented as an external/subagent review. No privileged networking integration was reviewed because none has been implemented.
 

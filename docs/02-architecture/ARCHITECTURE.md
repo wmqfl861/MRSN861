@@ -13,6 +13,8 @@ MRSN: enrollment approval/fingerprint verification, extensible region registry, 
 
 Use supported NetBird Management APIs, CLI and configuration. Never write directly to its internal database. A versioned adapter isolates MRSN from substrate API changes.
 
+A default NetBird account puts every peer into the `All` group and enables a `Default` policy that lets `All` reach `All`. Before relying on default deny, remove that policy and eliminate `All` references. `mrsn substrate doctor` checks these prerequisites; it does not prove the effective authorization of every peer or resource.
+
 ## 4. Control plane
 NetBird Management/Signal/Relay remain substrate control services. MRSN controller/CLI stores desired MRSN policy, compiles and validates it, then invokes the adapter. NetBird dashboard is used for substrate functions in V1. MRSN UI is initially read-only plus approval/policy workflow.
 
@@ -23,9 +25,10 @@ NetBird peers use WireGuard. ICE/STUN/path discovery and Relay are provided by t
 
 ## 6. MRSN components
 - mrsn-policy-check: validate/evaluate JSON policy; no privileged networking.
+- mrsn-substrate-doctor: read-only check that the substrate is in the state MRSN relies on.
 - MRSN policy repository: reviewed, versioned desired state.
 - NetBird adapter: supported API/CLI boundary; capability/version detection.
-- Enrollment gate: one-time approval, fingerprint check and provisioning orchestration.
+- Enrollment gate: one-time approval, fingerprint check, device-key signature at token redemption and provisioning orchestration.
 - Egress selector/proxy: approved candidate selection and fail-closed destination proxy.
 - Host hardening tool: additive firewall rules, independent rollback timer and emergency route checks.
 - Audit collector: enrollment, policy changes, route decisions, revocation and connection metadata.
@@ -38,7 +41,9 @@ Server platforms: Windows 11 Pro, Ubuntu 24 LTS and Ubuntu 26 LTS. Current regio
 Management console defaults to overlay-only reachability. If mobile administrators cannot join overlay, public exposure is a separate owner decision and must use a separate listener, strong re-authentication and restricted access. SSH uses short-lived SSH certificates if feasible, otherwise individual keys; RDP uses native client over overlay. Do not store plaintext server passwords.
 
 ## 9. Host firewall
-MRSN must not flush or rewrite global firewall state. Linux: additive dedicated nftables table/chains, account for input and forward paths, coexist with UFW/Docker and preserve existing rules. Windows: named firewall rule group; no custom kernel driver in V1. Every change uses independent systemd timer/Windows Scheduled Task rollback. The owner confirms provider consoles exist; recovery login and rollback still must be tested per canary before public management ports are closed.
+MRSN must not flush or rewrite global firewall state. Linux uses a dedicated, additive nftables table. The planner covers local input only; forwarded management traffic remains blocked from planned migration until its coverage and coexistence with UFW/Docker are verified. Windows uses a named rule group and disables only individually inventoried, enabled public management allow rules. It must not use a blanket block that would override the overlay allow rules. No custom kernel driver is used in V1.
+
+The current planner applies nothing. A future executor must revalidate object ownership and rule state, roll back only its own changes with an independent systemd timer or Windows Scheduled Task, and prove console recovery and rollback per canary before public management access is closed.
 
 ## 10. IPv4/IPv6 and dynamic endpoint
 Use substrate dual-stack overlay. Keep public endpoints mutable and device identity stable. Dynamic endpoint discovery belongs to NetBird. Validate IPv6 leak behavior separately for every egress policy.
@@ -47,7 +52,7 @@ Use substrate dual-stack overlay. Keep public endpoints mutable and device ident
 Reuse NetBird DNS/resource functions where suitable. MRSN owns constrained service registry and stable naming. V1 services are explicit PRIVATE_DIRECT records with ACL; no automatic port discovery. Use an owned domain subdomain and DNS-01 certificates where publicly trusted HTTPS is required.
 
 ## 12. Outage behavior
-NetBird CE peer/control behavior must be measured; do not assume commercial HA. MRSN retains last committed policy snapshot, blocks privilege escalation while control is unavailable and provides tested backup/restore. Egress and firewall fail-closed behavior remains local.
+NetBird CE peer/control behavior must be measured; do not assume commercial HA. The deployment must retain its last committed policy snapshot and prevent privilege escalation while control is unavailable. Proving backup and restore on the target deployment remains a release gate. Fail-closed egress decisions are local; the firewall planner does not execute host changes.
 
 ## 13. Deployment hypothesis
 HK controller and HK/US/MY relay candidates are hypotheses, not fixed topology. Phase 0 selects locations from measured connectivity. Provider brands are not part of the architecture.

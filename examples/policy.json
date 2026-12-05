@@ -1,7 +1,7 @@
 {
   "version": 1,
   "default": { "kind": "direct" },
-  "approved_gateways": ["hk-egress-01", "us-egress-01"],
+  "approved_gateways": ["hk-egress-01", "hk-egress-02"],
   "rules": [
     {
       "id": "global-deny-sensitive",
@@ -10,18 +10,20 @@
       "match": { "kind": "domain_suffix", "value": "*.blocked.example" }
     },
     {
-      "id": "mainland-ai-via-us",
+      "id": "cn-own-service-via-hk",
       "effect": "allow",
-      "scope": { "kind": "region", "id": "MAINLAND_CHINA" },
-      "match": { "kind": "domain_suffix", "value": "*.ai.example" },
-      "action": { "kind": "egress", "gateway": "us-egress-01" }
+      "scope": { "kind": "region", "id": "CN-MAINLAND" },
+      "match": { "kind": "domain_suffix", "value": "*.corp.example" },
+      "action": { "kind": "egress", "gateway": "hk-egress-01", "backup_gateway": "hk-egress-02" },
+      "compliance_ref": "approvals/destinations/corp-example"
     },
     {
       "id": "hk-device-pinned",
       "effect": "allow",
       "scope": { "kind": "device", "id": "hk-server-02" },
       "match": { "kind": "cidr", "value": "203.0.113.0/24", "protocol": "tcp", "port": 443 },
-      "action": { "kind": "egress", "gateway": "hk-egress-01" }
+      "action": { "kind": "egress", "gateway": "hk-egress-01" },
+      "compliance_ref": "approvals/destinations/203-0-113-0-24"
     }
   ]
 }

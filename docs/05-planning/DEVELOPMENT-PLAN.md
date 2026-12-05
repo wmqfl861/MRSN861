@@ -37,7 +37,7 @@ Deploy pinned NetBird CE; enroll canary nodes across regions; configure groups a
 G1: canary overlay connectivity; unapproved enrollment blocked by MRSN workflow; console recovery tested; substrate revocation tested and measured.
 
 ## 4. M2 — default deny and public-surface migration (2–3 weeks provisional)
-Additive firewall policy, separate nftables table and Windows named rules; preserve Docker/UFW/Windows existing policy; independent systemd timer/Windows Task Scheduler rollback; SSH short-lived cert or per-admin keys; RDP native client over overlay; canary rollout and external IPv4/IPv6 scans.
+Additive firewall policy, separate nftables table and Windows named rules; preserve Docker/UFW and every existing rule on Linux, where only an MRSN-owned table is added; on Windows disable only the inventoried public management rules; independent systemd timer/Windows Task Scheduler rollback; SSH short-lived cert or per-admin keys; RDP native client over overlay; canary rollout and external IPv4/IPv6 scans.
 
 G2: management access verified; external scan shows selected SSH/RDP/database ports closed; invalid firewall config auto-rolls back within owner-approved threshold; no management lockout. Hosts without tested console recovery are not locked down.
 

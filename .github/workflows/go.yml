@@ -1,21 +1,58 @@
 name: Go checks
 on:
   push:
-    branches: [main, "feature/**"]
+    branches: [main, "feature/**", "fix/**"]
   pull_request:
-    branches: [main]
+    branches: [main, "feature/**"]
 permissions:
   contents: read
+env:
+  # go.mod declares the minimum; CI tests and scans the patched toolchain.
+  GO_VERSION: '1.26.11'
+  GOTOOLCHAIN: local
 jobs:
   test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+      # Check formatting; `gofmt -w` rewrote the working tree and could only fail on syntax errors.
+      - name: gofmt
+        shell: bash
+        run: |
+          out="$(gofmt -l cmd internal)"
+          if [ -n "$out" ]; then
+            echo "Files are not gofmt-formatted:"
+            echo "$out"
+            exit 1
+          fi
+      - run: go vet ./...
+      - run: go test -race -count=1 ./...
+      # With the inventory and the region registry every scope ID of the policy and of the
+      # evaluation context must be known; without them an unknown ID compiles and never matches.
+      - run: go run ./cmd/mrsn-policy-check validate --inventory examples/inventory.json --regions configs/regions.json examples/policy.json
+      - run: go run ./cmd/mrsn-policy-check eval --inventory examples/inventory.json --regions configs/regions.json examples/policy.json examples/context.json examples/destination.json
+  lint:
+    name: staticcheck and govulncheck
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: '1.23.x'
+          go-version: ${{ env.GO_VERSION }}
           cache: true
-      - run: find . -name '*.go' -not -path './vendor/*' -print0 | xargs -0 gofmt -w
-      - run: go vet ./...
-      - run: go test -race ./...
-      - run: go run ./cmd/mrsn-policy-check validate examples/policy.json
+      - uses: dominikh/staticcheck-action@9716614d4101e79b4340dd97b10e54d68234e431 # v1.4.1
+        with:
+          install-go: false
+          version: v0.8.2
+      # Use the same Go toolchain for tests and scanning, and pin the scanner version.
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...

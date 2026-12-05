@@ -1,0 +1,354 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/wmqfl861/MRSN861/internal/policy"
+	"github.com/wmqfl861/MRSN861/internal/strictjson"
+)
+
+const (
+	examples    = "../../examples"
+	reviewCases = "../../docs/09-review/evidence-2026-12-03/cases"
+	regionsFile = "../../configs/regions.json"
+)
+
+func cli(t *testing.T, args ...string) (int, string, string) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	code := run(args, &stdout, &stderr)
+	return code, stdout.String(), stderr.String()
+}
+
+func writeFile(t *testing.T, name, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+var inventoryFlags = []string{"--inventory", filepath.Join(examples, "inventory.json"), "--regions", regionsFile}
+
+// The one line the non-strict mode prints to stderr. It is spelled out here, independently of
+// main.go, so that a change to the wording has to be made knowingly.
+const noticeLine = "no inventory was supplied: unknown scope IDs are not checked; pass --inventory inventory.json --regions regions.json to check them"
+
+func TestValidateExamples(t *testing.T) {
+	path := filepath.Join(examples, "policy.json")
+	for name, tc := range map[string]struct {
+		args   []string
+		stderr string
+	}{
+		"without inventory": {[]string{"validate", path}, noticeLine + "\n"},
+		"with inventory":    {append(append([]string{"validate"}, inventoryFlags...), path), ""},
+	} {
+		code, stdout, stderr := cli(t, tc.args...)
+		if code != 0 || stdout != "policy valid\n" || stderr != tc.stderr {
+			t.Errorf("%s: want exit 0, stdout %q and stderr %q, got exit %d, stdout %q, stderr %q", name, "policy valid\n", tc.stderr, code, stdout, stderr)
+		}
+	}
+}
+
+func TestEvalExample(t *testing.T) {
+	want := policy.Decision{
+		Action:    policy.Action{Kind: "egress", Gateway: "hk-egress-01", FailureMode: "FAIL_CLOSED", IPv6Mode: "BLOCK"},
+		RuleIDs:   []string{"hk-device-pinned"},
+		Reason:    "destination rule: narrowest scope, then most specific match",
+		ScopeKind: "device",
+	}
+	files := []string{filepath.Join(examples, "policy.json"), filepath.Join(examples, "context.json"), filepath.Join(examples, "destination.json")}
+	var outputs []string
+	for name, tc := range map[string]struct {
+		flags  []string
+		stderr string
+	}{
+		"without inventory": {nil, noticeLine + "\n"},
+		"with inventory":    {inventoryFlags, ""},
+	} {
+		code, stdout, stderr := cli(t, append(append([]string{"eval"}, tc.flags...), files...)...)
+		outputs = append(outputs, stdout)
+		var got policy.Decision
+		if err := json.Unmarshal([]byte(stdout), &got); err != nil {
+			t.Fatalf("%s: stdout is not a decision: %v\n%s", name, err, stdout)
+		}
+		if code != 0 || stderr != tc.stderr || !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: want exit 0, %+v and stderr %q, got exit %d, %+v, stderr %q", name, want, tc.stderr, code, got, stderr)
+		}
+		if !strings.HasPrefix(stdout, "{\n  \"action\": {\n") {
+			t.Errorf("%s: output must stay indented JSON, got %q", name, stdout)
+		}
+	}
+	// The notice is the only difference between the two modes, and it goes to stderr.
+	if outputs[0] != outputs[1] {
+		t.Errorf("stdout must be byte-for-byte the same with and without an inventory:\n%s\n%s", outputs[0], outputs[1])
+	}
+}
+
+func TestEvalRejectsDestinationWithoutProtocolAndPort(t *testing.T) {
+	// The example policy has a rule with a protocol/port predicate, so both fields are required.
+	destination := writeFile(t, "destination.json", `{"domain":"api.corp.example"}`)
+	code, stdout, stderr := cli(t, "eval", filepath.Join(examples, "policy.json"), filepath.Join(examples, "context.json"), destination)
+	want := "evaluation failed: destination needs both protocol and port: this policy has protocol or port predicates\n" + noticeLine + "\n"
+	if code != 2 || stdout != "" || stderr != want {
+		t.Fatalf("want exit 2 and stderr %q, got exit %d, stdout %q, stderr %q", want, code, stdout, stderr)
+	}
+}
+
+func TestEvalValidatesLiteralDestinations(t *testing.T) {
+	policyPath := writeFile(t, "policy.json", `{"version":1,"default":{"kind":"deny"},"rules":[
+	 {"id":"fixture-cidr","effect":"deny","scope":{"kind":"global"},"match":{"kind":"cidr","value":"192.0.2.0/24"}}]}`)
+	contextPath := writeFile(t, "context.json", `{}`)
+	destination := writeFile(t, "destination.json", `{"ip":"192.0.2.7"}`)
+	code, stdout, stderr := cli(t, "eval", policyPath, contextPath, destination)
+	var decision policy.Decision
+	if err := json.Unmarshal([]byte(stdout), &decision); code != 0 || err != nil || decision.Action.Kind != "deny" || !reflect.DeepEqual(decision.RuleIDs, []string{"fixture-cidr"}) {
+		t.Fatalf("want a deny from fixture-cidr, got exit %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+	for _, doc := range []string{`{"domain":"192.0.2.7"}`, `{"domain":"192.0.2.7","ip":"192.0.2.8"}`} {
+		destination := writeFile(t, "destination.json", doc)
+		if code, stdout, stderr := cli(t, "eval", policyPath, contextPath, destination); code != 2 || stdout != "" || !strings.HasPrefix(stderr, "evaluation failed:") {
+			t.Errorf("%s: want exit 2 and no decision, got exit %d, stdout %q, stderr %q", doc, code, stdout, stderr)
+		}
+	}
+}
+
+// Without an inventory the policy compiles permissively and an unknown scope ID passes. That
+// stays as it is, but it must be visible: exactly one line on stderr, after the result or the
+// error, and nothing on stdout.
+func TestNonStrictModeAnnouncesItself(t *testing.T) {
+	unknownScope := writeFile(t, "typo.json", `{"version":1,"default":{"kind":"direct"},"rules":[
+	 {"id":"typo","effect":"deny","scope":{"kind":"region","id":"HONGKONG-TYPO"},"match":{"kind":"any"}}]}`)
+	invalid := writeFile(t, "invalid.json", `{"version":1,"default":{"kind":"direct"},"rules":[
+	 {"id":"typo","effect":"deny","scope":{"kind":"region","id":"HONGKONG-TYPO"},"match":{"kind":"any"}},
+	 {"id":"bad","effect":"deny","scope":{"kind":"device","id":"d"},"match":{"kind":"regex","value":".*"}}]}`)
+	cases := map[string]struct {
+		args     []string
+		wantCode int
+		wantOut  string
+		wantErr  string
+	}{
+		"validate": {[]string{"validate", filepath.Join(examples, "policy.json")}, 0, "policy valid\n", noticeLine + "\n"},
+		"validate a policy with an unknown scope ID": {[]string{"validate", unknownScope}, 0, "policy valid\n", noticeLine + "\n"},
+		"validate an invalid policy":                 {[]string{"validate", invalid}, 2, "", "invalid policy: rule bad: unsupported matcher \"regex\"\n" + noticeLine + "\n"},
+	}
+	for name, tc := range cases {
+		code, stdout, stderr := cli(t, tc.args...)
+		if code != tc.wantCode || stdout != tc.wantOut || stderr != tc.wantErr {
+			t.Errorf("%s: want exit %d, stdout %q and stderr %q, got exit %d, stdout %q, stderr %q", name, tc.wantCode, tc.wantOut, tc.wantErr, code, stdout, stderr)
+		}
+	}
+}
+
+// The notice belongs to a policy that was compiled without an inventory. A command that never
+// gets that far prints only its own error.
+func TestNoNoticeWhenNothingIsCompiled(t *testing.T) {
+	policyPath := filepath.Join(examples, "policy.json")
+	cases := map[string][]string{
+		"no arguments":                {},
+		"unknown command":             {"check", policyPath},
+		"validate without a file":     {"validate"},
+		"inventory without regions":   {"validate", "--inventory", filepath.Join(examples, "inventory.json"), policyPath},
+		"unreadable policy":           {"validate", filepath.Join(t.TempDir(), "missing.json")},
+		"duplicate key in the policy": {"validate", filepath.Join(reviewCases, "dupkey.json")},
+	}
+	for name, args := range cases {
+		code, _, stderr := cli(t, args...)
+		if code != 2 || strings.Contains(stderr, noticeLine) {
+			t.Errorf("%s: want exit 2 without the notice, got exit %d, stderr %q", name, code, stderr)
+		}
+	}
+}
+
+func TestEvalWithInventoryChecksTheContext(t *testing.T) {
+	policyPath := filepath.Join(examples, "policy.json")
+	destination := filepath.Join(examples, "destination.json")
+	eval := func(flags []string, context string) (int, string, string) {
+		return cli(t, append(append(append([]string{"eval"}, flags...), policyPath, writeFile(t, "context.json", context)), destination)...)
+	}
+	rejected := map[string]struct{ context, wantErr string }{
+		"an unknown device":        {`{"device_id":"hk-server-99","region":"HK"}`, `invalid context: device "hk-server-99" is not in the inventory`},
+		"a policy class as region": {`{"device_id":"hk-server-02","region":"HONG_KONG"}`, `invalid context: region "HONG_KONG" is not in the inventory`},
+		"an unknown group":         {`{"device_id":"hk-server-02","region":"HK","groups":["servers","root"]}`, `invalid context: group "root" is not in the inventory`},
+	}
+	for name, tc := range rejected {
+		code, stdout, stderr := eval(inventoryFlags, tc.context)
+		if code != 2 || stdout != "" || stderr != tc.wantErr+"\n" {
+			t.Errorf("%s: want exit 2 and stderr %q, got exit %d, stdout %q, stderr %q", name, tc.wantErr+"\n", code, stdout, stderr)
+		}
+	}
+	accepted := map[string]string{
+		"a region code in lower case":         `{"device_id":"hk-server-02","region":"hk","groups":["servers"]}`,
+		"a context without device and groups": `{"region":"HK"}`,
+	}
+	for name, context := range accepted {
+		if code, stdout, stderr := eval(inventoryFlags, context); code != 0 || stdout == "" || stderr != "" {
+			t.Errorf("%s: want exit 0 and a decision, got exit %d, stdout %q, stderr %q", name, code, stdout, stderr)
+		}
+	}
+	// Without an inventory there is nothing to check the context against; that path says so.
+	if code, _, stderr := eval(nil, `{"device_id":"hk-server-99","region":"HK"}`); code != 0 || stderr != noticeLine+"\n" {
+		t.Errorf("without inventory: want exit 0 and only the notice on stderr, got exit %d, stderr %q", code, stderr)
+	}
+}
+
+func TestValidateRejectsSameScopeConflictFromTheReview(t *testing.T) {
+	// The review's file predates compliance_ref and is rejected for that first; the compiler
+	// reports one error at a time, per-rule checks before cross-rule checks.
+	code, stdout, stderr := cli(t, "validate", filepath.Join(reviewCases, "conflict.json"))
+	if code != 2 || stdout != "" || !strings.HasPrefix(stderr, "invalid policy: ") {
+		t.Fatalf("want exit 2 and a validation error, got exit %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+	// With the compliance references in place, the conflict itself is what validation reports.
+	sameConflict := writeFile(t, "conflict.json", `{"version":1,"default":{"kind":"direct"},"approved_gateways":["us","jp"],"rules":[
+	 {"id":"a","effect":"allow","compliance_ref":"approval/1","scope":{"kind":"region","id":"HK"},"match":{"kind":"domain_suffix","value":"*.example.com"},"action":{"kind":"egress","gateway":"us"}},
+	 {"id":"b","effect":"allow","compliance_ref":"approval/1","scope":{"kind":"region","id":"HK"},"match":{"kind":"domain_suffix","value":"*.example.com"},"action":{"kind":"egress","gateway":"jp"}}]}`)
+	code, stdout, stderr = cli(t, "validate", sameConflict)
+	if code != 2 || stdout != "" || !strings.Contains(stderr, "invalid policy: policy conflict: rules a and b select different actions for the same destinations in region HK scope") {
+		t.Fatalf("want exit 2 and a policy conflict, got exit %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+}
+
+// The review's command-line case: a duplicated key made eval answer direct although the
+// first spelling says deny.
+func TestReviewDuplicateKeyCaseIsRejected(t *testing.T) {
+	duplicate := filepath.Join(reviewCases, "dupkey.json")
+	code, stdout, stderr := cli(t, "validate", duplicate)
+	if code != 2 || stdout != "" || !strings.Contains(stderr, `parse `+duplicate+`: duplicate key "default" in $`) {
+		t.Fatalf("validate: want exit 2 and a duplicate key error, got exit %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+	code, stdout, stderr = cli(t, "eval", duplicate, filepath.Join(reviewCases, "ctx.json"), filepath.Join(reviewCases, "dest.json"))
+	if code != 2 || stdout != "" || !strings.Contains(stderr, `duplicate key "default" in $`) {
+		t.Fatalf("eval: want exit 2 and a duplicate key error, got exit %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+}
+
+func TestStrictJSONRejectsDuplicateKeys(t *testing.T) {
+	rejected := map[string]struct{ doc, wantErr string }{
+		"top level":                 {`{"a":1,"a":1}`, `duplicate key "a" in $`},
+		"nested in an array entry":  {`{"list":[{"name":"x","name":"x"}]}`, `duplicate key "name" in $.list[0]`},
+		"escaped spelling of a key": {`{"a":1,"\u0061":1}`, `duplicate key "a" in $`},
+		"empty key twice":           {`{"":1,"":1}`, `duplicate key "" in $`},
+		"differs only by case":      {`{"name":"x","Name":"x"}`, `key "Name" in $ differs only by case from "name"`},
+	}
+	for name, tc := range rejected {
+		var v any
+		err := strictjson.Decode([]byte(tc.doc), &v)
+		if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+			t.Errorf("%s: want error containing %q, got %v", name, tc.wantErr, err)
+		}
+	}
+	accepted := map[string]string{
+		"same key in different objects": `{"a":{"kind":"x"},"b":{"kind":"y"},"c":[{"kind":1},{"kind":2}]}`,
+		"empty object and array":        `{"a":{},"b":[]}`,
+		"scalars and null":              `{"a":null,"b":true,"c":1.5,"d":"x"}`,
+		"array of arrays":               `{"a":[[[1],[2]],{"b":[3]}]}`,
+	}
+	for name, doc := range accepted {
+		var v any
+		if err := strictjson.Decode([]byte(doc), &v); err != nil {
+			t.Errorf("%s: must be accepted: %v", name, err)
+		}
+	}
+	for _, doc := range []string{`{"a":`, `{} {}`, `{} trailing`} {
+		var v any
+		if err := strictjson.Decode([]byte(doc), &v); err == nil {
+			t.Errorf("want a parse error for %q", doc)
+		}
+	}
+}
+
+func TestUsageErrors(t *testing.T) {
+	policyPath := filepath.Join(examples, "policy.json")
+	cases := map[string]struct {
+		args    []string
+		wantErr string
+	}{
+		"no arguments":               {[]string{}, "usage: mrsn-policy-check"},
+		"unknown command":            {[]string{"check", policyPath}, `unknown command "check"`},
+		"validate without a file":    {[]string{"validate"}, "usage: mrsn-policy-check"},
+		"validate with a spare file": {[]string{"validate", policyPath, policyPath}, "usage: mrsn-policy-check"},
+		"eval without destination":   {[]string{"eval", policyPath, policyPath}, "eval requires context.json and destination.json"},
+		"inventory without regions":  {[]string{"validate", "--inventory", filepath.Join(examples, "inventory.json"), policyPath}, "--inventory requires --regions"},
+		"regions without inventory":  {[]string{"validate", "--regions", regionsFile, policyPath}, "--regions is only used together with --inventory"},
+		"unknown flag":               {[]string{"validate", "--bogus", policyPath}, "flag provided but not defined"},
+		"missing policy file":        {[]string{"validate", filepath.Join(t.TempDir(), "missing.json")}, "read "},
+	}
+	for name, tc := range cases {
+		code, stdout, stderr := cli(t, tc.args...)
+		if code != 2 || stdout != "" || !strings.Contains(stderr, tc.wantErr) {
+			t.Errorf("%s: want exit 2 and stderr containing %q, got exit %d, stdout %q, stderr %q", name, tc.wantErr, code, stdout, stderr)
+		}
+	}
+}
+
+func TestValidateWithInventoryChecksScopeIDsAndGateways(t *testing.T) {
+	policyWith := func(rules string) string {
+		return writeFile(t, "policy.json", `{"version":1,"default":{"kind":"direct"},"rules":[`+rules+`]}`)
+	}
+	cases := map[string]struct {
+		rules   string
+		wantErr string
+	}{
+		"a policy class is not a region code": {
+			`{"id":"typo","effect":"deny","scope":{"kind":"region","id":"HONG_KONG"},"match":{"kind":"any"}}`,
+			`invalid policy: rule typo: region scope ID "HONG_KONG" is not in the inventory`},
+		"an unknown device": {
+			`{"id":"typo","effect":"deny","scope":{"kind":"device","id":"hk-server-99"},"match":{"kind":"any"}}`,
+			`invalid policy: rule typo: device scope ID "hk-server-99" is not in the inventory`},
+		"a gateway without the EGRESS role": {
+			`{"id":"r","effect":"allow","scope":{"kind":"global"},"match":{"kind":"any"},"action":{"kind":"egress","gateway":"us-egress-01"},"compliance_ref":"approval/1"}`,
+			`invalid policy: rule r: egress gateway "us-egress-01" is not approved`},
+	}
+	for name, tc := range cases {
+		path := policyWith(tc.rules)
+		code, stdout, stderr := cli(t, append(append([]string{"validate"}, inventoryFlags...), path)...)
+		if code != 2 || stdout != "" || !strings.Contains(stderr, tc.wantErr) {
+			t.Errorf("%s with inventory: want exit 2 and stderr containing %q, got exit %d, stdout %q, stderr %q", name, tc.wantErr, code, stdout, stderr)
+		}
+	}
+	// Without an inventory there is nothing to check against, and the CLI keeps that behavior.
+	if code, stdout, _ := cli(t, "validate", policyWith(cases["an unknown device"].rules)); code != 0 || stdout != "policy valid\n" {
+		t.Errorf("without inventory: want exit 0, got exit %d, stdout %q", code, stdout)
+	}
+}
+
+func TestInventoryAndRegionFilesAreReadStrictly(t *testing.T) {
+	policyPath := filepath.Join(examples, "policy.json")
+	cases := map[string]struct {
+		flags   []string
+		wantErr string
+	}{
+		"inventory lists regions, which belong to the registry": {
+			[]string{"--inventory", writeFile(t, "regions-in-inventory.json", `{"version":1,"regions":["HK"],"devices":["hk-server-02"]}`), "--regions", regionsFile},
+			`unknown field "regions"`},
+		"unsupported inventory version": {
+			[]string{"--inventory", writeFile(t, "version.json", `{"version":2,"devices":["hk-server-02"]}`), "--regions", regionsFile},
+			"unsupported inventory version 2"},
+		"duplicate key in the inventory": {
+			[]string{"--inventory", writeFile(t, "duplicate.json", `{"version":1,"devices":["a"],"devices":["b"]}`), "--regions", regionsFile},
+			`duplicate key "devices" in $`},
+		"duplicate key in the region registry": {
+			[]string{"--inventory", filepath.Join(examples, "inventory.json"), "--regions", writeFile(t, "regions.json", `{"version":1,"regions":[],"regions":[]}`)},
+			`duplicate key "regions" in $`},
+		"case-variant key in the region registry": {
+			[]string{"--inventory", filepath.Join(examples, "inventory.json"), "--regions", writeFile(t, "regions.json", `{"version":1,"regions":[{"code":"XX","name":"Example","Name":"Example","country_code":"XX","policy_class":"OVERSEAS"}]}`)},
+			`key "Name" in $.regions[0] differs only by case from "name"`},
+		"missing region registry": {
+			[]string{"--inventory", filepath.Join(examples, "inventory.json"), "--regions", filepath.Join(t.TempDir(), "missing.json")},
+			"read "},
+	}
+	for name, tc := range cases {
+		code, stdout, stderr := cli(t, append(append([]string{"validate"}, tc.flags...), policyPath)...)
+		if code != 2 || stdout != "" || !strings.Contains(stderr, tc.wantErr) {
+			t.Errorf("%s: want exit 2 and stderr containing %q, got exit %d, stdout %q, stderr %q", name, tc.wantErr, code, stdout, stderr)
+		}
+	}
+}
