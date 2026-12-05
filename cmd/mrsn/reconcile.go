@@ -2,7 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -24,19 +23,14 @@ const reconcileUsage = "usage: mrsn inventory reconcile --inventory inventory.js
 // use. A store that cannot be read completely, and a record the enrollment lifecycle could not
 // have written, are errors and never a report.
 func reconcileInventory(args []string, cmd command) int {
-	flags := flag.NewFlagSet(reconcileCommand, flag.ContinueOnError)
-	flags.SetOutput(cmd.stderr)
-	flags.Usage = func() {}
-	inventoryPath := flags.String("inventory", "", "fleet inventory file: every device with its region, groups and roles")
-	regionsPath := flags.String("regions", "", "region registry file")
-	dbPath := flags.String("enrollment-db", "", "enrollment database of the enrollment service; it is read and not changed")
-	if err := flags.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			fmt.Fprintln(cmd.stdout, reconcileUsage)
-			return 0
-		}
-		fmt.Fprintln(cmd.stderr, reconcileUsage)
-		return exitUsage
+	var inventoryPath, regionsPath, dbPath *string
+	flags, code, goOn := newFlags(reconcileCommand, reconcileUsage, args, cmd, func(flags *flag.FlagSet) {
+		inventoryPath = flags.String("inventory", "", "fleet inventory file: every device with its region, groups and roles")
+		regionsPath = flags.String("regions", "", "region registry file")
+		dbPath = flags.String("enrollment-db", "", "enrollment database of the enrollment service; it is read and not changed")
+	})
+	if !goOn {
+		return code
 	}
 	// Every input is required, and an empty value is not a value.
 	for _, f := range []struct{ name, path string }{{"inventory", *inventoryPath}, {"regions", *regionsPath}, {"enrollment-db", *dbPath}} {
