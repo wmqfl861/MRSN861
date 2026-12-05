@@ -301,6 +301,7 @@ func (s *Service) Reject(id, actor string, now time.Time) (Request, error) {
 		t := now.UTC()
 		r.Status = StatusRejected
 		r.RejectedAt, r.RejectedBy = &t, actor
+		notYetCleaned(&r)
 		if r, err = s.apply(id, StatusPending, r, rejected); err != nil {
 			return Request{}, err
 		}
@@ -435,6 +436,7 @@ func (s *Service) expire(r Request, now time.Time) (Request, error) {
 		}
 		from := r.Status
 		r.Status = StatusExpired
+		notYetCleaned(&r)
 		var err error
 		if r, err = s.apply(r.ID, from, r, expired); err != nil {
 			return Request{}, err
@@ -480,12 +482,18 @@ func (s *Service) Revoke(id, actor string, now time.Time) (Request, error) {
 		t := now.UTC()
 		r.Status = StatusRevoked
 		r.RevokedAt, r.RevokedBy = &t, actor
+		notYetCleaned(&r)
 		if r, err = s.apply(id, from, r, revoked); err != nil {
 			return Request{}, err
 		}
 	}
 	return s.cleanup(r, now)
 }
+
+// notYetCleaned drops a cleanup time from a request that is about to end. A request that has
+// not ended has never been cleaned up. A time a damaged row carried would make the cleanup that
+// follows the transition return at once, and leave the substrate resources in place.
+func notYetCleaned(r *Request) { r.SubstrateCleanedAt = nil }
 
 // Cleanup runs the substrate cleanup for a REJECTED, EXPIRED or REVOKED request again and
 // records when it last succeeded.
@@ -605,7 +613,14 @@ func normalizeRoles(roles []string) ([]string, error) {
 // carry the device, the key and the roles the issue bound it to, and no evidence beyond what
 // its status has reached: an approval has an approver, roles that were all requested, and a
 // time before the deadline; a redemption has a time before the deadline; an activation has a
-// bound setup key and a committed peer.
+// time, a bound setup key and a committed peer. Nothing that ends a request, or that cleans up
+// after it, has touched it: no rejection, no revocation and no cleanup time, whoever is named
+// for them.
+//
+// What is refused on a live record is what the service never writes, and the migration ends a
+// record for. The migration keeps an unfinished row that names the actor of a transition
+// without the time of it, so an actor alone is not held against a pending, approved or
+// provisioning request.
 //
 // The times of two transitions are not compared with each other. The service takes each from
 // its caller and holds it to the deadline alone, so a service on two hosts, or one whose clock
@@ -613,7 +628,7 @@ func normalizeRoles(roles []string) ([]string, error) {
 // earlier than the approval. That is a record the lifecycle wrote.
 func ValidRecord(r Request) error {
 	invalid := func(what string) error {
-		return fmt.Errorf("%w: request %s of device %s: %s", ErrInvalidInput, r.ID, r.DeviceID, what)
+		return fmt.Errorf("%w: request %s of device %s: %s", ErrInvalidInput, strconv.Quote(r.ID), strconv.Quote(r.DeviceID), what)
 	}
 	switch r.Status {
 	case StatusRejected, StatusExpired, StatusRevoked, StatusLegacyReconciliation:
@@ -621,6 +636,9 @@ func ValidRecord(r Request) error {
 	case StatusPending, StatusApproved, StatusProvisioning, StatusActive:
 	default:
 		return invalid("unknown status " + strconv.Quote(string(r.Status)))
+	}
+	if strings.TrimSpace(r.ID) == "" {
+		return invalid("request ID is blank")
 	}
 	if !idPattern.MatchString(r.DeviceID) {
 		return invalid("device ID " + strconv.Quote(r.DeviceID) + " does not match " + idPattern.String())
@@ -634,19 +652,20 @@ func ValidRecord(r Request) error {
 	if !validEnrollmentTTL(r.ExpiresAt.Sub(r.CreatedAt)) {
 		return invalid("lifetime is not one the issue allows")
 	}
+	ended := r.RejectedAt != nil || r.RevokedAt != nil || r.SubstrateCleanedAt != nil
 	approval := approvalEvidence(r)
 	redeemed := beforeDeadline(r.ConsumedAt, r.ExpiresAt)
 	switch r.Status {
 	case StatusPending:
-		if r.ApprovedAt != nil || r.ApprovedBy != "" || len(r.ApprovedRoles) != 0 || r.ConsumedAt != nil || r.ActivatedAt != nil ||
-			r.RejectedAt != nil || r.RevokedAt != nil || r.SubstrateSetupKeyID != "" || r.SubstratePeerID != "" {
+		if ended || r.ApprovedAt != nil || r.ApprovedBy != "" || len(r.ApprovedRoles) != 0 || r.ConsumedAt != nil || r.ActivatedAt != nil ||
+			r.SubstrateSetupKeyID != "" || r.SubstratePeerID != "" {
 			return invalid("PENDING request carries evidence of a transition it has not reached")
 		}
 	case StatusApproved:
 		if !approval {
 			return invalid("approval is not evidence the service records")
 		}
-		if r.ConsumedAt != nil || r.ActivatedAt != nil || r.SubstrateSetupKeyID != "" || r.SubstratePeerID != "" {
+		if ended || r.ConsumedAt != nil || r.ActivatedAt != nil || r.SubstrateSetupKeyID != "" || r.SubstratePeerID != "" {
 			return invalid("APPROVED request carries evidence of a transition it has not reached")
 		}
 	case StatusProvisioning:
@@ -656,8 +675,11 @@ func ValidRecord(r Request) error {
 		if !redeemed {
 			return invalid("redemption is not evidence the service records")
 		}
-		if r.ActivatedAt != nil || r.SubstratePeerID != "" {
+		if ended || r.ActivatedAt != nil || r.SubstratePeerID != "" {
 			return invalid("PROVISIONING request carries evidence of a transition it has not reached")
+		}
+		if r.SubstrateSetupKeyID != "" && !idPattern.MatchString(r.SubstrateSetupKeyID) {
+			return invalid("PROVISIONING request carries a setup key the service never bound")
 		}
 	case StatusActive:
 		if !approval {
@@ -666,10 +688,10 @@ func ValidRecord(r Request) error {
 		if !redeemed {
 			return invalid("redemption is not evidence the service records")
 		}
-		if r.ActivatedAt == nil || !idPattern.MatchString(r.SubstrateSetupKeyID) || !idPattern.MatchString(r.SubstratePeerID) {
+		if r.ActivatedAt == nil || r.ActivatedAt.IsZero() || !idPattern.MatchString(r.SubstrateSetupKeyID) || !idPattern.MatchString(r.SubstratePeerID) {
 			return invalid("activation is not evidence the service records")
 		}
-		if r.RejectedAt != nil || r.RevokedAt != nil {
+		if ended || r.RejectedBy != "" || r.RevokedBy != "" {
 			return invalid("ACTIVE request carries evidence of a transition that ends it")
 		}
 	}

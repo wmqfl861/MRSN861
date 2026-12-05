@@ -221,6 +221,12 @@ func TestAnActiveRecordNeedsItsWholeChainOfEvidence(t *testing.T) {
 		"a setup key of another shape":   {func(r *Request) { r.SubstrateSetupKeyID = "not a key" }, "activation"},
 		"no peer":                        {func(r *Request) { r.SubstratePeerID = "" }, "activation"},
 		"revoked while active":           {func(r *Request) { r.RevokedAt = r.ActivatedAt }, "ACTIVE"},
+		"rejected while active":          {func(r *Request) { r.RejectedAt = r.ActivatedAt }, "ACTIVE"},
+		"a rejected-by while active":     {func(r *Request) { r.RejectedBy = owner }, "ACTIVE"},
+		"a revoked-by while active":      {func(r *Request) { r.RevokedBy = owner }, "ACTIVE"},
+		"cleaned up while active":        {func(r *Request) { r.SubstrateCleanedAt = r.ActivatedAt }, "ACTIVE"},
+		"an activation without a time":   {func(r *Request) { at := time.Time{}; r.ActivatedAt = &at }, "activation"},
+		"a blank request ID":             {func(r *Request) { r.ID = " \t" }, "request ID"},
 		"an unknown status":              {func(r *Request) { r.Status = "CONSUMED" }, `unknown status "CONSUMED"`},
 		"no status":                      {func(r *Request) { r.Status = "" }, `unknown status ""`},
 		"a device ID of another shape":   {func(r *Request) { r.DeviceID = "not a device" }, "device ID"},
@@ -269,6 +275,16 @@ func TestUnfinishedRecordsCarryNoLaterEvidence(t *testing.T) {
 			r.RequestedRoles = []string{"PEER", "RELAY"}
 			r.ApprovedRoles = []string{"PEER", "EGRESS"}
 		}, "approval"},
+		"pending, with a rejection":            {pending, func(r *Request) { r.RejectedAt, r.RejectedBy = &at, owner }, "PENDING"},
+		"pending, with a revocation":           {pending, func(r *Request) { r.RevokedAt, r.RevokedBy = &at, owner }, "PENDING"},
+		"pending, with a cleanup time":         {pending, func(r *Request) { r.SubstrateCleanedAt = &at }, "PENDING"},
+		"approved, with a rejection":           {approved, func(r *Request) { r.RejectedAt, r.RejectedBy = &at, owner }, "APPROVED"},
+		"approved, with a revocation":          {approved, func(r *Request) { r.RevokedAt, r.RevokedBy = &at, owner }, "APPROVED"},
+		"approved, with a cleanup time":        {approved, func(r *Request) { r.SubstrateCleanedAt = &at }, "APPROVED"},
+		"provisioning, with a rejection":       {records["PROVISIONING"], func(r *Request) { r.RejectedAt, r.RejectedBy = &at, owner }, "PROVISIONING"},
+		"provisioning, with a revocation":      {records["PROVISIONING"], func(r *Request) { r.RevokedAt, r.RevokedBy = &at, owner }, "PROVISIONING"},
+		"provisioning, with a cleanup time":    {records["PROVISIONING"], func(r *Request) { r.SubstrateCleanedAt = &at }, "PROVISIONING"},
+		"provisioning, with a key never bound": {records["PROVISIONING with a key"], func(r *Request) { r.SubstrateSetupKeyID = "not a key" }, "PROVISIONING"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -276,6 +292,66 @@ func TestUnfinishedRecordsCarryNoLaterEvidence(t *testing.T) {
 			tc.breakIt(&r)
 			if err := ValidRecord(r); !errors.Is(err, ErrInvalidInput) || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Errorf("want ErrInvalidInput saying %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+	// What is not held against an unfinished request: the actor of a transition it never
+	// reached, when no time says the transition happened. The migration keeps such a row, and a
+	// reader that refused it would refuse a store the service had just upgraded.
+	for name, r := range map[string]Request{"PENDING": pending, "APPROVED": approved, "PROVISIONING": records["PROVISIONING"]} {
+		r.RejectedBy, r.RevokedBy = "someone", "someone"
+		if err := ValidRecord(r); err != nil {
+			t.Errorf("%s: an actor without the time of its transition is not evidence of anything: %v", name, err)
+		}
+	}
+}
+
+// A request that has not ended has never been cleaned up. A row damaged to say so must not make
+// the cleanup after its end believe that it already ran: the service drops a cleanup time when
+// it ends a request, so the cleaner runs and the time on record is the time of that cleanup.
+func TestACleanupTimeARequestShouldNotHaveDoesNotSurviveItsEnd(t *testing.T) {
+	cases := map[string]struct {
+		active bool // the request reached ACTIVE, so it references substrate resources
+		end    func(s *Service, id string, now time.Time) error
+	}{
+		"rejected": {false, func(s *Service, id string, now time.Time) error { _, err := s.Reject(id, owner, now); return err }},
+		"expired":  {false, func(s *Service, id string, now time.Time) error { _, err := s.Expire(id, now); return err }},
+		"revoked":  {true, func(s *Service, id string, now time.Time) error { _, err := s.Revoke(id, owner, now); return err }},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			store, _, ticket, now := issued(t, "PEER")
+			cleaner := &recordingCleaner{}
+			service, err := NewService(store, WithCleaner(cleaner))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.active {
+				approved(t, service, ticket, now, "PEER")
+				redeemed(t, service, ticket, now)
+				activated(t, service, ticket, now)
+			}
+			// The damage: a cleanup time on a request that is still live, from an hour before.
+			damaged := stored(t, store, ticket.Request.ID)
+			past := now.Add(-time.Hour)
+			damaged.SubstrateCleanedAt = &past
+			if err := store.CompareAndSwap(damaged.ID, damaged.Status, damaged); err != nil {
+				t.Fatal(err)
+			}
+			if err := ValidRecord(stored(t, store, damaged.ID)); err == nil {
+				t.Fatal("the reader must refuse a live request that says it was cleaned up")
+			}
+
+			at := now.Add(2 * time.Hour)
+			if err := tc.end(service, ticket.Request.ID, at); err != nil {
+				t.Fatal(err)
+			}
+			got := stored(t, store, ticket.Request.ID)
+			if calls := cleaner.Calls(); len(calls) != 1 {
+				t.Errorf("the end of the request must run the cleaner once, however the row was damaged: %d calls", len(calls))
+			}
+			if got.SubstrateCleanedAt == nil || !got.SubstrateCleanedAt.Equal(at) {
+				t.Errorf("the time on record must be that of this cleanup, not the one of the damaged row: %v", got.SubstrateCleanedAt)
 			}
 		})
 	}
@@ -288,10 +364,9 @@ func TestARecordThatEndedIsJudgedByItsStatusOnly(t *testing.T) {
 	records := everyRecordTheLifecycleWrites(t)
 	for _, name := range []string{"REJECTED", "EXPIRED", "REVOKED before redemption", "REVOKED after activation", "LEGACY_RECONCILIATION"} {
 		r := records[name]
-		// Whatever else it carries, a record that ended is what it says.
+		// Whatever else it carries, a record that ended is what its own status says it is.
 		r.ApprovedBy, r.ApprovedRoles = "", nil
 		r.DeviceID = "a device ID of another shape"
-		r.Status = StatusRevoked
 		if err := ValidRecord(r); err != nil {
 			t.Errorf("%s: a record that ended is judged by its status, got %v", name, err)
 		}
