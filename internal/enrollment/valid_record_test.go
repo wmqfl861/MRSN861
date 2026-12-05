@@ -383,6 +383,9 @@ func TestUnfinishedRecordsCarryNoLaterEvidence(t *testing.T) {
 		"provisioning, with a revocation":      {records["PROVISIONING"], func(r *Request) { r.RevokedAt, r.RevokedBy = &at, owner }, "PROVISIONING"},
 		"provisioning, with a cleanup time":    {records["PROVISIONING"], func(r *Request) { r.SubstrateCleanedAt = &at }, "PROVISIONING"},
 		"provisioning, with a key never bound": {records["PROVISIONING with a key"], func(r *Request) { r.SubstrateSetupKeyID = "not a key" }, "PROVISIONING"},
+		"pending, issued at no time": {pending, func(r *Request) {
+			r.CreatedAt, r.ExpiresAt = time.Time{}, time.Time{}.Add(time.Hour)
+		}, "issued at no time"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -401,6 +404,31 @@ func TestUnfinishedRecordsCarryNoLaterEvidence(t *testing.T) {
 		if err := ValidRecord(r); err != nil {
 			t.Errorf("%s: an actor without the time of its transition is not evidence of anything: %v", name, err)
 		}
+	}
+	// An ACTIVE request is held to its actors, so an activation takes them off. A provisioning
+	// request that carries one, as a row the migration kept can, comes out of the activation
+	// without it.
+	store, s, ticket, now := issued(t)
+	if _, err := s.Approve(ticket.Request.ID, ticket.Request.DeviceKeyFingerprint, owner, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Consume(ticket.Request.ID, ticket.Token, consumeSignature(ticket.Request.ID, ticket.Token), now); err != nil {
+		t.Fatal(err)
+	}
+	bindTestSetupKey(t, s, ticket.Request.ID)
+	damaged := stored(t, store, ticket.Request.ID)
+	damaged.RejectedBy, damaged.RevokedBy = "someone", "someone"
+	if err := store.CompareAndSwap(damaged.ID, damaged.Status, damaged); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MarkActive(ticket.Request.ID, "test-peer-1", now); err != nil {
+		t.Fatal(err)
+	}
+	if got := stored(t, store, ticket.Request.ID); got.RejectedBy != "" || got.RevokedBy != "" {
+		t.Errorf("an activation commits the request without the actor of a transition it never reached: %+v", got)
+	}
+	if err := ValidRecord(stored(t, store, ticket.Request.ID)); err != nil {
+		t.Errorf("the record the activation wrote: %v", err)
 	}
 }
 

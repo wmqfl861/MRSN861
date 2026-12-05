@@ -438,11 +438,25 @@ func (s *Service) MarkActive(id, peerID string, now time.Time) (Request, error) 
 		t := now.UTC()
 		r.Status = StatusActive
 		r.SubstratePeerID, r.ActivatedAt = peerID, &t
+		dropOrphanActors(&r)
 		if r, err = s.apply(id, StatusProvisioning, r, active); err != nil {
 			return Request{}, err
 		}
 	}
 	return r, nil
+}
+
+// dropOrphanActors takes off r the actor of a transition it never reached. A row the migration
+// kept can carry one: old data that named a revoker without the time of a revocation. An ACTIVE
+// request is held to the whole of its evidence, and a reader refuses it over an actor with no
+// transition behind it, so the activation is where the two meet.
+func dropOrphanActors(r *Request) {
+	if r.RejectedAt == nil {
+		r.RejectedBy = ""
+	}
+	if r.RevokedAt == nil {
+		r.RevokedBy = ""
+	}
 }
 
 // Expire moves a PENDING or APPROVED request that has passed its deadline to EXPIRED.
@@ -684,6 +698,9 @@ func ValidRecord(r Request) error {
 	}
 	if !validStoredRoles(r.RequestedRoles) {
 		return invalid("requested roles are not the ones the issue records")
+	}
+	if r.CreatedAt.IsZero() {
+		return invalid("request is issued at no time")
 	}
 	if !validEnrollmentTTL(r.ExpiresAt.Sub(r.CreatedAt)) {
 		return invalid("lifetime is not one the issue allows")

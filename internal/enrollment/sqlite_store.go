@@ -788,7 +788,7 @@ func migrateEnrollmentRequest(id string, status Status, data, setupKey string, c
 		return StatusExpired
 	}
 
-	deviceValid := withKey && idPattern.MatchString(r.DeviceID) && keyEncoded &&
+	deviceValid := withKey && !r.CreatedAt.IsZero() && idPattern.MatchString(r.DeviceID) && keyEncoded &&
 		validDevicePublicKey(r.DevicePublicKey[:]) && r.DeviceKeyFingerprint == fmt.Sprintf("%x", sha256.Sum256(r.DevicePublicKey[:])) &&
 		validStoredRoles(r.RequestedRoles) && validEnrollmentTTL(r.ExpiresAt.Sub(r.CreatedAt))
 	approvalValid := deviceValid && validStoredApproval(r)

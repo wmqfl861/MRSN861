@@ -3,6 +3,7 @@ package enrollment
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"os"
 	"strings"
@@ -273,10 +274,15 @@ func TestReadCurrentReadsAStoreThatInitUpgraded(t *testing.T) {
 		payloadOnly := developmentEnrollmentRequest("payload-only-binding", StatusApproved)
 		payloadOnly.SubstrateSetupKeyID = "old-key"
 		seedDevelopmentSQLite(t, db, payloadOnly, "", nil)
+		// Issued at no time, by a caller that handed the service none.
+		noIssueTime := developmentEnrollmentRequest("no-issue-time", StatusPending)
+		noIssueTime.CreatedAt, noIssueTime.ExpiresAt = time.Time{}, time.Time{}.Add(time.Hour)
+		seedDevelopmentSQLite(t, db, noIssueTime, "", nil)
 		return map[string]Status{
 			"PENDING": StatusPending, "APPROVED": StatusApproved, "PROVISIONING": StatusProvisioning,
 			"active": StatusLegacyReconciliation, "revoked": StatusRevoked,
 			"no-approval": StatusExpired, "payload-only-binding": StatusLegacyReconciliation,
+			"no-issue-time": StatusExpired,
 		}
 	}
 	cases := map[string]struct {
@@ -362,6 +368,65 @@ func TestReadCurrentReadsAStoreThatInitUpgraded(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A row the migration kept can carry the actor of a transition it never reached. The old data
+// named a revoker without the time of a revocation, and the migration keeps an unfinished row
+// that has nothing else wrong with it. The service then takes the request on to ACTIVE, and the
+// reader holds an ACTIVE record to the whole of its evidence. The activation is where the two
+// have to meet: it commits the request without an actor of a transition it never reached, so
+// the record it writes is one the reader takes.
+func TestARequestTheMigrationKeptWithAnOrphanActorIsTakenToActiveCleanly(t *testing.T) {
+	path := sqlitePath(t)
+	db := openSQLite(t, path)
+	version1SQLiteFixture(t, db, createTableSQL)
+	execSQLiteFixture(t, db, createAuditSQL)
+	execSQLiteFixture(t, db, `UPDATE mrsn_enrollment_schema_version SET version = 2`)
+	kept := developmentEnrollmentRequest("kept", StatusPending)
+	seedDevelopmentSQLite(t, db, kept, "", map[string]json.RawMessage{"revoked_by": json.RawMessage(`"someone"`)})
+	store, err := NewSQLiteStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Init(); err != nil {
+		t.Fatal(err)
+	}
+	// The migration kept the row unfinished, actor and all, and the reader takes it as it is.
+	got, err := store.Get(kept.ID)
+	if err != nil || got.Status != StatusPending || got.RevokedBy != "someone" {
+		t.Fatalf("after the upgrade: %+v, %v", got, err)
+	}
+	if err := ValidRecord(got); err != nil {
+		t.Fatalf("an unfinished row the migration kept: %v", err)
+	}
+
+	// The service takes the request on: approved, redeemed, bound and activated.
+	s, err := NewService(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := kept.CreatedAt
+	if _, err := s.Approve(kept.ID, kept.DeviceKeyFingerprint, owner, at.Add(5*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Consume(kept.ID, "token-kept", consumeSignature(kept.ID, "token-kept"), at.Add(6*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetSetupKey(kept.ID, "kept-key"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MarkActive(kept.ID, "kept-peer", at.Add(7*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if got, err = store.Get(kept.ID); err != nil || got.Status != StatusActive || got.RevokedBy != "" {
+		t.Fatalf("after the activation: %+v, %v", got, err)
+	}
+	if err := ValidRecord(got); err != nil {
+		t.Errorf("the service wrote this record, and the reader has to take it: %v", err)
+	}
+	if requests, err := ReadCurrent(db); err != nil || len(requests) != 1 || ValidRecord(requests[0]) != nil {
+		t.Errorf("the store the service wrote must reconcile: %+v, %v", requests, err)
 	}
 }
 
