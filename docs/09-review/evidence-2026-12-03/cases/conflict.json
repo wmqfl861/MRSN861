@@ -1,0 +1,3 @@
+{"version":1,"default":{"kind":"direct"},"approved_gateways":["us","jp"],"rules":[
+ {"id":"a","effect":"allow","scope":{"kind":"region","id":"HK"},"match":{"kind":"domain_suffix","value":"*.example.com"},"action":{"kind":"egress","gateway":"us"}},
+ {"id":"b","effect":"allow","scope":{"kind":"region","id":"HK"},"match":{"kind":"domain_suffix","value":"*.example.com"},"action":{"kind":"egress","gateway":"jp"}}]}

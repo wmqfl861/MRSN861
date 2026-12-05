@@ -1,0 +1,257 @@
+?   	github.com/wmqfl861/MRSN861/cmd/mrsn-policy-check	[no test files]
+=== RUN   TestReview_UnmeasuredCandidateWinsAutomaticSelection
+    zz_review_test.go:10: selected=us-never-probed reason="lowest measured latency among authorized healthy candidates; tie-break by loss, load and ID" err=<nil>
+    zz_review_test.go:12: a candidate with no measurement at all was preferred over a measured one
+--- FAIL: TestReview_UnmeasuredCandidateWinsAutomaticSelection (0.00s)
+=== RUN   TestReview_SelectionFlapsOnNoise
+    zz_review_test.go:33: 10 evaluations with 0.1 ms of noise -> 9 gateway switches
+    zz_review_test.go:35: selector switches gateway on every 0.1 ms change; no hysteresis or dwell
+--- FAIL: TestReview_SelectionFlapsOnNoise (0.00s)
+=== RUN   TestReview_FixedModeTypoInPrimaryIsSilent
+    zz_review_test.go:41: selected=us reason="configured backup gateway after primary was ineligible" err=<nil>
+    zz_review_test.go:43: a primary gateway ID that matches no candidate is treated as 'primary was ineligible'
+--- FAIL: TestReview_FixedModeTypoInPrimaryIsSilent (0.00s)
+=== RUN   TestReview_WildcardAllowlistAcceptsAnyDestination
+    zz_review_test.go:51: destination tag 'anything-at-all' -> us err=<nil>
+    zz_review_test.go:53: AllowedDestinations=["*"] turns the gateway into an unrestricted egress for the source
+--- FAIL: TestReview_WildcardAllowlistAcceptsAnyDestination (0.00s)
+=== RUN   TestReview_SelfEgressCannotBeDetected
+    zz_review_test.go:60: no source field in Request; selected=hk-egress-01 err=<nil>
+--- PASS: TestReview_SelfEgressCannotBeDetected (0.00s)
+FAIL
+FAIL	github.com/wmqfl861/MRSN861/internal/egress	0.013s
+=== RUN   TestReview_ConsumeNeedsNoProofOfPossession
+    zz_review_test.go:26: consume with token + public key only: status=CONSUMED device=attacker-device peer=attacker-peer err=<nil>
+    zz_review_test.go:28: token + public key was enough to consume the enrollment; no private-key proof was required
+--- FAIL: TestReview_ConsumeNeedsNoProofOfPossession (0.00s)
+=== RUN   TestReview_ApprovedRequestNeverLeavesApprovedAfterExpiry
+    zz_review_test.go:43: consume after expiry: err=enrollment request expired ; stored status afterwards=APPROVED
+    zz_review_test.go:48: expired request stays APPROVED forever; there is no EXPIRED state
+--- FAIL: TestReview_ApprovedRequestNeverLeavesApprovedAfterExpiry (0.00s)
+=== RUN   TestReview_WhoApprovedIsNotRecorded
+    zz_review_test.go:58: approved request as stored/serialized: {"id":"705992b3-943a-4fa7-99dd-7ea13a3c2e9a","label":"cn-dynamic-01","region":"MAINLAND_CHINA","os":"Ubuntu 24 LTS","device_key_fingerprint":"ae216c2ef5247a3782c135efa279a3e4cdc61094270f5d2be58c6204b7a612c9","requested_roles":["PEER"],"approved_roles":["PEER"],"status":"APPROVED","created_at":"2026-12-03T14:51:37.166263288Z","expires_at":"2026-12-03T15:01:37.166263288Z","approved_at":"2026-12-03T14:51:37.166263288Z"}
+--- PASS: TestReview_WhoApprovedIsNotRecorded (0.00s)
+=== RUN   TestReview_TimestampTextDoesNotSortChronologically
+    zz_review_test.go:66: earlier="2026-12-03T12:00:00Z" later="2026-12-03T12:00:00.5Z" ; string compare says earlier<later: false
+    zz_review_test.go:68: TEXT timestamps written by SQLiteStore do not sort in time order
+--- FAIL: TestReview_TimestampTextDoesNotSortChronologically (0.00s)
+FAIL
+FAIL	github.com/wmqfl861/MRSN861/internal/enrollment	0.013s
+=== RUN   TestReview_PlanAsReviewersSeeIt
+    zz_review_test.go:19: 
+        {
+          "firewall_object": "inet mrsn_guard",
+          "add_rules": [
+            {
+              "name": "allow-overlay-management",
+              "direction": "IN",
+              "action": "ALLOW",
+              "interface": "wt0",
+              "source_cidrs": [
+                "100.96.0.0/16",
+                "fd00:1234::/64"
+              ],
+              "comment": "Allow management over the authenticated overlay; application/service ACL remains separate"
+            },
+            {
+              "name": "management-tcp-22-overlay",
+              "direction": "IN",
+              "action": "ALLOW",
+              "interface": "wt0",
+              "source_cidrs": [
+                "100.96.0.0/16",
+                "fd00:1234::/64"
+              ],
+              "protocol": "tcp",
+              "port": 22,
+              "comment": "Management port reachable through overlay only"
+            },
+            {
+              "name": "management-tcp-3389-overlay",
+              "direction": "IN",
+              "action": "ALLOW",
+              "interface": "wt0",
+              "source_cidrs": [
+                "100.96.0.0/16",
+                "fd00:1234::/64"
+              ],
+              "protocol": "tcp",
+              "port": 3389,
+              "comment": "Management port reachable through overlay only"
+            }
+          ],
+          "disable_existing_rule_ids": [
+            "public-rdp",
+            "public-ssh"
+          ],
+          "rollback_actions": [
+            {
+              "kind": "REMOVE_ADDED_RULE",
+              "target": "inet mrsn_guard",
+              "comment": "Remove only the MRSN-owned overlay rules added by this transaction"
+            },
+            {
+              "kind": "RE_ENABLE_EXISTING_RULE",
+              "target": "public-rdp",
+              "comment": "Restore the exact pre-existing public management rule"
+            },
+            {
+              "kind": "RE_ENABLE_EXISTING_RULE",
+              "target": "public-ssh",
+              "comment": "Restore the exact pre-existing public management rule"
+            }
+          ]
+        }
+    zz_review_test.go:23: rollback_after as serialized: 3e+11
+    zz_review_test.go:27: rule "allow-overlay-management" allows every protocol and port from the overlay CIDRs; the per-port rules after it are redundant
+    zz_review_test.go:34: the plan contains only ALLOW rules; on Linux nothing in it closes the public port except disabling rules owned by someone else
+--- FAIL: TestReview_PlanAsReviewersSeeIt (0.00s)
+=== RUN   TestReview_IPv4OnlyOverlayAccepted
+    zz_review_test.go:41: plan with an IPv4-only overlay CIDR list: err=<nil>
+--- PASS: TestReview_IPv4OnlyOverlayAccepted (0.00s)
+=== RUN   TestReview_LinuxAndWindowsGetTheSameModel
+    zz_review_test.go:49: linux: object="inet mrsn_guard" disable=[public-rdp public-ssh] ; windows: object="MRSN Managed Rules" disable=[public-rdp public-ssh]
+--- PASS: TestReview_LinuxAndWindowsGetTheSameModel (0.00s)
+FAIL
+FAIL	github.com/wmqfl861/MRSN861/internal/firewall	0.014s
+=== RUN   TestReview_SetupKeyStringIDLeavesOrphanKey
+    zz_review_test.go:29: returned key={ID:0 Name:approved-cn-01 Key:A616097E-FCF0-48FA-9354-CA4A61142761 Expires:0001-01-01 00:00:00 +0000 UTC Type:one-off Valid:true Revoked:false} err=decode NetBird API response: json: cannot unmarshal string into Go struct field SetupKey.id of type int64 ; keys created on server=1 deleted=0
+    zz_review_test.go:31: call failed but a live setup key now exists on the server and nothing revoked it
+--- FAIL: TestReview_SetupKeyStringIDLeavesOrphanKey (0.01s)
+=== RUN   TestReview_PeerIDWithSpecialCharsIsDoubleEncoded
+    zz_review_test.go:44: DeletePeer("peer id") -> server saw path "/api/peers/peer%2520id" err=<nil>
+    zz_review_test.go:46: expected /api/peers/peer%20id, server saw /api/peers/peer%2520id
+    zz_review_test.go:49: DeletePeer("..") -> server saw path "/api/peers/.." err=<nil>
+--- FAIL: TestReview_PeerIDWithSpecialCharsIsDoubleEncoded (0.01s)
+=== RUN   TestReview_TokenPrintedByFormatting
+    zz_review_test.go:56: fmt %+v of the client prints the API token: &{base:0xc000150a20 token:nbp_SECRET_TOKEN_VALUE http:0xc0001a9350 maxResponse:4...
+--- FAIL: TestReview_TokenPrintedByFormatting (0.00s)
+=== RUN   TestReview_InjectedClientWithoutTimeoutIsKeptAsIs
+    zz_review_test.go:62: effective timeout when the caller injects a client: 0s
+    zz_review_test.go:64: no default timeout is applied to an injected HTTP client
+--- FAIL: TestReview_InjectedClientWithoutTimeoutIsKeptAsIs (0.00s)
+FAIL
+FAIL	github.com/wmqfl861/MRSN861/internal/netbird	0.034s
+=== RUN   TestReview_Vector1_RegionDestinationRuleVsDeviceDefault
+    zz_review_test.go:30: api.example.com -> {Action:{Kind:egress Gateway:sg} RuleIDs:[hk07-default-sg] Reason:highest matching scope, then most specific destination ScopeKind:device}
+    zz_review_test.go:32: blueprint vector 1 expects US for the matching subdomain, got gateway "sg" via [hk07-default-sg]
+    zz_review_test.go:38: other.test -> {Action:{Kind:egress Gateway:sg} RuleIDs:[hk07-default-sg] Reason:highest matching scope, then most specific destination ScopeKind:device}
+--- FAIL: TestReview_Vector1_RegionDestinationRuleVsDeviceDefault (0.00s)
+=== RUN   TestReview_ScopedEgressDefaultIsNotExpressible
+    zz_review_test.go:47: default egress compile error: default egress is forbidden; use an explicit approved rule
+--- PASS: TestReview_ScopedEgressDefaultIsNotExpressible (0.00s)
+=== RUN   TestReview_IPv4MappedIPv6BypassesCIDRDeny
+    zz_review_test.go:56: 10.1.2.3 -> deny ; ::ffff:10.1.2.3 -> direct (err=<nil>)
+    zz_review_test.go:58: IPv4-mapped IPv6 form of a denied address was not denied: {Action:{Kind:direct Gateway:} RuleIDs:[] Reason:policy default ScopeKind:}
+--- FAIL: TestReview_IPv4MappedIPv6BypassesCIDRDeny (0.00s)
+=== RUN   TestReview_ZonedIPv6BypassesCIDRDeny
+    zz_review_test.go:68: fe80::1 -> deny ; fe80::1%eth0 -> direct (err=<nil>)
+    zz_review_test.go:70: zoned form of a denied address was not denied: {Action:{Kind:direct Gateway:} RuleIDs:[] Reason:policy default ScopeKind:}
+--- FAIL: TestReview_ZonedIPv6BypassesCIDRDeny (0.00s)
+=== RUN   TestReview_DenyWithProtocolPredicateSkippedWhenCallerOmitsProtocol
+    zz_review_test.go:81: tcp/22 -> deny ; port only -> direct ; proto only -> direct
+    zz_review_test.go:83: deny with predicates is skipped when the caller leaves protocol or port empty
+--- FAIL: TestReview_DenyWithProtocolPredicateSkippedWhenCallerOmitsProtocol (0.00s)
+=== RUN   TestReview_CompileAcceptsStaticallyConflictingRules
+    zz_review_test.go:92: compile error for same scope + same matcher + different gateway: <nil>
+    zz_review_test.go:94: validation accepted two rules that can never be evaluated without a conflict
+--- FAIL: TestReview_CompileAcceptsStaticallyConflictingRules (0.00s)
+=== RUN   TestReview_EmptyDestinationGetsARoute
+    zz_review_test.go:103: empty destination -> {Action:{Kind:egress Gateway:us} RuleIDs:[all-via-us] Reason:highest matching scope, then most specific destination ScopeKind:global} err=<nil>
+    zz_review_test.go:105: a destination with neither domain nor IP was routed instead of rejected
+--- FAIL: TestReview_EmptyDestinationGetsARoute (0.00s)
+=== RUN   TestReview_MalformedDomainOnlyRejectedIfADomainRuleIsInScope
+    zz_review_test.go:116: same malformed domain: region US -> direct err=<nil> ; region HK -> err=domain "bad_domain..example" must use ASCII labels (IDNs as punycode)
+    zz_review_test.go:118: malformed destination handling depends on which rules happen to be in scope
+--- FAIL: TestReview_MalformedDomainOnlyRejectedIfADomainRuleIsInScope (0.00s)
+=== RUN   TestReview_UnknownScopeIDIsSilentlyInert
+    zz_review_test.go:126: compile error for a region ID that exists nowhere: <nil>
+    zz_review_test.go:128: a deny rule scoped to a non-existent region compiles and can never match
+--- FAIL: TestReview_UnknownScopeIDIsSilentlyInert (0.00s)
+=== RUN   TestReview_TLDWideSuffixAccepted
+    zz_review_test.go:136: compile error for *.com: <nil>
+--- PASS: TestReview_TLDWideSuffixAccepted (0.00s)
+FAIL
+FAIL	github.com/wmqfl861/MRSN861/internal/policy	0.013s
+=== RUN   TestReview_ExampleRegionIDsDoNotResolve
+    zz_review_test.go:27: Resolve("MAINLAND_CHINA") -> ok=false code="" class=""
+    zz_review_test.go:27: Resolve("HONG_KONG") -> ok=false code="" class=""
+    zz_review_test.go:27: Resolve("OVERSEAS") -> ok=false code="" class=""
+    zz_review_test.go:27: Resolve("CN-MAINLAND") -> ok=true code="CN-MAINLAND" class="MAINLAND_CHINA"
+    zz_review_test.go:27: Resolve("HK") -> ok=true code="HK" class="HONG_KONG"
+    zz_review_test.go:30: the region ID used by examples/policy.json is not a region in configs/regions.json
+--- FAIL: TestReview_ExampleRegionIDsDoNotResolve (0.00s)
+=== RUN   TestReview_RegistryIsNotSafeForConcurrentUse
+==================
+WARNING: DATA RACE
+Read at 0x00c0000ad050 by goroutine 9:
+  runtime.mapaccess2_faststr()
+      /usr/local/go1.24.7/src/internal/runtime/maps/runtime_faststr_swiss.go:162 +0x0
+  github.com/wmqfl861/MRSN861/internal/regions.(*Registry).Resolve()
+      internal/regions/registry.go:54 +0xe4
+  github.com/wmqfl861/MRSN861/internal/regions.TestReview_RegistryIsNotSafeForConcurrentUse.func1()
+      internal/regions/zz_review_test.go:41 +0x10b
+
+Previous write at 0x00c0000ad050 by goroutine 10:
+  runtime.mapassign_faststr()
+      /usr/local/go1.24.7/src/internal/runtime/maps/runtime_faststr_swiss.go:263 +0x0
+  github.com/wmqfl861/MRSN861/internal/regions.(*Registry).Add()
+      internal/regions/registry.go:67 +0xb6d
+  github.com/wmqfl861/MRSN861/internal/regions.TestReview_RegistryIsNotSafeForConcurrentUse.func2()
+      internal/regions/zz_review_test.go:46 +0x124
+
+Goroutine 9 (running) created at:
+  github.com/wmqfl861/MRSN861/internal/regions.TestReview_RegistryIsNotSafeForConcurrentUse()
+      internal/regions/zz_review_test.go:38 +0x112
+  testing.tRunner()
+      /usr/local/go1.24.7/src/testing/testing.go:1792 +0x225
+  testing.(*T).Run.gowrap1()
+      /usr/local/go1.24.7/src/testing/testing.go:1851 +0x44
+
+Goroutine 10 (finished) created at:
+  github.com/wmqfl861/MRSN861/internal/regions.TestReview_RegistryIsNotSafeForConcurrentUse()
+      internal/regions/zz_review_test.go:44 +0x1bc
+  testing.tRunner()
+      /usr/local/go1.24.7/src/testing/testing.go:1792 +0x225
+  testing.(*T).Run.gowrap1()
+      /usr/local/go1.24.7/src/testing/testing.go:1851 +0x44
+==================
+==================
+WARNING: DATA RACE
+Read at 0x00c0000ad020 by goroutine 9:
+  runtime.mapaccess2_faststr()
+      /usr/local/go1.24.7/src/internal/runtime/maps/runtime_faststr_swiss.go:162 +0x0
+  github.com/wmqfl861/MRSN861/internal/regions.(*Registry).Resolve()
+      internal/regions/registry.go:54 +0x188
+  github.com/wmqfl861/MRSN861/internal/regions.TestReview_RegistryIsNotSafeForConcurrentUse.func1()
+      internal/regions/zz_review_test.go:41 +0x10b
+
+Previous write at 0x00c0000ad020 by goroutine 10:
+  runtime.mapassign_faststr()
+      /usr/local/go1.24.7/src/internal/runtime/maps/runtime_faststr_swiss.go:263 +0x0
+  github.com/wmqfl861/MRSN861/internal/regions.(*Registry).Add()
+      internal/regions/registry.go:67 +0x8eb
+  github.com/wmqfl861/MRSN861/internal/regions.TestReview_RegistryIsNotSafeForConcurrentUse.func2()
+      internal/regions/zz_review_test.go:46 +0x124
+
+Goroutine 9 (running) created at:
+  github.com/wmqfl861/MRSN861/internal/regions.TestReview_RegistryIsNotSafeForConcurrentUse()
+      internal/regions/zz_review_test.go:38 +0x112
+  testing.tRunner()
+      /usr/local/go1.24.7/src/testing/testing.go:1792 +0x225
+  testing.(*T).Run.gowrap1()
+      /usr/local/go1.24.7/src/testing/testing.go:1851 +0x44
+
+Goroutine 10 (finished) created at:
+  github.com/wmqfl861/MRSN861/internal/regions.TestReview_RegistryIsNotSafeForConcurrentUse()
+      internal/regions/zz_review_test.go:44 +0x1bc
+  testing.tRunner()
+      /usr/local/go1.24.7/src/testing/testing.go:1792 +0x225
+  testing.(*T).Run.gowrap1()
+      /usr/local/go1.24.7/src/testing/testing.go:1851 +0x44
+==================
+    testing.go:1490: race detected during execution of test
+--- FAIL: TestReview_RegistryIsNotSafeForConcurrentUse (0.00s)
+FAIL
+FAIL	github.com/wmqfl861/MRSN861/internal/regions	0.012s
+FAIL

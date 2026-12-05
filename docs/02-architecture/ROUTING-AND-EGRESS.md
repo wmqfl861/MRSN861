@@ -1,57 +1,47 @@
-# MRSN V1.0 — Routing, Relay and Multi-Egress
+# MRSN V1.0 — Routing and Egress (Route A)
 
-## 1. Definitions
-- Peer: device on private overlay.
-- Relay: forwards encrypted overlay packets when direct connectivity is unavailable.
-- Egress Gateway: forwards explicitly authorized traffic from an overlay source to the public Internet.
-- Routing Peer: provides access to approved private subnets.
-- Egress policy: decision for a source and destination to use direct Internet or an approved gateway.
-
-Relay and Egress are separate roles, even if one host runs both.
+## 1. Terms
+Peer = overlay device. Relay = encrypted tunnel packet transport. Egress Gateway = authorized Internet forwarder. Routing Peer = substrate node forwarding to an approved network/resource. These roles are distinct.
 
 ## 2. Per-device modes
-- DIRECT: use local Internet path for unmatched destinations.
-- FIXED: use a designated approved egress.
-- AUTOMATIC: select among approved candidates using measured quality.
-- POLICY: select by destination/domain/IP/protocol/port/service.
+DIRECT, FIXED, AUTOMATIC, POLICY. Each device can have multiple approved egress candidates with primary/backup, manual pinning and exclusion. Online status alone does not authorize use.
 
-Each device may have multiple candidates, primary/backup order, enable/disable and exclusion controls. Online status alone does not authorize a gateway.
+## 3. Region groups
+MAINLAND_CHINA, HONG_KONG, OVERSEAS. Region is assigned explicitly by owner. Country/city/ISP are metadata. Each region has default mode, candidate set, failure mode and destination rules.
 
-## 3. Region policy
-Top-level regions:
-- MAINLAND_CHINA
-- HONG_KONG
-- OVERSEAS
+## 4. Deterministic rule precedence
+Evaluate in this order:
+1. Any matching security deny/emergency isolation is a global veto.
+2. For ordinary destination rules, scope order is DEVICE > GROUP > REGION > GLOBAL. The most specific matching rule is selected only within the first scope level that has a match.
+3. If no destination rule matches, choose default egress from the narrowest configured scope: DEVICE > GROUP > REGION > GLOBAL.
+4. If multiple rules at the same scope and same destination specificity produce different actions, validation fails. If a device belongs to multiple groups whose equal-precedence rules conflict, validation fails.
 
-Region is assigned by an administrator, not silently inferred from geolocation. Country/city/provider are metadata. Each region defines direct behavior, egress candidates, primary/backup, destination rules, DNS behavior, failure mode and allowed cross-region paths.
+Within a scope, destination specificity is exact domain > longest domain suffix > longest CIDR prefix > any. Wildcard *.example.com matches subdomains but not apex example.com. Protocol and port are predicates, not independent precedence dimensions.
 
-## 4. Rule precedence
-1. Security deny and emergency isolation.
-2. Explicit destination/service rule.
-3. Device-specific rule.
-4. Region policy.
-5. Global default.
+An `any` rule without a protocol or port predicate is the default egress of its scope (step 3). An `any` rule with a protocol or port predicate is a destination rule of the lowest specificity (step 2), not a scoped default.
 
-Conflicting rules at equal precedence are invalid. Authorization is checked before route selection. A route action cannot override a deny.
+Test vectors:
+- HK region suffix rule routes example.com subdomains to US; device hk-07 default is SG: matching subdomain uses US, unmatched traffic SG.
+- Same, device hk-07 has same suffix to JP: device rule wins.
+- HK region exact api.example.com to US, device suffix *.example.com to JP: device scope wins.
+- Same-scope same-specificity suffix to US and JP: reject conflict.
 
-## 5. Matchers and limitations
-V1 matchers: exact FQDN, defined suffix/wildcard semantics, IPv4/IPv6 address, CIDR, TCP/UDP, destination port and registered service identity.
+## 5. V1 matching and domain handling
+Support exact FQDN, suffix/wildcard FQDN, IPv4/IPv6 CIDR, protocol/port as match predicates. Strict fail-closed domain routing uses explicit CONNECT/SOCKS proxy bound only to overlay addresses, with source identity and domain/port allowlists. If proxy is unavailable, request fails; it must not fall back direct.
 
-Handle DNS TTL, CNAME, CDN shared IP, DoH/DoT bypass, application-managed DNS, QUIC/UDP and IPv6. An IP shared by unrelated CDN hostnames cannot reliably identify one hostname. Do not route all traffic to that shared IP through one site's egress without explicit acknowledgement. For strict hostname routing, use managed CONNECT/SOCKS or application integration. No TLS MITM in V1.
+IP-layer route policy focuses on CIDR and substrate Networks/resources. Defer arbitrary OS protocol/port policy routing (especially Windows system-wide steering). No TLS MITM. Shared CDN IPs cannot reliably identify a hostname; DoH/application-managed DNS may bypass system resolver.
 
-## 6. Candidate filtering and scoring
-Hard filters: approved, online, Egress role enabled, source authorized, destination reachable, region constraints satisfied, no route loop, adequate capacity and permitted failure mode.
+## 6. Candidate eligibility and selection
+Hard filters: approved Egress role; source authorized; destination allowed/reachable; region constraints satisfied; healthy and capacity available; no loop. V1 selection: configured primary/backup, health checks and latency. No active throughput probes or complex weighted score. Expose decision reason.
 
-Score by RTT, loss, jitter, throughput, gateway load, destination success and historical stability. Interactive traffic prioritizes latency/jitter; bulk transfer prioritizes throughput/loss; service access prioritizes destination success. Expose a human-readable route explanation.
+## 7. Stability
+Use consecutive failure threshold, hysteresis and minimum dwell. Prefer new flows on new egress; do not promise migration of established TCP sessions. Health checks test actual destination with DNS/TCP/TLS where permitted. Fail-closed is default for sensitive destination. Fail-open requires explicit owner approval and audit.
 
-## 7. Stability and failover
-Use sample thresholds, consecutive failures, hysteresis, hold-down and backup pre-check. Prefer new flows on a new gateway; existing flows may break if connection state cannot migrate. Record decision, measurements, policy version and reason. Sensitive destinations default to fail-closed. Fail-open direct fallback requires explicit approval and audit.
+## 8. IPv6 egress behavior
+Every egress rule declares IPv6 mode: tunnel/translate via approved gateway, block, or direct. Default is BLOCK unless verified and explicitly allowed. No native IPv6 escape around an IPv4-only egress. Test DNS and packets on both families.
 
-## 8. Loop prevention
-V1 Internet egress defaults to one logical egress hop: source -> approved egress -> Internet. Relay may carry the encrypted peer path underneath but does not add a logical egress hop. Reject A->B->A cycles, self-egress loops, gateway default route into its own overlay, conflicting subnet routes and unintended transit. Arbitrary multi-hop egress is out of scope.
+## 9. Loop prevention
+V1 egress is one logical hop: source -> approved egress -> Internet. Relay may transport encrypted overlay underneath but is not another egress hop. Reject self-egress, A->B->A and recursive default-route loops.
 
-## 9. Regional examples
-Mainland node: domestic destinations direct; selected reachable external destinations use approved HK/overseas gateway. Hong Kong node: local reachable destinations direct; selected unavailable destinations use approved overseas gateway. Overseas node: local direct by default; selected destinations may use another approved region. These are policy examples, not claims of destination availability or legal permission.
-
-## 10. Simulation before apply
-Resolve source/destination, evaluate deny, resolve precedence, verify gateway role/authorization, check path and destination reachability, inspect DNS and both IP families, detect loops/conflicts, estimate quality, show expected egress region/address and failover behavior. High-impact changes require explicit approval.
+## 10. Destination allowlists and compliance
+Maintain versioned reusable destination sets. Before enabling a destination, owner must confirm the destination is lawful, provider-permitted and consistent with destination service terms. Do not design egress as a mechanism to evade geographic eligibility or access restrictions. If a service does not permit use from the user's actual location/account, mark it unsupported rather than route around that restriction.

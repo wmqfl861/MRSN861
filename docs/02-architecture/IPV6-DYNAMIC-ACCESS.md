@@ -1,76 +1,28 @@
-# MRSN V1.0 — IPv4/IPv6, Dynamic Endpoints and Private Services
+# MRSN V1.0 — IPv4/IPv6 and Dynamic Access on Route A
 
-## 1. Goal
-A device remains the same MRSN device when public IPv4 or IPv6 changes. Dynamic addressing changes a locator, not identity.
+## 1. Substrate responsibilities
+NetBird client/management provides dual-stack overlay, endpoint discovery and NAT traversal. MRSN does not implement a new tunnel or DDNS protocol. Pin the client/server version and validate v4/v6 behavior in Phase 0.
 
-Support IPv4-only, IPv6-only, dual-stack, static/dynamic addresses, changing IPv6 prefixes, private LAN, NAT and CGNAT. Prefer direct paths when feasible; use relay when needed.
+## 2. Identity and locator
+Stable device UUID and device credentials identify a peer. Public IPv4, IPv6 address/prefix, local interface, NAT mapping and reachability are mutable endpoint metadata. An endpoint update never changes identity or grants access.
 
-## 2. Stable identity vs mutable locator
-Stable: device UUID, device public identity key/certificate, overlay addresses, approved roles and ACLs.
+## 3. Dynamic IP and CGNAT
+Use substrate outbound registration and peer discovery. Attempt direct paths where feasible; use relay when required. A CGNAT/private node needs a permitted outbound path to controller/relay. Direct P2P is not guaranteed. Do not expose a private service publicly to compensate for a failed path.
 
-Mutable: public IPv4, public IPv6/prefix, local interface addresses, UDP mapping/port, reachability, ISP and route metadata.
+## 4. IPv6 policy
+- Enable substrate IPv6 overlay only after version and group compatibility checks.
+- Apply host firewall controls to global IPv6 as well as IPv4.
+- Every egress policy declares IPv6 behavior.
+- Default block IPv6 for a destination if approved gateway cannot carry it.
+- Validate DNS A/AAAA behavior and absence of direct IPv6 leaks.
+- Detect collisions between overlay ranges and LAN/VPC/Docker networks.
+- Do not assume link-local IPv6 is remotely reachable.
 
-Never use public IP as primary key or proof of identity.
+## 5. Private DNS
+Prefer supported substrate DNS/resources for peer and domain discovery. MRSN service names resolve to stable overlay identity or service resource, not public dynamic IP. DNS is discovery only; ACL is checked independently. Select an owned domain subdomain for publicly trusted HTTPS certificates; do not rely on a public CA issuing certificates for .internal.
 
-## 3. Endpoint model
-Track address family, address, port, transport, interface, scope (public/private/link-local/ULA), observation source, last-seen, expiry, reachability and endpoint version.
+## 6. Service registry
+V1 explicitly registers services with owner device, name, protocol, port, health and ACL. Initial access mode is PRIVATE_DIRECT. Do not auto-publish listening ports. Defer private gateway reverse proxy and public publishing until separately reviewed.
 
-IPv6 considerations:
-- Track global unicast and prefix changes.
-- Link-local addresses are not general remote endpoints.
-- Use ULA for private overlay addressing where appropriate.
-- Apply inbound firewall to global IPv6; absence of NAT is not security.
-- Account for privacy/temporary address rotation.
-- Validate path MTU and ICMPv6 behavior.
-- Publish AAAA/private IPv6 records only where path and policy are valid.
-
-Use non-overlapping overlay ranges and detect collisions with existing LAN routes.
-
-## 4. Authenticated endpoint update flow
-1. Agent loads stable identity.
-2. Establishes authenticated outbound control session.
-3. Discovers local IPv4/IPv6 candidates.
-4. Controller-observed source endpoint may supplement local discovery.
-5. Agent reports candidates with authenticated identity and monotonic version.
-6. Controller checks freshness, device status and replay.
-7. Candidate set is updated; old endpoints become stale/history.
-8. Peer manager tests direct paths.
-9. Approved relay is used if direct fails.
-10. Repeat after address/interface/network change without re-enrollment.
-
-Rate-limit changes and reject stale/replayed updates.
-
-## 5. NAT and CGNAT
-Outbound control connectivity allows enrollment without inbound public reachability. Use reviewed NAT traversal methods where practical. Direct P2P cannot be guaranteed for symmetric/restrictive NAT or provider filtering. CGNAT/private-only devices require a permitted outbound path to controller or relay. If no path exists, software cannot create reachability.
-
-Relay sessions are authenticated, quota-limited and opaque to the relay. Relay does not terminate the WireGuard security boundary.
-
-## 6. Private DNS
-Use a private namespace selected before implementation, such as mrsn.internal. Device/service examples:
-- server-a.mrsn.internal
-- server-d.mrsn.internal
-- api.server-d.mrsn.internal
-- ssh.server-d.mrsn.internal
-
-Resolve to stable overlay identity or service gateway, not transient public IP. Use authenticated DNS transport and versioned records. DNS is discovery only; ACL is checked on connection.
-
-## 7. Service registry
-Explicit registration only; never publish every listening port. Record service UUID, owner device, name/FQDN, protocol, local bind/port, access mode, health, allowed sources and policy version.
-
-V1 access modes:
-- PRIVATE_DIRECT: connect over overlay to registered service.
-- PRIVATE_GATEWAY: use authenticated service gateway/reverse proxy.
-
-Public Internet publishing is deferred. Future public publishing needs a separate threat model, exposure approval, TLS, rate limiting and abuse controls.
-
-## 8. Service types
-Target TCP, UDP where validated, HTTP/HTTPS reverse proxy for registered services, SSH and private RDP. Proxy must not allow arbitrary destinations or ports.
-
-## 9. DNS limitations
-Shared CDN IPs, application-managed DNS and DoH/DoT can make hostname routing ambiguous. Document controlled-DNS assumptions; warn where matching is uncertain; support managed proxy mode for strict hostname routing. No TLS interception.
-
-## 10. Recovery
-On offline: mark endpoints stale, retain identity/service registrations, stop using stale public endpoint and preserve policy. On return: authenticate same identity, report new endpoints, validate paths, restore health/DNS and re-check ACL.
-
-## 11. Acceptance tests
-IPv4-only, IPv6-only and dual-stack enrollment; dynamic v4/v6 change; identity/name stability; CGNAT outbound relay; restrictive NAT fallback; stale update rejection; service explicit registration; ACL enforcement; IPv6 firewall parity.
+## 7. Acceptance
+Test IPv4-only, IPv6-only and dual-stack nodes; dynamic endpoint change; CGNAT relay fallback; stable identity and service name; IPv6 firewall parity; fail-closed IPv6 leak test; unregistered service denied; ACL enforced regardless of DNS result.

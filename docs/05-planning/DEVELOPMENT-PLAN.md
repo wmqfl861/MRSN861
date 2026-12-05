@@ -1,61 +1,59 @@
-# MRSN V1.0 — Development Plan
+# MRSN V1.0 — Route A Development Plan
 
 ## 1. Strategy
-Build in dependency order. Validate real network paths and recovery before broad firewall changes. Initial planning estimate is 8–12 engineering weeks, subject to team size, actual network results and integration complexity. It is not a measured commitment.
+Route A: NetBird Community Edition substrate plus MRSN thin layer. Provisional planning range is 10–15 engineering weeks for 1–2 engineers after G0, not a guarantee. Calendar time depends on actual host testing, owner decisions and integration results.
 
-Workstreams:
-- Control plane and identity
-- Cross-platform Agent
-- WireGuard peer connectivity
-- NAT traversal and Relay
-- Access policy and firewall safety
-- Egress gateway and routing
-- IPv4/IPv6 and dynamic endpoints
-- Private DNS and service publishing
-- Web management and remote access
-- Security, testing, packaging and operations
+The design is provider-agnostic. No cloud vendor account/API is required for core functionality. Host/provider console is used only for out-of-band recovery and is not called by MRSN software.
 
-Parallel development begins only after interface contracts and file/module ownership are explicit.
+Parallel workstreams after interface ownership:
+- A: pinned substrate deployment and adapter capability spike.
+- B: policy compiler and policy-as-code.
+- C: cross-platform firewall safety/rollback.
+- D: enrollment, inventory, audit and CLI.
+- E: cross-region lab and network tests.
 
-## 2. Phase 0 — feasibility and design validation
-Deliver region-pair matrix, platform compatibility, WireGuard/relay prototype, IPv6/MTU findings, controller reachability, recovery method and threat-model review.
+Work can be developed in parallel by bounded module/file ownership. This environment does not expose a true independent subagent execution runtime, so no spawned agents are claimed.
 
-Test mainland-HK, mainland-US, mainland-Malaysia, HK-US, HK-Malaysia and US-Malaysia in both relevant directions. Test IPv4/IPv6, UDP/TCP, NAT, dynamic endpoint changes, destination reachability and controller outage.
+## 2. Phase 0 — substrate proof and G0 (2–3 weeks provisional)
+Known environment: mainland China, Hong Kong, Malaysia, US; Windows 11 Pro, Ubuntu 24 LTS and Ubuntu 26 LTS; dynamic public IP currently in mainland China; provider consoles are available; provider brands are intentionally abstracted.
 
-Exit gate: do not apply production firewall lockdown until management and out-of-band recovery are verified.
+Deliver: host inventory, pinned NetBird CE v0.84.1 lab, Community API/CLI capability matrix, region-pair tests, IPv4/IPv6, UDP/TCP 443 relay, dynamic endpoint test, DNS/address collision check, Windows sleep/resume, console recovery drill, licensing review.
 
-## 3. Phase 1 — identity and encrypted overlay
-Controller skeleton, PostgreSQL, admin auth foundation, enrollment approval, device UUID/key generation, certificate lifecycle, overlay allocation, WireGuard management on Linux/Windows, peer status.
+G0 requires:
+- Every intended host inventoried by region, OS, address family, static/dynamic state and console recovery status.
+- Mainland-HK, mainland-US, mainland-MY, HK-US, HK-MY and US-MY paths tested where hosts exist.
+- Control-plane reachability and direct/relay behavior measured.
+- Controller/relay placement selected from evidence.
+- Each cloud console login and recovery procedure tested on a canary; a console being available is not equivalent to recovery being proven.
+- Community Edition supports required integration without commercial-only dependency.
+- Licensing reviewed.
+- Provider-specific APIs are not required; if optional adapters are added, isolate them behind an interface.
 
-Exit: supported OS enroll/revoke; encrypted peers work in tested cases; identity survives endpoint change.
+If mainland direct UDP fails, test TCP 443 Relay. If TCP 443 also fails, mark the region pair unsupported unless an authorized and technically reachable alternative is established. No provider-specific bypass or undocumented network assumption.
 
-## 4. Phase 2 — endpoint discovery and Relay
-IPv4/IPv6 discovery, authenticated endpoint update, NAT observation, path discovery, Relay service/client, multiple relay candidates, health measurements, controller outage behavior.
+## 3. M1 — overlay online (1–2 weeks provisional)
+Deploy pinned NetBird CE; enroll canary nodes across regions; configure groups and default-deny policies; MRSN enrollment gate and fingerprint approval; CLI and policy repository; emergency management path; backup/restore runbook. SSH/RDP remain unchanged during this milestone.
 
-Exit: direct preferred; relay fallback works for documented restrictive NAT; relay cannot decrypt payload; stale endpoint replay rejected.
+G1: canary overlay connectivity; unapproved enrollment blocked by MRSN workflow; console recovery tested; substrate revocation tested and measured.
 
-## 5. Phase 3 — zero-trust policy and safe operations
-Default-deny ACL, device/group/service selectors, local firewall enforcement, IPv4/IPv6 parity, signed config, staged apply/rollback, isolation/revocation and audit.
+## 4. M2 — default deny and public-surface migration (2–3 weeks provisional)
+Additive firewall policy, separate nftables table and Windows named rules; preserve Docker/UFW and every existing rule on Linux, where only an MRSN-owned table is added; on Windows disable only the inventoried public management rules; independent systemd timer/Windows Task Scheduler rollback; SSH short-lived cert or per-admin keys; RDP native client over overlay; canary rollout and external IPv4/IPv6 scans.
 
-Exit: unauthorized flows blocked; invalid config rolls back; IPv6 cannot bypass; revoked device cannot gain new access.
+G2: management access verified; external scan shows selected SSH/RDP/database ports closed; invalid firewall config auto-rolls back within owner-approved threshold; no management lockout. Hosts without tested console recovery are not locked down.
 
-## 6. Phase 4 — multi-egress routing
-Egress role/gateway, source-specific authorization, direct/fixed/automatic/policy modes, candidate management, region policies, destination matching, explainable scoring, hysteresis, failover, loop prevention and simulation.
+## 5. M3 — egress and routing (3–4 weeks provisional)
+Approved Egress role/candidate registry; region/device/group policy model; deterministic compiler/conflict tests; CIDR routing through supported substrate features; strict fail-closed domain CONNECT/SOCKS proxy bound to overlay only; destination health checks, primary/backup and latency selection; IPv6 block/tunnel/direct declaration; route-loop and open-proxy tests.
 
-Exit: multiple candidates per source; deterministic rules; unauthorized gateway blocked; failover follows policy; no route loops.
+G3: precedence vectors pass; unauthorized gateway blocked; fail-closed destinations have no IPv4/IPv6 direct leak; gateway failover meets owner-approved threshold.
 
-## 7. Phase 5 — private DNS and dynamic services
-Stable private namespace, device/service records, dynamic endpoint registry, explicit service registration, TCP/UDP, private HTTP(S) gateway, service ACL/health/audit.
+## 6. M4 — private names, audit and release (2–3 weeks provisional)
+Private DNS integration; explicit PRIVATE_DIRECT service registry; connection-level audit; alert/export; backup restore; signed installation artifacts/SBOM; operations and incident runbooks.
 
-Exit: names survive public IP changes; unregistered services inaccessible; DNS does not bypass ACL; CGNAT node works through approved relay when outbound connectivity exists.
+G4: every PRD acceptance criterion has evidence; restore meets owner-approved objective; no unapproved service exposure.
 
-## 8. Phase 6 — management UI and release
-Responsive UI, inventory, regions, topology, relay/egress management, route/service policy UI, SSH/RDP, mobile essentials, signed packages, upgrade/rollback, runbooks.
+## 7. V1 simplifications
+Keep encrypted overlay, default deny, enrollment gate, multi-egress candidates, extensible region policies, domain/CIDR rules, IPv4/IPv6, dynamic endpoint, private names, connection-level audit and SSH/RDP migration.
 
-Exit: all acceptance criteria pass; security review and recovery exercise completed; release artifacts and SBOM published.
+Simplify auto selection to health + latency + primary/backup; strict domain fail-closed through explicit proxy; management to CLI + substrate dashboard + read-only MRSN view; service publishing to PRIVATE_DIRECT.
 
-## 9. Quality gates
-Each phase requires unit, integration, negative security, failure/recovery and platform tests; documented limitations; independent review for security-sensitive changes. Compilation alone is not acceptance.
-
-## 10. Provisional resource targets
-Linux Agent idle memory target 30–80 MB; Windows Agent 40–100 MB. Controller 1–2 vCPU and 1–2 GB RAM may suffice for a small fleet. Relay sizing depends primarily on throughput and concurrent sessions. Measure before making guarantees.
+Defer OS-wide protocol/port policy routing, active bandwidth probing, complex weighted scoring, PRIVATE_GATEWAY, public publishing, native mobile app, screen/command recording, Agent self-update, HA controller and multi-hop egress.

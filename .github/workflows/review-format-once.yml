@@ -1,0 +1,9 @@
+name: Retired CR-15 formatter
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  retired:
+    runs-on: ubuntu-latest
+    steps:
+      - run: printf '%s\n' 'The one-time formatter is retired. The Go checks workflow now checks formatting without modifying files.'

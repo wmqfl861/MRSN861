@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "groups": ["servers"],
+  "devices": [
+    { "id": "cn-server-01", "region": "CN-MAINLAND", "groups": ["servers"], "roles": ["PEER"] },
+    { "id": "hk-server-02", "region": "HK", "groups": ["servers"], "roles": ["PEER"] },
+    {
+      "id": "hk-egress-01",
+      "region": "HK",
+      "roles": ["PEER", "EGRESS"],
+      "egress": { "enabled": true, "destination_sets": ["corp-services", "docs-cidr"] }
+    },
+    {
+      "id": "hk-egress-02",
+      "region": "HK",
+      "roles": ["PEER", "EGRESS"],
+      "egress": { "enabled": true, "supports_ipv6": true, "destination_sets": ["corp-services"] }
+    }
+  ],
+  "egress_grants": [
+    { "source": "cn-server-01", "gateway": "hk-egress-01" },
+    { "source": "cn-server-01", "gateway": "hk-egress-02" },
+    { "source": "hk-server-02", "gateway": "hk-egress-01" }
+  ],
+  "destination_sets": [
+    {
+      "id": "corp-services",
+      "version": 1,
+      "compliance_ref": "approvals/destinations/corp-example",
+      "matchers": [ { "kind": "domain_suffix", "value": "*.corp.example" } ]
+    },
+    {
+      "id": "docs-cidr",
+      "version": 1,
+      "compliance_ref": "approvals/destinations/203-0-113-0-24",
+      "matchers": [ { "kind": "cidr", "value": "203.0.113.0/24" } ]
+    }
+  ]
+}

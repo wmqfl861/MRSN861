@@ -1,0 +1,2 @@
+{"version":1,"default":{"kind":"deny"},"default":{"kind":"direct"},"rules":[
+ {"id":"r","effect":"deny","effect":"allow","scope":{"kind":"global"},"match":{"kind":"any"},"action":{"kind":"direct"}}]}

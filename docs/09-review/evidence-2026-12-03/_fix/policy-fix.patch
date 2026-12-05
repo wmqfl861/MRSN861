@@ -1,0 +1,380 @@
+diff --git a/internal/policy/policy.go b/internal/policy/policy.go
+index 4bec8e4..41ed059 100644
+--- a/internal/policy/policy.go
++++ b/internal/policy/policy.go
+@@ -3,7 +3,6 @@ package policy
+ import (
+ 	"fmt"
+ 	"net/netip"
+-	"sort"
+ 	"strings"
+ )
+ 
+@@ -46,7 +45,7 @@ type Decision struct {
+ 	ScopeKind string `json:"scope_kind,omitempty"`
+ }
+ type compiledRule struct { Rule; rank, specificity int; prefix netip.Prefix }
+-type Compiled struct { policy Policy; rules []compiledRule }
++type Compiled struct { policy Policy; rules []compiledRule; usesL4 bool }
+ 
+ func Compile(p Policy) (*Compiled, error) {
+ 	if p.Version != 1 { return nil, fmt.Errorf("unsupported policy version %d", p.Version) }
+@@ -77,7 +76,9 @@ func Compile(p Policy) (*Compiled, error) {
+ 			if r.Match.Protocol!="tcp" && r.Match.Protocol!="udp" {return nil,fmt.Errorf("rule %s: protocol must be tcp or udp",r.ID)}
+ 		}
+ 		out.rules=append(out.rules,compiledRule{Rule:r,rank:rank,specificity:spec,prefix:prefix})
++		if r.Match.Protocol!="" || r.Match.Port!=0 { out.usesL4=true }
+ 	}
++	if err:=checkStaticConflicts(out.rules); err!=nil { return nil,err }
+ 	return out,nil
+ }
+ 
+@@ -121,30 +122,6 @@ func compileMatcher(m *Matcher)(int,netip.Prefix,error) {
+ 	default:return 0,netip.Prefix{},fmt.Errorf("unsupported matcher %q",m.Kind)
+ 	}
+ }
+-func (c *Compiled) Evaluate(ctx Context,d Destination)(Decision,error) {
+-	var found []compiledRule
+-	for _,r:=range c.rules {
+-		if !scopeMatches(r.Scope,ctx) {continue}
+-		ok,err:=matches(r,d);if err!=nil{return Decision{},err};if ok{found=append(found,r)}
+-	}
+-	for _,r:=range found {
+-		if r.Effect=="deny" {return Decision{Action:Action{Kind:"deny"},RuleIDs:[]string{r.ID},Reason:"security deny rule",ScopeKind:r.Scope.Kind},nil}
+-	}
+-	if len(found)==0 {return Decision{Action:c.policy.Default,Reason:"policy default"},nil}
+-	sort.Slice(found,func(i,j int)bool{
+-		if found[i].rank!=found[j].rank{return found[i].rank>found[j].rank}
+-		if found[i].specificity!=found[j].specificity{return found[i].specificity>found[j].specificity}
+-		return found[i].ID<found[j].ID
+-	})
+-	best:=found[0];ids:=[]string{best.ID}
+-	for _,r:=range found[1:] {
+-		if r.rank!=best.rank || r.specificity!=best.specificity {break}
+-		ids=append(ids,r.ID)
+-		if r.Action!=best.Action {return Decision{},fmt.Errorf("policy conflict: equal-precedence rules %s have different actions",strings.Join(ids,", "))}
+-	}
+-	sort.Strings(ids)
+-	return Decision{Action:best.Action,RuleIDs:ids,Reason:"highest matching scope, then most specific destination",ScopeKind:best.Scope.Kind},nil
+-}
+ func scopeMatches(s Scope,c Context)bool {
+ 	switch s.Kind {
+ 	case "global":return true
+@@ -154,18 +131,3 @@ func scopeMatches(s Scope,c Context)bool {
+ 	}
+ 	return false
+ }
+-func matches(r compiledRule,d Destination)(bool,error) {
+-	if r.Match.Protocol!="" && !strings.EqualFold(r.Match.Protocol,d.Protocol){return false,nil}
+-	if r.Match.Port!=0 && r.Match.Port!=d.Port{return false,nil}
+-	switch r.Match.Kind {
+-	case "any":return true,nil
+-	case "domain_exact":
+-		if d.Domain=="" { return false,nil };v,e:=normalizeDomain(d.Domain);if e!=nil{return false,e};return v==r.Match.Value,nil
+-	case "domain_suffix":
+-		if d.Domain=="" { return false,nil };v,e:=normalizeDomain(d.Domain);if e!=nil{return false,e}
+-		suffix:=strings.TrimPrefix(r.Match.Value,"*.");return v!=suffix && strings.HasSuffix(v,"."+suffix),nil
+-	case "cidr":
+-		if d.IP==""{return false,nil};ip,e:=netip.ParseAddr(d.IP);if e!=nil{return false,fmt.Errorf("invalid destination IP %q",d.IP)};return r.prefix.Contains(ip),nil
+-	}
+-	return false,nil
+-}
+diff --git a/internal/policy/policy_eval.go b/internal/policy/policy_eval.go
+new file mode 100644
+index 0000000..d75406d
+--- /dev/null
++++ b/internal/policy/policy_eval.go
+@@ -0,0 +1,144 @@
++package policy
++
++import (
++	"fmt"
++	"net/netip"
++	"sort"
++	"strings"
++)
++
++// normalizeDestination validates the destination once, before any rule is looked at,
++// so the result no longer depends on which rules happen to be in scope.
++func (c *Compiled) normalizeDestination(d Destination) (Destination, netip.Addr, error) {
++	var ip netip.Addr
++	if d.Domain == "" && d.IP == "" {
++		return d, ip, fmt.Errorf("destination needs a domain or an IP")
++	}
++	if d.Domain != "" {
++		v, err := normalizeDomain(d.Domain)
++		if err != nil {
++			return d, ip, err
++		}
++		d.Domain = v
++	}
++	if d.IP != "" {
++		a, err := netip.ParseAddr(d.IP)
++		if err != nil || a.Zone() != "" {
++			return d, ip, fmt.Errorf("invalid destination IP %q", d.IP)
++		}
++		ip = a.Unmap() // ::ffff:10.1.2.3 must hit the same rules as 10.1.2.3
++	}
++	d.Protocol = strings.ToLower(d.Protocol)
++	if d.Protocol != "" && d.Protocol != "tcp" && d.Protocol != "udp" {
++		return d, ip, fmt.Errorf("destination protocol must be tcp or udp")
++	}
++	if c.usesL4 && (d.Protocol == "" || d.Port == 0) {
++		return d, ip, fmt.Errorf("destination needs protocol and port: this policy has protocol/port predicates")
++	}
++	return d, ip, nil
++}
++
++// Evaluate follows ROUTING-AND-EGRESS.md §4:
++//  1. any matching deny is a veto;
++//  2. destination rules: narrowest scope with a match, then most specific matcher;
++//  3. scoped defaults ("any" rules): narrowest scope;
++//  4. the policy default.
++func (c *Compiled) Evaluate(ctx Context, d Destination) (Decision, error) {
++	d, ip, err := c.normalizeDestination(d)
++	if err != nil {
++		return Decision{}, err
++	}
++	var rules, defaults []compiledRule
++	for _, r := range c.rules {
++		if !scopeMatches(r.Scope, ctx) || !matches(r, d, ip) {
++			continue
++		}
++		if r.Effect == "deny" {
++			return Decision{Action: Action{Kind: "deny"}, RuleIDs: []string{r.ID}, Reason: "security deny rule", ScopeKind: r.Scope.Kind}, nil
++		}
++		if r.Match.Kind == "any" {
++			defaults = append(defaults, r)
++		} else {
++			rules = append(rules, r)
++		}
++	}
++	if len(rules) > 0 {
++		return pick(rules, "destination rule: narrowest scope, then most specific match")
++	}
++	if len(defaults) > 0 {
++		return pick(defaults, "scoped default: narrowest scope")
++	}
++	return Decision{Action: c.policy.Default, Reason: "policy default"}, nil
++}
++
++func pick(found []compiledRule, reason string) (Decision, error) {
++	sort.Slice(found, func(i, j int) bool {
++		if found[i].rank != found[j].rank {
++			return found[i].rank > found[j].rank
++		}
++		if found[i].specificity != found[j].specificity {
++			return found[i].specificity > found[j].specificity
++		}
++		return found[i].ID < found[j].ID
++	})
++	best := found[0]
++	ids := []string{best.ID}
++	for _, r := range found[1:] {
++		if r.rank != best.rank || r.specificity != best.specificity {
++			break
++		}
++		ids = append(ids, r.ID)
++		if r.Action != best.Action {
++			return Decision{}, fmt.Errorf("policy conflict: equal-precedence rules %s have different actions", strings.Join(ids, ", "))
++		}
++	}
++	return Decision{Action: best.Action, RuleIDs: ids, Reason: reason, ScopeKind: best.Scope.Kind}, nil
++}
++
++// matches assumes a destination that normalizeDestination has already accepted.
++func matches(r compiledRule, d Destination, ip netip.Addr) bool {
++	if r.Match.Protocol != "" && r.Match.Protocol != d.Protocol {
++		return false
++	}
++	if r.Match.Port != 0 && r.Match.Port != d.Port {
++		return false
++	}
++	switch r.Match.Kind {
++	case "any":
++		return true
++	case "domain_exact":
++		return d.Domain != "" && d.Domain == r.Match.Value
++	case "domain_suffix": // Value is "*.example.com"; the apex must not match
++		return d.Domain != "" && strings.HasSuffix(d.Domain, r.Match.Value[1:])
++	case "cidr":
++		return ip.IsValid() && r.prefix.Contains(ip)
++	}
++	return false
++}
++
++// checkStaticConflicts rejects, at compile time, two allow rules in the same scope
++// with the same matcher and overlapping predicates but different actions.
++// Conflicts between two different groups still need a device inventory.
++func checkStaticConflicts(rules []compiledRule) error {
++	for i := range rules {
++		for j := i + 1; j < len(rules); j++ {
++			a, b := rules[i], rules[j]
++			if a.Effect != "allow" || b.Effect != "allow" || a.Action == b.Action {
++				continue
++			}
++			sameScope := a.Scope.Kind == b.Scope.Kind && a.Scope.ID == b.Scope.ID
++			if a.Scope.Kind == "region" && b.Scope.Kind == "region" {
++				sameScope = strings.EqualFold(a.Scope.ID, b.Scope.ID)
++			}
++			if !sameScope || a.Match.Kind != b.Match.Kind || a.Match.Value != b.Match.Value {
++				continue
++			}
++			protoOverlap := a.Match.Protocol == "" || b.Match.Protocol == "" || a.Match.Protocol == b.Match.Protocol
++			portOverlap := a.Match.Port == 0 || b.Match.Port == 0 || a.Match.Port == b.Match.Port
++			if protoOverlap && portOverlap {
++				return fmt.Errorf("policy conflict: rules %s and %s share scope and matcher but route differently", a.ID, b.ID)
++			}
++		}
++	}
++	return nil
++}
+diff --git a/internal/policy/policy_test.go b/internal/policy/policy_test.go
+index a43bfca..5fb7ee4 100644
+--- a/internal/policy/policy_test.go
++++ b/internal/policy/policy_test.go
+@@ -25,8 +25,7 @@ func TestEqualPrecedenceConflict(t *testing.T) {
+   {ID:"a",Effect:"allow",Scope:Scope{Kind:"region",ID:"HK"},Match:Matcher{Kind:"domain_suffix",Value:"*.example.com"},Action:Action{Kind:"egress",Gateway:"us"}},
+   {ID:"b",Effect:"allow",Scope:Scope{Kind:"region",ID:"HK"},Match:Matcher{Kind:"domain_suffix",Value:"*.example.com"},Action:Action{Kind:"egress",Gateway:"jp"}},
+  }}
+- c,err:=Compile(p);if err!=nil{t.Fatal(err)}
+- if _,err=c.Evaluate(Context{Region:"HK"},Destination{Domain:"api.example.com"});err==nil{t.Fatal("expected conflict")}
++ if _,err:=Compile(p);err==nil{t.Fatal("expected same-scope conflict to be rejected at compile time")}
+ }
+ func TestWildcardDoesNotMatchApex(t *testing.T) {
+  p:=Policy{Version:1,Default:Action{Kind:"direct"},ApprovedGateways:[]string{"us"},Rules:[]Rule{
+diff --git a/internal/policy/policy_vectors_test.go b/internal/policy/policy_vectors_test.go
+new file mode 100644
+index 0000000..bafb0b7
+--- /dev/null
++++ b/internal/policy/policy_vectors_test.go
+@@ -0,0 +1,129 @@
++package policy
++
++import "testing"
++
++// Test vectors from docs/02-architecture/ROUTING-AND-EGRESS.md §4, plus the
++// destination-normalisation cases from the independent code review (CR-01..CR-03, CR-07).
++
++func egress(gw string) Action { return Action{Kind: "egress", Gateway: gw} }
++
++func allow(id, scopeKind, scopeID, matchKind, value, gw string) Rule {
++	return Rule{ID: id, Effect: "allow", Scope: Scope{Kind: scopeKind, ID: scopeID}, Match: Matcher{Kind: matchKind, Value: value}, Action: egress(gw)}
++}
++
++func TestBlueprintPrecedenceVectors(t *testing.T) {
++	gateways := []string{"us", "sg", "jp"}
++	hk07 := Context{DeviceID: "hk-07", Region: "HK"}
++	cases := []struct {
++		name   string
++		rules  []Rule
++		domain string
++		want   string
++	}{
++		{"vector 1: region destination rule beats device default", []Rule{
++			allow("hk-suffix-us", "region", "HK", "domain_suffix", "*.example.com", "us"),
++			allow("hk07-default-sg", "device", "hk-07", "any", "", "sg"),
++		}, "api.example.com", "us"},
++		{"vector 1: unmatched traffic uses the device default", []Rule{
++			allow("hk-suffix-us", "region", "HK", "domain_suffix", "*.example.com", "us"),
++			allow("hk07-default-sg", "device", "hk-07", "any", "", "sg"),
++		}, "other.test", "sg"},
++		{"vector 2: same suffix on the device wins over the region", []Rule{
++			allow("hk-suffix-us", "region", "HK", "domain_suffix", "*.example.com", "us"),
++			allow("hk07-default-sg", "device", "hk-07", "any", "", "sg"),
++			allow("hk07-suffix-jp", "device", "hk-07", "domain_suffix", "*.example.com", "jp"),
++		}, "api.example.com", "jp"},
++		{"vector 3: device suffix beats region exact", []Rule{
++			allow("hk-exact-us", "region", "HK", "domain_exact", "api.example.com", "us"),
++			allow("hk07-suffix-jp", "device", "hk-07", "domain_suffix", "*.example.com", "jp"),
++		}, "api.example.com", "jp"},
++		{"scoped defaults: the narrowest scope wins", []Rule{
++			allow("global-default-us", "global", "", "any", "", "us"),
++			allow("hk-default-jp", "region", "HK", "any", "", "jp"),
++			allow("hk07-default-sg", "device", "hk-07", "any", "", "sg"),
++		}, "anything.test", "sg"},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			c, err := Compile(Policy{Version: 1, Default: Action{Kind: "direct"}, ApprovedGateways: gateways, Rules: tc.rules})
++			if err != nil {
++				t.Fatal(err)
++			}
++			got, err := c.Evaluate(hk07, Destination{Domain: tc.domain})
++			if err != nil || got.Action.Gateway != tc.want {
++				t.Fatalf("want gateway %q, got %+v (err=%v)", tc.want, got, err)
++			}
++		})
++	}
++}
++
++func TestBlueprintVector4SameScopeConflictRejectedAtCompile(t *testing.T) {
++	_, err := Compile(Policy{Version: 1, Default: Action{Kind: "direct"}, ApprovedGateways: []string{"us", "jp"}, Rules: []Rule{
++		allow("a", "region", "HK", "domain_suffix", "*.example.com", "us"),
++		allow("b", "region", "hk", "domain_suffix", "*.example.com", "jp"), // region IDs compare case-insensitively
++	}})
++	if err == nil {
++		t.Fatal("expected a compile-time conflict")
++	}
++}
++
++func TestConflictBetweenTwoGroupsIsReportedAtEvaluation(t *testing.T) {
++	c, err := Compile(Policy{Version: 1, Default: Action{Kind: "direct"}, ApprovedGateways: []string{"us", "jp"}, Rules: []Rule{
++		allow("g1", "group", "servers", "domain_suffix", "*.example.com", "us"),
++		allow("g2", "group", "builders", "domain_suffix", "*.example.com", "jp"),
++	}})
++	if err != nil {
++		t.Fatalf("two different groups cannot be judged without an inventory: %v", err)
++	}
++	if _, err := c.Evaluate(Context{DeviceID: "d", Groups: []string{"servers"}}, Destination{Domain: "api.example.com"}); err != nil {
++		t.Fatalf("a device in one group has no conflict: %v", err)
++	}
++	if _, err := c.Evaluate(Context{DeviceID: "d", Groups: []string{"servers", "builders"}}, Destination{Domain: "api.example.com"}); err == nil {
++		t.Fatal("a device in both groups must get a conflict error")
++	}
++}
++
++func TestDestinationIsNormalisedBeforeAnyRule(t *testing.T) {
++	deny := func(id, cidr, proto string, port uint16) Rule {
++		return Rule{ID: id, Effect: "deny", Scope: Scope{Kind: "global"}, Match: Matcher{Kind: "cidr", Value: cidr, Protocol: proto, Port: port}}
++	}
++	plain, err := Compile(Policy{Version: 1, Default: Action{Kind: "direct"}, Rules: []Rule{deny("deny-rfc1918", "10.0.0.0/8", "", 0), deny("deny-linklocal", "fe80::/10", "", 0)}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, ip := range []string{"10.1.2.3", "::ffff:10.1.2.3", "fe80::1"} {
++		got, err := plain.Evaluate(Context{}, Destination{IP: ip})
++		if err != nil || got.Action.Kind != "deny" {
++			t.Errorf("%s: want deny, got %+v (err=%v)", ip, got, err)
++		}
++	}
++	for name, d := range map[string]Destination{
++		"zoned address":     {IP: "fe80::1%eth0"},
++		"empty destination": {},
++		"malformed domain":  {Domain: "bad_domain..example"},
++		"unknown protocol":  {IP: "198.51.100.7", Protocol: "icmp", Port: 1},
++	} {
++		if got, err := plain.Evaluate(Context{}, d); err == nil {
++			t.Errorf("%s: want an error, got %+v", name, got)
++		}
++	}
++
++	l4, err := Compile(Policy{Version: 1, Default: Action{Kind: "direct"}, Rules: []Rule{deny("deny-ssh-out", "0.0.0.0/0", "tcp", 22)}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if got, err := l4.Evaluate(Context{}, Destination{IP: "198.51.100.7", Protocol: "TCP", Port: 22}); err != nil || got.Action.Kind != "deny" {
++		t.Errorf("tcp/22: want deny, got %+v (err=%v)", got, err)
++	}
++	if got, err := l4.Evaluate(Context{}, Destination{IP: "198.51.100.7", Protocol: "tcp", Port: 443}); err != nil || got.Action.Kind != "direct" {
++		t.Errorf("tcp/443: want direct, got %+v (err=%v)", got, err)
++	}
++	for name, d := range map[string]Destination{
++		"port without protocol": {IP: "198.51.100.7", Port: 22},
++		"protocol without port": {IP: "198.51.100.7", Protocol: "tcp"},
++	} {
++		if got, err := l4.Evaluate(Context{}, d); err == nil {
++			t.Errorf("%s: want an error because the policy has protocol/port predicates, got %+v", name, got)
++		}
++	}
++}
