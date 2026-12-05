@@ -53,6 +53,7 @@ func TestHelpIsOnStdoutAndAUsageErrorOnStderr(t *testing.T) {
 		"an unknown command":               {[]string{"polcy", "validate"}, `mrsn: unknown command "polcy"` + "\n"},
 		"substrate without its subcommand": {[]string{"substrate"}, "mrsn: substrate requires doctor\n"},
 		"substrate with another word":      {[]string{"substrate", "nurse"}, `mrsn: unknown substrate subcommand "nurse"` + "\n"},
+		"enrollment with another word":     {[]string{"enrollment", "revoke"}, `mrsn: unknown enrollment subcommand "revoke"` + "\n"},
 	}
 	for name, tc := range cases {
 		code, stdout, stderr := cli(t, tc.args...)
@@ -74,6 +75,7 @@ func TestEveryCommandAnswersHelpOnStdout(t *testing.T) {
 		"policy validate":     {[]string{"policy", "validate", "--help"}, "usage: mrsn policy validate"},
 		"policy evaluate":     {[]string{"policy", "evaluate", "-h"}, "usage: mrsn policy validate"},
 		"inventory reconcile": {[]string{"inventory", "reconcile", "--help"}, "usage: mrsn inventory reconcile"},
+		"enrollment list":     {[]string{"enrollment", "list", "--help"}, "usage: mrsn enrollment list"},
 		"substrate doctor":    {[]string{"substrate", "doctor", "-h"}, "Usage:\n  mrsn substrate doctor -url"},
 	}
 	for name, tc := range asks {

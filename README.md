@@ -16,7 +16,7 @@ MRSN core does not depend on a specific cloud vendor or proprietary provider API
 - `internal/policy`: JSON policy compile/evaluate in layers (deny veto, destination rules by scope and specificity, scoped defaults), compile-time conflict detection including between the groups of one device, destination sets that rules match by ID, inventory-checked scope IDs, and egress actions that carry a backup gateway, a failure mode and an IPv6 mode. In strict mode an egress rule needs a device of its scope that is granted its gateway.
 - `internal/inventory`: the reviewed record of the fleet, read by the policy compiler and the egress selector: every device with its region, groups and roles, the egress gateways and their constraints, which device may use which gateway, and the destination sets with the owner's compliance reference.
 - `internal/reconcile`: the check that the inventory and the enrollment records agree: every device the inventory gives roles to has one active enrollment request with exactly those roles, and no active device is missing from the inventory. It compares records the caller read for it, in one state of the store; a record the enrollment lifecycle could not have written makes it fail instead of report. It changes nothing.
-- `cmd/mrsn`: the command line. `mrsn policy validate` and `mrsn policy evaluate`, `mrsn inventory reconcile`, `mrsn substrate doctor`. `mrsn-policy-check` and `mrsn-substrate-doctor` are kept as the names the CI and the runbooks use.
+- `cmd/mrsn`: the command line. `mrsn policy validate` and `mrsn policy evaluate`, `mrsn inventory reconcile`, `mrsn enrollment list`, `mrsn substrate doctor`. `mrsn-policy-check` and `mrsn-substrate-doctor` are kept as the names the CI and the runbooks use.
 - `internal/enrollment`: Ed25519 device-key binding and validation at token redemption, one-time tokens, role approval and atomic state transitions. The SQLite store includes a transactional legacy migration; unverified historical peer references are retained for owner review, not used for automatic cleanup.
 - `internal/netbird`: HTTPS REST client for peers, groups, policies and setup keys. Cleanup after a failed setup-key creation acts only on the one attempt it can identify exactly and reports an outcome it cannot confirm; a read-only health check is run by `mrsn substrate doctor`.
 - `internal/egress`: candidate selector that requires fresh measurements and an explicit source-to-gateway grant, applies hysteresis and minimum dwell, and never falls back to native direct access in IPv6 TUNNEL mode.
@@ -65,6 +65,11 @@ go build -o mrsn ./cmd/mrsn
 echo $?   # 0 the two agree, 1 they disagree, 2 a usage error or an input the command cannot use
 ```
 The last line is for looking at the status of the command in an interactive shell. A script whose own exit status should be the command's does not print it: it captures it (`status=$?`) and exits with it.
+
+To see what the enrollment database holds, as JSON and oldest first; here for one device only. The database is read and not changed. When the reconciliation refuses a record it names it by its request ID, and this shows it with what is wrong with it. With each request comes `evidence`, `valid` or the reason the stored record is refused. `valid` says that the check takes the record; it is not proof of where the record came from:
+```bash
+./mrsn enrollment list --enrollment-db enrollment.db --device hk-server-02
+```
 
 To check a NetBird instance without changing anything on it (the token must belong to an admin or an owner). The exit codes are those of the built command, for the same reason as above: `go run` would report a usage error and a failed check alike:
 ```bash

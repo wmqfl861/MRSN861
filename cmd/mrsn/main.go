@@ -4,6 +4,8 @@
 package main
 
 import (
+	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -17,6 +19,7 @@ const usage = `usage: mrsn <command> [arguments]
   mrsn policy validate [--inventory inventory.json --regions regions.json] <policy.json>
   mrsn policy evaluate [--inventory inventory.json --regions regions.json] <policy.json> <context.json> <destination.json>
   mrsn inventory reconcile --inventory inventory.json --regions regions.json --enrollment-db enrollment.db
+  mrsn enrollment list [--device <device ID>] --enrollment-db enrollment.db
   mrsn substrate doctor -url <https base URL of the NetBird management API>
 
 mrsn policy validates a JSON routing policy and, for a device and a destination, evaluates it.
@@ -24,6 +27,8 @@ mrsn policy validates a JSON routing policy and, for a device and a destination,
   spelling of evaluate.
 mrsn inventory reconcile checks that the inventory and the enrollment records agree, and
   prints the report as JSON. It reads the enrollment database and changes nothing in it.
+mrsn enrollment list prints the requests of the enrollment database as JSON, the oldest
+  first, and changes nothing in it.
 mrsn substrate doctor checks, without changing anything on it, that a NetBird instance is in
   the state MRSN relies on. The API token is read from the NETBIRD_API_TOKEN environment
   variable and must belong to an admin or an owner.
@@ -31,7 +36,8 @@ mrsn substrate doctor checks, without changing anything on it, that a NetBird in
 Exit codes: mrsn policy exits with 2 on a usage error or an invalid input. mrsn inventory
 reconcile exits with 0 when the two agree, 1 when they do not, and 2 on a usage error or an
 input it cannot use: one it cannot read, or an enrollment record the service could not have
-written. mrsn substrate doctor exits with 0 when every check passed, 1 when a check failed or
+written. mrsn enrollment list exits with 0, and with 2 on a usage error, a store it cannot
+read, or a listing it cannot write. mrsn substrate doctor exits with 0 when every check passed, 1 when a check failed or
 could not be verified, and 2 on a usage error.
 `
 
@@ -73,6 +79,14 @@ func run(args []string, cmd command) int {
 			return usageError(cmd.stderr, "mrsn: unknown inventory subcommand %q", args[1])
 		}
 		return reconcileInventory(args[2:], cmd)
+	case "enrollment":
+		if len(args) < 2 {
+			return usageError(cmd.stderr, "mrsn: enrollment requires list")
+		}
+		if args[1] != "list" {
+			return usageError(cmd.stderr, "mrsn: unknown enrollment subcommand %q", args[1])
+		}
+		return enrollmentList(args[2:], cmd)
 	case "substrate":
 		if len(args) < 2 {
 			return usageError(cmd.stderr, "mrsn: substrate requires doctor")
@@ -91,4 +105,26 @@ func usageError(stderr io.Writer, format string, args ...any) int {
 	fmt.Fprintf(stderr, format+"\n", args...)
 	fmt.Fprint(stderr, usage)
 	return exitUsage
+}
+
+// newFlags is the flag set of a command of mrsn that takes flags, with define adding theirs.
+// Help and an error are answered the way every command answers them: help is the usage on
+// stdout and exit 0, and an unknown flag is its message and then the usage on stderr, exit 2.
+// The last result says whether the command goes on; when it is false, the one before it is the
+// exit status.
+func newFlags(command, usage string, args []string, cmd command, define func(*flag.FlagSet)) (*flag.FlagSet, int, bool) {
+	flags := flag.NewFlagSet(command, flag.ContinueOnError)
+	flags.SetOutput(cmd.stderr)
+	// The usage is printed where the outcome wants it. The flag package prints it for both.
+	flags.Usage = func() {}
+	define(flags)
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprintln(cmd.stdout, usage)
+			return flags, 0, false
+		}
+		fmt.Fprintln(cmd.stderr, usage)
+		return flags, exitUsage, false
+	}
+	return flags, 0, true
 }

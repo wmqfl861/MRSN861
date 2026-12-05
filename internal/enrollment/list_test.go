@@ -77,8 +77,25 @@ func TestSQLiteStoreListReturnsEveryRequestOldestFirst(t *testing.T) {
 	// A row that Get refuses is an error, not a request left out of the list: a reconciliation
 	// must not pass on a store it could not read completely.
 	execSQLiteFixture(t, db, `UPDATE mrsn_enrollment_requests SET status='BOGUS' WHERE id='b'`)
-	if got, err := store.List(); err == nil || !strings.Contains(err.Error(), "enrollment request b:") || got != nil {
+	if got, err := store.List(); err == nil || !strings.Contains(err.Error(), `enrollment request "b":`) || got != nil {
 		t.Errorf("a row Get refuses: want an error naming the row and no list, got %v, %v", got, err)
+	}
+}
+
+// The ID of a damaged row is not text anyone would write. It is named quoted, so that a line
+// break in it does not break the line of the diagnostic.
+func TestSQLiteStoreListNamesADamagedRowQuoted(t *testing.T) {
+	store, db := newSQLiteStore(t)
+	defer db.Close()
+	for _, r := range listedRequests(testNow()) {
+		if err := store.Create(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	execSQLiteFixture(t, db, `UPDATE mrsn_enrollment_requests SET id = char(10) || 'c' WHERE id='c'`)
+	got, err := store.List()
+	if err == nil || got != nil || err.Error() != `enrollment request "\nc": stored enrollment payload does not belong to id "\nc"` {
+		t.Errorf("a row whose ID has a line break: want one line that names it quoted, got %q, %v", err, got)
 	}
 }
 

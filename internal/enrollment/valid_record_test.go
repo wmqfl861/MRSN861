@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -538,6 +539,33 @@ func damagePayload(t *testing.T, store *SQLiteStore, id string, change func(*Req
 	change(&r)
 	if err := store.CompareAndSwap(id, r.Status, r); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A refusal says which request it is about and what is wrong with it, as data and not only as
+// text: a listing of the store shows the reason next to the request.
+func TestARefusalNamesTheRequestAndTheReasonAsData(t *testing.T) {
+	active := everyRecordTheLifecycleWrites(t)["ACTIVE"]
+	r := active
+	r.ApprovedBy = ""
+	err := ValidRecord(r)
+	var refused *InvalidRecord
+	if !errors.As(err, &refused) {
+		t.Fatalf("want a refusal that names the request and the reason, got %v", err)
+	}
+	if !errors.Is(err, ErrInvalidInput) {
+		t.Errorf("a refusal is an ErrInvalidInput, got %v", err)
+	}
+	if refused.Request != r.ID || refused.Device != r.DeviceID || refused.Reason != "approval is not evidence the service records" {
+		t.Errorf("want the request, the device and what is wrong with it, got %+v", *refused)
+	}
+	want := ErrInvalidInput.Error() + ": request " + strconv.Quote(r.ID) + " of device " + strconv.Quote(r.DeviceID) + ": approval is not evidence the service records"
+	if err.Error() != want {
+		t.Errorf("the text of a refusal:\n got %q\nwant %q", err, want)
+	}
+	// A record the lifecycle wrote is not refused with anything.
+	if err := ValidRecord(active); err != nil {
+		t.Errorf("the ACTIVE record as the lifecycle wrote it: %v", err)
 	}
 }
 
