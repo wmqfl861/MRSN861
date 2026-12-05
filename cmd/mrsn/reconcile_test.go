@@ -64,10 +64,11 @@ func digest(t *testing.T, path string) [32]byte {
 	return sha256.Sum256(b)
 }
 
-// eraseApprover takes the approver out of one stored request, in its payload, the way nothing
-// the service does: an approval is written with its actor or not at all. The row is read back,
-// so that the test says of it what is in the file.
-func eraseApprover(t *testing.T, db *sql.DB, id string) {
+// changePayload changes fields of one stored request in its payload alone, the way a swap
+// does, and leaves the columns a swap never writes as they are. change is given the fields of
+// the payload and returns what they become. The row is read back, so that a test says of it
+// what is in the file.
+func changePayload(t *testing.T, db *sql.DB, id string, change func(fields map[string]json.RawMessage) map[string]json.RawMessage) {
 	t.Helper()
 	const read = `SELECT payload_json FROM mrsn_enrollment_requests WHERE id = ?`
 	var payload string
@@ -78,11 +79,7 @@ func eraseApprover(t *testing.T, db *sql.DB, id string) {
 	if err := json.Unmarshal([]byte(payload), &fields); err != nil {
 		t.Fatal(err)
 	}
-	if _, has := fields["approved_by"]; !has {
-		t.Fatalf("the record has no approver to take out: %s", payload)
-	}
-	delete(fields, "approved_by")
-	changed, err := json.Marshal(fields)
+	changed, err := json.Marshal(change(fields))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,6 +90,19 @@ func eraseApprover(t *testing.T, db *sql.DB, id string) {
 	if err := db.QueryRow(read, id).Scan(&stored); err != nil || stored != string(changed) {
 		t.Fatalf("the row does not hold what the test wrote: %q, %v", stored, err)
 	}
+}
+
+// eraseApprover takes the approver out of one stored request, the way nothing the service does:
+// an approval is written with its actor or not at all.
+func eraseApprover(t *testing.T, db *sql.DB, id string) {
+	t.Helper()
+	changePayload(t, db, id, func(fields map[string]json.RawMessage) map[string]json.RawMessage {
+		if _, has := fields["approved_by"]; !has {
+			t.Fatal("the record has no approver to take out")
+		}
+		delete(fields, "approved_by")
+		return fields
+	})
 }
 
 func reconcileArgs(db string) []string {
